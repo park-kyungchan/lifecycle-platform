@@ -537,6 +537,10 @@ class RulesBeforeGuardedCodeTest(unittest.TestCase):
         self.start("- R1: one.\n")
         self.git("update-ref", "-d", "refs/remotes/origin/main")
         self.assertEqual(self.change({A: "- R2: two.\n"}), [])
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+        r = run(str(self.root), env=clean)
+        self.assertIn("left out", r.stderr)
+        self.assertEqual(self.said(), [])
 
     def test_in_github_actions_the_base_is_the_first_parent_of_a_merge(self):
         self.start("- R1: one.\n")
@@ -556,6 +560,8 @@ class RulesBeforeGuardedCodeTest(unittest.TestCase):
         self.assertEqual(self.said(**{**push, "GITHUB_REF": "refs/heads/main"}), [])
         for event in ("schedule", "workflow_dispatch"):
             self.assertEqual(self.said(**{**ci, "GITHUB_EVENT_NAME": event}), [])
+            r = run(str(self.root), env={**ci, "GITHUB_EVENT_NAME": event})
+            self.assertEqual(r.stderr, "", r.stdout + r.stderr)
 
     def test_wrap_preserves_spans_and_is_idempotent(self):
         clause = "clause, " * 40 + "end"

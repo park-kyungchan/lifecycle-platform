@@ -1118,6 +1118,48 @@ fn r6_a_file_stamped_in_the_future_reaches_the_pc_without_a_line() {
     assert_eq!(stamp(&w.tree()), sent);
 }
 
+// spec: specs/ap/check.md#R6
+#[test]
+fn r6_the_pc_repository_knows_the_merge_base_with_origin_main() {
+    let w = World::new();
+    let d = w.dir();
+    sh(
+        &w.repo,
+        "git -c user.name=t -c user.email=t@e checkout -qb other \
+         && echo m > main.txt && git add main.txt && git -c user.name=t -c user.email=t@e commit -qm main \
+         && git update-ref refs/remotes/origin/main HEAD \
+         && git checkout -q - \
+         && echo h > head.txt && git add head.txt && git -c user.name=t -c user.email=t@e commit -qm head",
+    );
+    let want = sh(&w.repo, "git merge-base refs/remotes/origin/main HEAD");
+    let out = w.ap(&[
+        &d,
+        "--",
+        "git",
+        "merge-base",
+        "refs/remotes/origin/main",
+        "HEAD",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), want);
+    assert!(w.payload_members().contains(&"base".to_owned()));
+    assert_eq!(
+        sh(&w.tree(), "git merge-base refs/remotes/origin/main HEAD"),
+        want
+    );
+    // Without refs/remotes/origin/main the stale ref on the PC is deleted.
+    sh(&w.repo, "git update-ref -d refs/remotes/origin/main");
+    let args = [&[d.as_str()][..], &WHERE].concat();
+    w.ran_on_pc("without origin/main", &w.ap(&args));
+    assert!(!w.payload_members().contains(&"base".to_owned()));
+    let gone = Command::new("git")
+        .current_dir(w.tree())
+        .args(["rev-parse", "--verify", "-q", "refs/remotes/origin/main"])
+        .output()
+        .unwrap();
+    assert!(!gone.status.success(), "{gone:?}");
+}
+
 // spec: specs/ap/check.md#R7
 #[test]
 fn r7_only_the_payload_and_the_script_reach_the_pc() {

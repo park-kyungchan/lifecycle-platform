@@ -26,6 +26,9 @@ def g(*a):
     return subprocess.run(["gcloud", *a], capture_output=True, text=True, timeout=60, check=True).stdout.strip()
 
 
+_NO_REDIRECT = type("_NoRedirect", (urllib.request.HTTPRedirectHandler,), dict.fromkeys(("redirect_request", *(f"http_error_{c}" for c in (301, 302, 303, 307, 308))), lambda *a: None))
+
+
 def call(method, path, token, main_project, body=None):
     r = urllib.request.Request(
         API + path,
@@ -34,7 +37,7 @@ def call(method, path, token, main_project, body=None):
         headers={"Authorization": "Bearer " + token, "x-goog-user-project": main_project, "Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(r, timeout=40) as resp:
+        with urllib.request.build_opener(_NO_REDIRECT).open(r, timeout=40) as resp:
             return json.load(resp)
     except urllib.error.HTTPError as e:
         raise RuntimeError("%s %s: %s" % (method, e.code, e.read().decode()[:400]))

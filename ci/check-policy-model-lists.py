@@ -170,6 +170,8 @@ def policy_at(commit):
 def git_form(given):
     base = base_commit(given)
     if base is None:
+        if os.environ.get("GITHUB_ACTIONS") != "true":
+            print("check-policy-model-lists: no base commit (refs/remotes/origin/main); model list comparison left out", file=sys.stderr)
         return {"status": "ok", "base": None, "changed": [], "requests": [], "eval_runs": []}
     before, after = policy_at(base), policy_at("HEAD")
     owner, qualification = changes(before, after)

@@ -381,14 +381,33 @@ if fe_cfg is not None and a.author_model not in fe_cfg["writers"]:
     if fe_hits:
         fail("front_end_not_yours", f"{a.author_model}: {', '.join(fe_hits[:20])}. {front_end_refusal_line(fe_cfg['writers'])}")
 oid = lambda k, v: {"object_type": k, "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": v}
-def check_same_family_guard(has_gates):
-    if not cross_family and a.author_model == model and isinstance(guarded, list) and not a.owner_word:
-        if matches_guarded(guarded, get_all_changed_paths()) or has_gates:
-            fail(
-                "review_same_family",
-                f"{a.author_model} wrote a guarded change on {repo}#{a.pr}; pass --owner-word <key> "
-                f"(target {repo}#{a.pr}:same_family_review, class bypass_merge)",
-            )
+def uncovered_guarded_paths(gres):
+    if not isinstance(guarded, list):
+        return []
+    covered = set() if (gres.get("unmapped") is True or gres.get("list_not_refreshed") is True) else set(gres.get("files") or ())
+    return sorted({pt for pt in get_all_changed_paths() if matches_guarded(guarded, [pt]) and pt not in covered})
+def check_same_family_guard(gres):
+    if cross_family:
+        return
+    uncovered = uncovered_guarded_paths(gres)
+    if a.author_model == model and uncovered and not a.owner_word:
+        shown = ", ".join(uncovered[:10])
+        fail(
+            "review_same_family",
+            f"{a.author_model} wrote a guarded change on {repo}#{a.pr} not covered by ci/gate-files.json ({shown}); pass --owner-word <key> "
+            f"(target {repo}#{a.pr}:same_family_review, class bypass_merge)",
+        )
+    certain = (
+        a.author_model != model
+        or (
+            isinstance(guarded, list)
+            and not gres.get("unmapped")
+            and not gres.get("list_not_refreshed")
+            and not uncovered
+        )
+    )
+    if a.owner_word and certain:
+        print("owner_word: not needed under cross_family: false", file=sys.stderr)
 def check_store_for_admit(report_sha, prompt_sha, repair_sha, on_fail=None):
     if on_fail is None: on_fail = fail
     q = {"object_type": "review", "where": {"all": [{"eq": ["kind", "packet"]}, {"eq": ["head", head]}, {"eq": ["status", "closed"]}]}, "limit": 200}
@@ -538,7 +557,7 @@ def run_admit():
     if not gres["weakened"]: fail("gate_not_weakened", "report has no weakened gate file")
     if sorted(gres["weakened"]) != sorted(w["file"] for w in m_weak):
         fail("gate_list_changed", f"weakened files changed: recorded {sorted(w['file'] for w in m_weak)}, live {sorted(gres['weakened'])}")
-    check_same_family_guard(gate_files)
+    check_same_family_guard(gres)
     prefix_b = f"Verdict: accept\n{head}\n\n{needs_block(m_weak)}".encode("utf-8")
     if not rep_bytes.startswith(prefix_b) or not rep_bytes.endswith(b"\n"):
         fail("word_meta_invalid", "report header does not match weakened metadata")
@@ -654,7 +673,35 @@ def count_changed_lines(diff_text):
         elif in_hunk and ln[:1] in ("+", "-"): count += 1
         elif not saw_hunk and ((ln.startswith("+") and not ln.startswith("+++ ")) or (ln.startswith("-") and not ln.startswith("--- "))): count += 1
     return count
-check_same_family_guard(gate_files)
+check_same_family_guard(gres)
+if author_family == "google":
+    if narrow:
+        *ff, fe = read_bytes(diff_git + ["--raw", "-z", "--no-abbrev", base, head], "diff_failed").split(b"\0")
+        fl = [(m.split(b" "), pt) for m, pt in zip(ff[::2], ff[1::2])]
+        if fe or len(ff) % 2 or any(len(m) != 5 or not m[0].startswith(b":") for m, _ in fl): fail("paths_unread", "the list of changed paths is not of its form")
+        fs = [(x.split(b"\n", 1)[0], x) for x in re.split(rb"(?m)^(?=diff --git )", read_bytes(diff_git + ["--text", base, head], "diff_failed")) if x]
+    else: fl, fs = listed, sections
+    sec_map, planned, total = {h: x.decode("utf-8", "replace").replace("\r", "\u240d") for h, x in fs}, {}, 0
+    try: entries = list(Path(os.environ.get("AP_PLANS_DIR") or "/var/lib/agent-platform/plans").glob("*.json"))
+    except OSError: entries = []
+    for rp in entries:
+        try: rec = json.loads(rp.read_text(encoding="utf-8"))
+        except (OSError, ValueError): continue
+        if isinstance(rec, dict) and isinstance(rec.get("repository"), str) and rec["repository"].lower() == repo.lower() and isinstance(rec.get("files"), dict):
+            for k, v in rec["files"].items():
+                if isinstance(k, str) and (v is None or (isinstance(v, str) and HEX40_RE.fullmatch(v))): planned.setdefault(k, set()).add(v)
+    for (_, nm, _, nh, _), pt in fl:
+        best, hb = count_changed_lines(sec_map.get(header(pt), "")), (None if nm == b"000000" else nh.decode("ascii", "replace"))
+        for b in planned.get(pt.decode("utf-8", "replace"), ()):
+            if b == hb: best = 0; break
+            if b is None or hb is None:
+                br = run(git + ["cat-file", "blob", hb if b is None else b])
+                if br.returncode == 0: best = min(best, br.stdout.count("\n") + bool(br.stdout and not br.stdout.endswith("\n")))
+            elif HEX40_RE.fullmatch(hb):
+                dr = run(diff_git + ["--text", b, hb])
+                if dr.returncode == 0: best = min(best, count_changed_lines(dr.stdout))
+        total += best
+    if total > 150: fail("plan_missing", f"{a.author_model} changed {total} lines (>150); such a change lands only after plan back (content/skills/lead/references/plan.md) or is made by Opus.")
 if a.effort is not None: effort = a.effort
 else:
     changed_lines = max(count_changed_lines(diff), int(info.get("additions") or 0) + int(info.get("deletions") or 0))

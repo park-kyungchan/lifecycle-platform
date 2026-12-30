@@ -1,0 +1,5041 @@
+#!/usr/bin/env python3
+"""ap-shelf: planner and mover for host data units leaving for Drive (specs/ap/shelf.md).
+
+Usage:
+  ap-shelf plan [--row NAME] [--json]
+  ap-shelf put (<path>... | --row NAME) [--limit-bytes N] [--by-mtime] [--apply]
+  ap-shelf find <words>... [--all] [--json]
+  ap-shelf get <id> [--into DIR | --back]
+  ap-shelf pass
+
+Environment:
+  AP_SHELF_ROOT   Prefix prepended to absolute roots and host config paths (tests).
+  AP_SHELF_STATE  State directory (default /var/lib/agent-platform/shelf).
+"""
+import contextlib
+import ctypes
+import datetime
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.parse
+
+TABLE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ap-shelf.json")
+DAY_NS = 86400 * 1_000_000_000
+
+DEFAULT_AGY_ACCOUNTS = "/root/.agy-accounts"
+DEFAULT_AGY_GEMINI = "/root/.gemini/antigravity-cli"
+DEFAULT_CLAUDE_PROJECTS = "/root/.claude/projects"
+DEFAULT_CODEX_SESSIONS = "/root/.codex/sessions"
+DEFAULT_EVALS_INTAKE = "/var/lib/agent-platform/evals/intake"
+DEFAULT_UNITS = "/var/lib/agent-platform/units"
+DEFAULT_REVIEWS = "/var/lib/agent-platform/reviews"
+DEFAULT_CORPUS_RELEASES = "/var/lib/agent-platform/corpus-releases"
+DEFAULT_WORK = "/root/workspace/work"
+DEFAULT_ARCHIVE_ROOT = "/root/workspace/archive"
+DEFAULT_PG_DUMPS = "/var/lib/agent-platform/pg/dumps"
+DEFAULT_PRIVATE = "/root/workspace/private"
+DEFAULT_HELD_PATHS = "/var/lib/agent-platform/archive/held-paths.json"
+DEFAULT_PROTECTED_WORKTREES = "/etc/agent-platform/protected-worktrees.json"
+DEFAULT_CLAUDE_SETTINGS = "/root/.claude/settings.json"
+DEFAULT_CLAUDE_SESSIONS = "/root/.claude/sessions"
+DEFAULT_SYSTEMD_DIRS = ("/etc/systemd/system", "/lib/systemd/system", "/usr/lib/systemd/system", "/root/.config/systemd/user")
+DEFAULT_CRON_FILES = ("/etc/crontab",)
+DEFAULT_CRON_DIRS = ("/etc/cron.d", "/etc/cron.daily", "/etc/cron.hourly", "/etc/cron.weekly", "/etc/cron.monthly", "/var/spool/cron/crontabs")
+DEFAULT_BIN_DIRS = ("/usr/local/bin", "/root/.local/bin")
+DEFAULT_PROC = "/proc"
+
+VALID_KINDS = frozenset({"helium", "claude", "runs", "work", "dumps"})
+CLOSED_UNIT_STATES = frozenset({"done", "merged", "dropped"})
+DUMP_DAILY_LOCK = ".dump-daily.lock"
+PG_DUMPS_KEEP_NEWEST = 3
+PG_DUMP_RE = re.compile(r"^ap-pg-(\d{8}T\d{6}Z)\.dump$")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+
+PROTECTED_WORDS = frozenset({
+    "edu", "phone", "acad", "academy", "education", "studio", "music", "private", "art",
+    "student", "students", "pupil", "pupils", "lesson", "lessons",
+    "roster", "rosters", "dailytest", "dailytests", "alimtalk", "alimtalks",
+})
+_PROTECTED_RE = re.compile(
+    r"(?<![A-Za-z])(?:" + "|".join(sorted(PROTECTED_WORDS)) + r")(?![A-Za-z])",
+    re.I,
+)
+_WORD_RE = re.compile(r"[A-Za-z]+")
+_ABS_PATH_RE = re.compile(r"/[A-Za-z0-9_.@:+~-]+(?:/[A-Za-z0-9_.@:+~-]+)*")
+
+FILE_URI_PREFIX = b"file://"
+FILE_URI_BAD_BYTE_RE = re.compile(rb"[\x00-\x20\x7f\"'<>\\|]")
+BAD_PCT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+CWD_KEY_RE = re.compile(rb'"cwd"\s*:\s*')
+JSON_STR_RE = re.compile(rb'"(?:[^"\\\r\n]|\\[^\r\n])*"')
+JSON_NUM_RE = re.compile(rb"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+JSON_DELIM_BYTES = frozenset(b",}] \t\r\n")
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+HELD_PATHS_MAX_BYTES = 65536
+HELD_PATHS_MAX_ENTRIES = 200
+
+
+# ---- path prefixing & table loading ----
+
+def _root_prefix():
+    raw = os.environ.get("AP_SHELF_ROOT", "")
+    return os.path.abspath(raw) if raw else ""
+
+
+def _prefixed(abs_path):
+    prefix = _root_prefix()
+    if not prefix:
+        return abs_path
+    return os.path.join(prefix, abs_path.lstrip("/"))
+
+
+def _logical_path(abs_path):
+    """Strip AP_SHELF_ROOT prefix so rules match logical paths as well as prefixed test paths."""
+    prefix = _root_prefix()
+    if not prefix:
+        return abs_path
+    norm = os.path.normpath(abs_path)
+    pnorm = os.path.normpath(prefix)
+    if norm == pnorm:
+        return "/"
+    if norm.startswith(pnorm + "/"):
+        return norm[len(pnorm):]
+    return norm
+
+
+def _path_variants(abs_path):
+    """Normalized path, its logical unprefixed path (if AP_SHELF_ROOT is set), and realpath."""
+    out = []
+    seen = set()
+    for p in (os.path.normpath(abs_path), _logical_path(abs_path)):
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    try:
+        rp = os.path.realpath(abs_path)
+    except OSError:
+        rp = None
+    if rp:
+        for p in (rp, _logical_path(rp)):
+            if p not in seen:
+                seen.add(p)
+                out.append(p)
+    return out
+
+
+def _no_dup_object_pairs(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError(f"duplicate key: {k}")
+        d[k] = v
+    return d
+
+
+def _reject_json_constant(token):
+    raise ValueError(f"non-JSON constant: {token}")
+
+
+def load_table(path=None):
+    if path is None:
+        path = TABLE_PATH
+    with open(path, "rb") as f:
+        data = json.loads(f.read().decode("utf-8"), object_pairs_hook=_no_dup_object_pairs,
+                          parse_constant=_reject_json_constant)
+    if not isinstance(data, dict) or set(data.keys()) != {"rows"} or not isinstance(data["rows"], list):
+        raise ValueError("invalid table")
+    rows = []
+    seen = set()
+    for r in data["rows"]:
+        if not isinstance(r, dict) or set(r.keys()) != {"name", "units", "idle_days"}:
+            raise ValueError("invalid table row")
+        name, units, idle_days = r["name"], r["units"], r["idle_days"]
+        if not isinstance(name, str) or not name or name in seen:
+            raise ValueError("invalid row name")
+        if units not in VALID_KINDS:
+            raise ValueError(f"invalid units kind: {units}")
+        if type(idle_days) is not int or idle_days < 0:
+            raise ValueError(f"invalid idle_days: {idle_days}")
+        seen.add(name)
+        rows.append({"name": name, "units": units, "idle_days": idle_days})
+    return rows
+
+
+# ---- generic fs helpers ----
+
+def dumps(obj):
+    return json.dumps(obj, separators=(",", ":"))
+
+
+# From scripts/ap-archive:252-259
+def lsdir(path):
+    """The entries of a directory that is no link, sorted by name; None when it cannot be listed."""
+    try:
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            return None
+        with os.scandir(path) as it:
+            return sorted(it, key=lambda e: e.name)
+    except OSError:
+        return None
+
+
+# From scripts/ap-archive:2745-2748
+def unsafe_name(name):
+    """True for an absolute path or a component `.`, `..`, or empty."""
+    parts = name.split("/")
+    return name.startswith("/") or any(c in ("", ".", "..") for c in parts)
+
+
+# From scripts/ap-archive:363-379
+def _open_abs_nofollow(path, flags=os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK):
+    """Open an absolute regular file walking every component with `O_NOFOLLOW`; returns `(fd, parent_fd)` or raises OSError."""
+    if not path.startswith("/"):
+        raise OSError(errno.EINVAL, "path not absolute")
+    parts = [p for p in path.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise OSError(errno.EINVAL, "unsafe path")
+    pfd = os.open("/", DIR_FLAGS)
+    try:
+        for comp in parts[:-1]:
+            nfd = os.open(comp, DIR_FLAGS, dir_fd=pfd)
+            os.close(pfd)
+            pfd = nfd
+        fd = os.open(parts[-1], flags | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=pfd)
+        return fd, pfd
+    except BaseException:
+        os.close(pfd)
+        raise
+
+
+# From scripts/ap-archive:3175-3189 (adapted to take absolute paths safely)
+def _open_dir_nofollow_abs(abs_dir):
+    """Open absolute directory `abs_dir` from `/` with `O_DIRECTORY | O_NOFOLLOW`.
+    Returns `("absent", None)`, `("error", None)`, or `("ok", dir_fd)`."""
+    if not abs_dir.startswith("/"):
+        return "error", None
+    parts = [p for p in abs_dir.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        return "error", None
+    try:
+        fd = os.open("/", DIR_FLAGS)
+    except OSError:
+        return "error", None
+    for comp in parts:
+        try:
+            nfd = os.open(comp, DIR_FLAGS, dir_fd=fd)
+        except FileNotFoundError:
+            os.close(fd)
+            return "absent", None
+        except OSError:
+            os.close(fd)
+            return "error", None
+        os.close(fd)
+        fd = nfd
+    return "ok", fd
+
+
+# From scripts/ap-archive:1845-1853
+def _read_fd_all(fd):
+    """Read an entire open regular file descriptor without mmap (avoids SIGBUS on concurrent truncation)."""
+    chunks = []
+    while True:
+        b = os.read(fd, 16 << 20)
+        if not b:
+            break
+        chunks.append(b)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+# From scripts/ap-archive:1856-1881 (adapted for absolute paths)
+def _open_regular_nofollow_abs(abs_path):
+    """Open absolute `abs_path` without following symlinks and verify regular file.
+    Returns `("absent", None)`, `("error", None)`, or `("ok", (fd, size))`."""
+    try:
+        fd, pfd = _open_abs_nofollow(abs_path)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "error", None
+    os.close(pfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return "error", None
+        return "ok", (fd, st.st_size)
+    except OSError:
+        os.close(fd)
+        return "error", None
+
+
+# ---- protection rules: names & repositories (scripts/ap-archive:3424-3636, 3660-3708, 4584-4605) ----
+
+# From scripts/ap-archive:3425-3426 (compiled regex equivalent; adds "private" from design part B)
+def _has_protected_word(text):
+    return _PROTECTED_RE.search(text) is not None
+
+
+# From scripts/ap-archive:3429-3430
+def _rstrip_one_nl(text):
+    return text[:-1] if text.endswith("\n") else text
+
+
+# From scripts/ap-archive:3433-3437
+def _git_env():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in ("LANGUAGE", "LANG")}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["LC_ALL"] = "C"
+    return env
+
+
+# From scripts/ap-archive:3440-3460 (strips AP_SHELF_ROOT prefix before word check)
+def name_protected(path):
+    """Rule N: True when any component holds a protected ASCII word or path is at/below /root/workspace/private."""
+    if not isinstance(path, str) or not path:
+        return True
+    abs_p = path if path.startswith("/") else "/" + path
+    try:
+        real_p = os.path.realpath(abs_p)
+        priv_root = _prefixed(DEFAULT_PRIVATE)
+        checked = [DEFAULT_PRIVATE, priv_root, os.path.realpath(priv_root)]
+    except (OSError, ValueError, UnicodeError):
+        return True
+    for cand in (_logical_path(abs_p), _logical_path(real_p)):
+        if any(_has_protected_word(c) for c in cand.split("/")):
+            return True
+    for p in checked:
+        pnorm = os.path.normpath(p)
+        prefix = pnorm if pnorm.endswith("/") else pnorm + "/"
+        for cand in (os.path.normpath(abs_p), _logical_path(abs_p), real_p, _logical_path(real_p)):
+            if cand == pnorm or cand.startswith(prefix):
+                return True
+    return False
+
+
+# From scripts/ap-archive:4584-4605 (stops at AP_SHELF_ROOT when set)
+def has_ancestor_git(dir_path):
+    """True when `dir_path` or any parent up to `/` (or AP_SHELF_ROOT) holds a `.git` entry (or cannot be stat'd)."""
+    stop = _root_prefix()
+    try:
+        starts = (os.path.normpath(dir_path), os.path.realpath(dir_path))
+    except OSError:
+        return True
+    for cur in starts:
+        while True:
+            try:
+                os.lstat(os.path.join(cur, ".git"))
+                return True
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            except OSError:
+                return True
+            if stop and os.path.normpath(cur) == stop:
+                break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    return False
+
+
+# From scripts/ap-archive:2059-2076
+def _decode_file_uri(raw_uri):
+    """Percent-decode a `file://` URI into an absolute path string, or None if malformed/non-local/undecodable."""
+    if "#" in raw_uri or "?" in raw_uri:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(raw_uri)
+    except ValueError:
+        return None
+    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
+        return None
+    if BAD_PCT_RE.search(parsed.path):
+        return None
+    try:
+        decoded = urllib.parse.unquote(parsed.path, encoding="utf-8", errors="strict")
+    except (UnicodeError, ValueError):
+        return None
+    if not decoded or "\x00" in decoded or not os.path.isabs(decoded):
+        return None
+    return decoded
+
+
+# From scripts/ap-archive:3489-3497
+def _config_val_protected(val):
+    if _has_protected_word(val):
+        return True
+    if val.startswith("/"):
+        return name_protected(val)
+    if val.lower().startswith("file://"):
+        p = _decode_file_uri(val)
+        return p is None or name_protected(p)
+    return False
+
+
+# From scripts/ap-archive:3500-3517
+def _config_protected(raw):
+    """Rule P: True when any location-bearing entry of `git config --list -z` holds a protected word or path."""
+    for entry in raw.decode("utf-8", "surrogateescape").split("\x00"):
+        if not entry:
+            continue
+        key, _, val = entry.partition("\n")
+        low = key.lower()
+        for suf in (".insteadof", ".pushinsteadof"):
+            if low.startswith("url.") and low.endswith(suf) and len(low) > 4 + len(suf):
+                if _config_val_protected(key[4:-len(suf)]) or _config_val_protected(val):
+                    return True
+                break
+        else:
+            if any(low.startswith(pre) and low.endswith(suf) and len(low) > len(pre) + len(suf)
+                   for pre, suf in (("remote.", ".url"), ("remote.", ".pushurl"),
+                                    ("submodule.", ".url"), ("includeif.", ".path"))) \
+                    or low in ("core.worktree", "include.path"):
+                if _config_val_protected(val):
+                    return True
+    return False
+
+
+# From scripts/ap-archive:3520-3566
+def _single_repo_protected(path, git_env, commons=None):
+    """Rule P for one directory: True when its Git repo has a protected common dir or protected config entry,
+    or on any failure except a confirmed non-repository with no `.git` entry up to `/`."""
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", path, "-c", "core.fsmonitor=false", *args],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=git_env, timeout=30,
+        )
+
+    top = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if top.returncode != 0:
+        if b"not a git repository" in (top.stderr or b"").lower() and not has_ancestor_git(path):
+            return False
+        return True
+    common = _rstrip_one_nl(top.stdout.decode("utf-8", "surrogateescape"))
+    if not common or not os.path.isabs(common) or name_protected(common):
+        return True
+    if commons is not None:
+        commons.append(common)
+    cfg = git("config", "--list", "--local", "--includes", "-z")
+    if cfg.returncode != 0 or _config_protected(cfg.stdout):
+        return True
+    wt_flag = git("config", "--local", "--no-includes", "--type=bool", "--get", "extensions.worktreeConfig")
+    if wt_flag.returncode == 1 and not wt_flag.stdout and not wt_flag.stderr:
+        return False
+    if wt_flag.returncode != 0:
+        return True
+    wt_val = _rstrip_one_nl(wt_flag.stdout.decode("utf-8", "surrogateescape"))
+    if wt_val == "false":
+        return False
+    if wt_val != "true":
+        return True
+    gdir_p = git("rev-parse", "--path-format=absolute", "--git-dir")
+    if gdir_p.returncode != 0:
+        return True
+    gdir = _rstrip_one_nl(gdir_p.stdout.decode("utf-8", "surrogateescape"))
+    if not gdir or not os.path.isabs(gdir) or name_protected(gdir):
+        return True
+    try:
+        os.lstat(os.path.join(gdir, "config.worktree"))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    wt_cfg = git("config", "--list", "--worktree", "--includes", "-z")
+    if wt_cfg.returncode != 0 or _config_protected(wt_cfg.stdout):
+        return True
+    return False
+
+
+# From scripts/ap-archive:3569-3625 (adds stop at AP_SHELF_ROOT when set)
+def repo_protected(path, cache=None):
+    """Rule P: judge path, realpath, and each repo's common dir up to `/` (or AP_SHELF_ROOT)."""
+    if not isinstance(path, str) or "\x00" in path or not os.path.isabs(path) or not os.path.isdir(path):
+        return True
+    norm_key = os.path.normpath(path)
+    if cache is not None:
+        rcache = cache.setdefault("repos", {})
+        if norm_key in rcache:
+            return rcache[norm_key]
+    stop = _root_prefix()
+    git_env = _git_env()
+    try:
+        written = norm_key
+        real = os.path.realpath(path)
+        commons = []
+        if _single_repo_protected(real, git_env, commons):
+            res = True
+        else:
+            seen = set()
+            queue = [written, real] + commons
+            qi = 0
+            res = False
+            while qi < len(queue) and not res:
+                start = queue[qi]
+                qi += 1
+                for s in (os.path.normpath(start), os.path.realpath(start)):
+                    cur = os.path.dirname(s)
+                    while cur not in seen:
+                        if stop and os.path.normpath(cur) == stop:
+                            break
+                        seen.add(cur)
+                        try:
+                            is_repo = False
+                            try:
+                                os.lstat(os.path.join(cur, ".git"))
+                                is_repo = True
+                            except (FileNotFoundError, NotADirectoryError):
+                                pass
+                            if not is_repo:
+                                found = 0
+                                for name in ("HEAD", "objects", "refs"):
+                                    try:
+                                        os.lstat(os.path.join(cur, name))
+                                        found += 1
+                                    except (FileNotFoundError, NotADirectoryError):
+                                        break
+                                is_repo = found == 3
+                            if is_repo:
+                                found_commons = []
+                                if _single_repo_protected(cur, git_env, found_commons):
+                                    res = True
+                                    break
+                                queue.extend(found_commons)
+                        except OSError:
+                            res = True
+                            break
+                        parent = os.path.dirname(cur)
+                        if parent == cur:
+                            break
+                        cur = parent
+                    if res:
+                        break
+    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
+        res = True
+    if cache is not None:
+        cache.setdefault("repos", {})[norm_key] = res
+    return res
+
+
+# From scripts/ap-archive:3660-3701 (resolves under AP_SHELF_ROOT when set)
+def _cwd_protected(v, cache=None):
+    """True when a session/conversation cwd fails N/P."""
+    if not isinstance(v, str) or "\x00" in v or not os.path.isabs(v):
+        return True
+    try:
+        v.encode("utf-8")
+        if name_protected(v):
+            return True
+        fs_v = _prefixed(v) if _root_prefix() and not v.startswith(_root_prefix() + "/") and v != _root_prefix() else v
+        try:
+            os.lstat(fs_v)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return True
+        else:
+            return (not os.path.isdir(fs_v)) or repo_protected(fs_v, cache=cache)
+        cur = os.path.normpath(fs_v)
+        stop = _root_prefix()
+        tail = []
+        while True:
+            if stop and cur == stop:
+                return False
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return False
+            tail.append(os.path.basename(cur))
+            cur = parent
+            try:
+                os.lstat(cur)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            if not os.path.isdir(cur):
+                return True
+            real_parent = os.path.realpath(cur)
+            if name_protected(real_parent) or name_protected(os.path.join(real_parent, *reversed(tail))):
+                return True
+            return repo_protected(real_parent, cache=cache)
+    except (OSError, ValueError, UnicodeError, RecursionError, subprocess.SubprocessError):
+        return True
+
+
+# From scripts/ap-archive:3704-3708
+def _cwd_protected_cached(path, cache):
+    cwds = cache.setdefault("cwds", {})
+    if path not in cwds:
+        cwds[path] = _cwd_protected(path, cache=cache)
+    return cwds[path]
+
+
+# ---- held-paths.json & protected-worktrees.json (scripts/ap-archive:1708-1768, 2164-2269) ----
+
+# From scripts/ap-archive:1708-1714
+def _valid_held_path(p):
+    if not isinstance(p, str) or "\x00" in p or not p.startswith("/") or p == "/":
+        return False
+    parts = p[1:].split("/")
+    if len(parts) < 2:
+        return False
+    return all(c and c not in (".", "..") for c in parts)
+
+
+# From scripts/ap-archive:1717-1739
+def _resolve_real_for_name(abs_p, cache):
+    if cache is None:
+        return os.path.realpath(abs_p)
+    parent, base = os.path.split(abs_p)
+    if not base or base in (".", "..") or "/./" in abs_p or "/../" in abs_p:
+        return os.path.realpath(abs_p)
+    try:
+        st = os.lstat(abs_p)
+    except FileNotFoundError:
+        is_link = False
+    except OSError:
+        return os.path.realpath(abs_p)
+    else:
+        is_link = stat.S_ISLNK(st.st_mode)
+    if is_link:
+        return os.path.realpath(abs_p)
+    parents = cache.setdefault("parents", {})
+    if parent in parents:
+        parent_real = parents[parent]
+    else:
+        parent_real = os.path.realpath(parent)
+        parents[parent] = parent_real
+    return os.path.join(parent_real, base)
+
+
+# From scripts/ap-archive:1742-1743
+def _claude_project_slug(path):
+    return re.sub(r"[^A-Za-z0-9]", "-", os.path.normpath(path))
+
+
+# From scripts/ap-archive:1746-1750
+def _path_at_or_below(p, target):
+    if not p or not target:
+        return False
+    prefix = target if target.endswith("/") else target + "/"
+    return p == target or p.startswith(prefix)
+
+
+# From scripts/ap-archive:1753-1765 (also compares logical unprefixed paths and optional ancestors)
+def _path_matches_held(path, held, cache, include_ancestors=False):
+    if not isinstance(path, str) or not path:
+        return False
+    abs_p = path if path.startswith("/") else "/" + path
+    cands = _path_variants(abs_p)
+    try:
+        real_p = _resolve_real_for_name(abs_p, cache)
+    except (OSError, ValueError, UnicodeError):
+        real_p = None
+    if real_p:
+        for v in (real_p, _logical_path(real_p)):
+            if v not in cands:
+                cands.append(v)
+    for h, h_real, _ in held:
+        for c in cands:
+            if _path_at_or_below(c, h) or _path_at_or_below(c, h_real):
+                return True
+            if include_ancestors and (_path_at_or_below(h, c) or _path_at_or_below(h_real, c)):
+                return True
+    return False
+
+
+# From scripts/ap-archive:2164-2228 (returns (tuple, ok) instead of raising Stop)
+def load_held_paths():
+    """Read and validate held-paths.json once. Returns `(entries, ok)`."""
+    path = _prefixed(DEFAULT_HELD_PATHS)
+    try:
+        fd, pfd = _open_abs_nofollow(path)
+    except OSError:
+        return (), False
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != os.geteuid()
+            or (stat.S_IMODE(st.st_mode) & 0o022) != 0
+            or st.st_size > HELD_PATHS_MAX_BYTES
+        ):
+            return (), False
+        chunks, total = [], 0
+        while True:
+            b = os.read(fd, HELD_PATHS_MAX_BYTES + 1 - total)
+            if not b:
+                break
+            chunks.append(b)
+            total += len(b)
+            if total > HELD_PATHS_MAX_BYTES:
+                return (), False
+        raw = b"".join(chunks)
+    except OSError:
+        return (), False
+    finally:
+        os.close(fd)
+        os.close(pfd)
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_object_pairs,
+                          parse_constant=_reject_json_constant)
+    except (ValueError, UnicodeError, RecursionError):
+        return (), False
+    if not isinstance(data, dict) or set(data.keys()) != {"schema_version", "held"}:
+        return (), False
+    sv, items = data["schema_version"], data["held"]
+    if type(sv) is not int or sv != 1 or not isinstance(items, list) or len(items) > HELD_PATHS_MAX_ENTRIES:
+        return (), False
+    out = []
+    cache = {"parents": {}}
+    for p in items:
+        if not _valid_held_path(p):
+            return (), False
+        try:
+            os.fsencode(p)
+        except (OSError, ValueError, UnicodeError):
+            return (), False
+        try:
+            real_p = _resolve_real_for_name(_prefixed(p) if _root_prefix() else p, cache)
+        except (OSError, ValueError, UnicodeError):
+            real_p = p
+        try:
+            os.fsencode(real_p)
+        except (OSError, ValueError, UnicodeError):
+            return (), False
+        s_raw = _claude_project_slug(p)
+        s_real = _claude_project_slug(_logical_path(real_p))
+        slugs = (s_raw,) if s_raw == s_real else (s_raw, s_real)
+        out.append((os.path.normpath(p), os.path.normpath(real_p), slugs))
+    return tuple(out), True
+
+
+def load_protected_worktrees():
+    """Read and validate /etc/agent-platform/protected-worktrees.json once. Returns `(paths_tuple, ok)`."""
+    path = _prefixed(DEFAULT_PROTECTED_WORKTREES)
+    try:
+        fd, pfd = _open_abs_nofollow(path)
+    except OSError:
+        return (), False
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != os.geteuid()
+            or (stat.S_IMODE(st.st_mode) & 0o022) != 0
+            or st.st_size > HELD_PATHS_MAX_BYTES
+        ):
+            return (), False
+        raw = _read_fd_all(fd)
+        if len(raw) > HELD_PATHS_MAX_BYTES:
+            return (), False
+    except OSError:
+        return (), False
+    finally:
+        os.close(fd)
+        os.close(pfd)
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_object_pairs,
+                          parse_constant=_reject_json_constant)
+    except (ValueError, UnicodeError, RecursionError):
+        return (), False
+    if not isinstance(data, dict) or not isinstance(data.get("paths"), list):
+        return (), False
+    out = []
+    for p in data["paths"]:
+        if not isinstance(p, str) or "\x00" in p or not os.path.isabs(p):
+            return (), False
+        norm = os.path.normpath(p)
+        out.append(norm)
+        log = _logical_path(norm)
+        if log != norm:
+            out.append(log)
+    return tuple(dict.fromkeys(out)), True
+
+
+def _path_matches_worktrees(path, protected_wts, include_ancestors=False):
+    if not protected_wts:
+        return False
+    cands = _path_variants(path)
+    for pw in protected_wts:
+        for c in cands:
+            if _path_at_or_below(c, pw) or (include_ancestors and _path_at_or_below(pw, c)):
+                return True
+    return False
+
+
+# ---- conversation & session workspace checks (scripts/ap-archive:1806-2160) ----
+
+# From scripts/ap-archive:1806-1842 (adapted to accept absolute paths directly)
+def _session_disk_jsonls(jsonl_path, session_dir):
+    """Absolute paths of all `.jsonl` files in the session (top file plus below `session_dir`); None if unreadable/unsafe."""
+    found = [jsonl_path]
+    seen = {jsonl_path}
+    if not session_dir:
+        return found
+    try:
+        st = os.lstat(session_dir)
+    except FileNotFoundError:
+        return found
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return found
+    stack = [session_dir]
+    while stack:
+        entries = lsdir(stack.pop())
+        if entries is None:
+            return None
+        for e in entries:
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                return None
+            if stat.S_ISDIR(est.st_mode):
+                stack.append(e.path)
+            elif e.name.endswith(".jsonl"):
+                if not stat.S_ISREG(est.st_mode):
+                    return None
+                if e.path not in seen:
+                    seen.add(e.path)
+                    found.append(e.path)
+    return found
+
+
+# From scripts/ap-archive:1918-1977 (also checks _cwd_protected_cached and protected_wts)
+def _scan_cwd_bytes(data, held, protected_wts, cache):
+    """Scan raw `.jsonl` bytes for unescaped `"cwd":` keys.
+    Returns `(protected_or_bad, found_cwd)`."""
+    found_cwd = False
+    seen_cwds = cache.setdefault("cwd_check", {})
+    data_len = len(data)
+    for m in CWD_KEY_RE.finditer(data):
+        bs = 0
+        j = m.start() - 1
+        while j >= 0 and data[j] == 0x5C:
+            bs += 1
+            j -= 1
+        if bs % 2 == 1:
+            continue
+        pos = m.end()
+        if pos >= data_len:
+            return True, found_cwd
+        b0 = data[pos]
+        if b0 == 0x22:  # '"'
+            sm = JSON_STR_RE.match(data, pos)
+            if sm is None:
+                return True, found_cwd
+            raw_val = sm.group(0)
+            cached = seen_cwds.get(raw_val)
+            if cached is None:
+                try:
+                    val = json.loads(raw_val)
+                except (ValueError, UnicodeError, RecursionError):
+                    return True, found_cwd
+                if not isinstance(val, str) or "\x00" in val:
+                    return True, found_cwd
+                try:
+                    os.fsencode(val)
+                except (OSError, ValueError, UnicodeError):
+                    return True, found_cwd
+                is_abs = os.path.isabs(val)
+                matched = is_abs and (
+                    _path_matches_held(val, held, cache)
+                    or _path_matches_worktrees(val, protected_wts)
+                    or _cwd_protected_cached(val, cache)
+                )
+                cached = (matched, is_abs)
+                seen_cwds[raw_val] = cached
+            matched, is_abs = cached
+            if matched:
+                return True, found_cwd
+            if is_abs:
+                found_cwd = True
+        elif b0 == 0x6E:  # 'n' -> null
+            end = pos + 4
+            if not data.startswith(b"null", pos) or (end < data_len and data[end] not in JSON_DELIM_BYTES):
+                return True, found_cwd
+        elif b0 == 0x7B or b0 == 0x5B:  # '{' or '['
+            continue
+        elif b0 == 0x2D or 0x30 <= b0 <= 0x39:  # '-' or '0'-'9' -> number
+            nm = JSON_NUM_RE.match(data, pos)
+            if nm is None:
+                return True, found_cwd
+            end = nm.end()
+            if end < data_len and data[end] not in JSON_DELIM_BYTES:
+                return True, found_cwd
+        else:
+            return True, found_cwd
+    return False, found_cwd
+
+
+# From scripts/ap-archive:1980-2019 (checks held, protected_wts, and _cwd_protected)
+def _session_cwds_protected(jsonl_path, session_dir, held, protected_wts, cache):
+    """True unless every `.jsonl` is a readable regular file, every unescaped `"cwd":` is valid,
+    at least one absolute string `cwd` is found, and none is held or protected."""
+    jsonl_paths = _session_disk_jsonls(jsonl_path, session_dir)
+    if jsonl_paths is None:
+        return True
+    found_cwd = False
+    for path in jsonl_paths:
+        state, info = _open_regular_nofollow_abs(path)
+        if state != "ok":
+            return True
+        fd, _ = info
+        try:
+            data = _read_fd_all(fd)
+        except OSError:
+            return True
+        finally:
+            os.close(fd)
+        bad_or_prot, file_found_cwd = _scan_cwd_bytes(data, held, protected_wts, cache)
+        if bad_or_prot:
+            return True
+        if file_found_cwd:
+            found_cwd = True
+    return not found_cwd
+
+
+def _unit_cwds_protected(run_jsons, jsonls, held, protected_wts, cache):
+    """True when any *.run.json or *.jsonl in a runs/work unit has a protected cwd or unreadable/bad *.run.json."""
+    def read_reg(path):
+        state, info = _open_regular_nofollow_abs(path)
+        if state != "ok":
+            return None
+        fd, _ = info
+        try:
+            return _read_fd_all(fd)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+
+    for path in run_jsons:
+        data = read_reg(path)
+        if data is None:
+            return True
+        try:
+            obj = json.loads(data.decode("utf-8"), object_pairs_hook=_no_dup_object_pairs,
+                             parse_constant=_reject_json_constant)
+        except (ValueError, UnicodeError, RecursionError):
+            return True
+        if not isinstance(obj, dict):
+            return True
+        val = obj.get("cwd")
+        if val is not None and (
+            not isinstance(val, str) or _path_matches_held(val, held, cache)
+            or _path_matches_worktrees(val, protected_wts) or _cwd_protected_cached(val, cache)
+        ):
+            return True
+    for path in jsonls:
+        data = read_reg(path)
+        if data is None or _scan_cwd_bytes(data, held, protected_wts, cache)[0]:
+            return True
+    return False
+
+
+# From scripts/ap-archive:2022-2056
+def _extract_proto_file_uris(raw):
+    """Extract length-prefixed `file://` byte strings from a protobuf blob."""
+    out = []
+    had_malformed = False
+    pos = raw.find(FILE_URI_PREFIX)
+    while pos != -1:
+        if pos < 1:
+            had_malformed = True
+            pos = raw.find(FILE_URI_PREFIX, pos + len(FILE_URI_PREFIX))
+            continue
+        last = raw[pos - 1]
+        if last >= 0x80:
+            had_malformed = True
+            pos = raw.find(FILE_URI_PREFIX, pos + len(FILE_URI_PREFIX))
+            continue
+        if pos >= 2 and raw[pos - 2] >= 0x80:
+            if pos >= 3 and raw[pos - 3] >= 0x80:
+                had_malformed = True
+                pos = raw.find(FILE_URI_PREFIX, pos + len(FILE_URI_PREFIX))
+                continue
+            length = (raw[pos - 2] & 0x7f) | (last << 7)
+        else:
+            length = last
+        if length < len(FILE_URI_PREFIX) or pos + length > len(raw):
+            had_malformed = True
+            pos = raw.find(FILE_URI_PREFIX, pos + len(FILE_URI_PREFIX))
+            continue
+        uri_bytes = raw[pos:pos + length]
+        if FILE_URI_BAD_BYTE_RE.search(uri_bytes):
+            had_malformed = True
+            pos = raw.find(FILE_URI_PREFIX, pos + len(FILE_URI_PREFIX))
+            continue
+        out.append(uri_bytes)
+        pos = raw.find(FILE_URI_PREFIX, pos + length)
+    return out, had_malformed
+
+
+# From scripts/ap-archive:2079-2108
+def _agy_db_uris(db_abs):
+    """Return `(paths, had_error)` for `file://` URIs in `trajectory_metadata_blob.data` (opened immutable=1)."""
+    uri = "file:" + urllib.parse.quote(db_abs, safe="/") + "?mode=ro&immutable=1"
+    conn = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+        rows = conn.execute("SELECT data FROM trajectory_metadata_blob").fetchall()
+    except (sqlite3.Error, OSError, ValueError):
+        return [], True
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+    paths = []
+    had_error = False
+    for (data,) in rows:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            return [], True
+        raw_bytes, malformed = _extract_proto_file_uris(bytes(data))
+        if malformed:
+            return [], True
+        for b in raw_bytes:
+            try:
+                u = b.decode("utf-8")
+            except UnicodeError:
+                return [], True
+            p = _decode_file_uri(u)
+            if p is None:
+                return [], True
+            paths.append(p)
+    return paths, had_error
+
+
+# From scripts/ap-archive:2111-2133 (distinguishes 'bad_path' symlink/non-regular vs 'bad_open' wal/stray/missing)
+def _agy_conv_check(cli_root, sid):
+    """Return 'ok', 'absent', 'bad_path', or 'bad_open' for `conversations/<sid>*`."""
+    if not cli_root or not UUID_RE.fullmatch(sid):
+        return "bad_path"
+    sid_low = sid.lower()
+    conv_abs = os.path.join(cli_root, "conversations")
+    db_base = f"{sid_low}.db"
+    allowed = {db_base, db_base + "-wal", db_base + "-shm"}
+    conv_state, conv_fd = _open_dir_nofollow_abs(conv_abs)
+    if conv_state != "ok":
+        return "absent" if conv_state == "absent" else "bad_path"
+    try:
+        try:
+            disk = [n for n in os.listdir(conv_fd) if n.split(".", 1)[0].lower() == sid_low]
+        except OSError:
+            return "bad_path"
+        if not disk:
+            return "absent"
+        if db_base not in disk:
+            return "bad_open"
+        if any(n not in allowed for n in disk):
+            return "bad_open"
+        for n in disk:
+            try:
+                est = os.lstat(n, dir_fd=conv_fd)
+            except OSError:
+                return "bad_path"
+            if not stat.S_ISREG(est.st_mode):
+                return "bad_path"
+            if n == db_base + "-wal" and est.st_size != 0:
+                return "bad_open"
+        try:
+            db_fd = os.open(db_base, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=conv_fd)
+        except OSError:
+            return "bad_path"
+        try:
+            return "ok" if stat.S_ISREG(os.fstat(db_fd).st_mode) else "bad_path"
+        finally:
+            os.close(db_fd)
+    finally:
+        os.close(conv_fd)
+
+
+# From scripts/ap-archive:2136-2160 (also checks _cwd_protected_cached and protected_wts)
+def _agy_session_protected(db_abs, held, protected_wts, cache):
+    """True unless the AGY `.db` yields valid `file://` URIs and none is held or protected."""
+    if not db_abs:
+        return True
+    paths, had_error = _agy_db_uris(db_abs)
+    if had_error or not paths:
+        return True
+    for p in paths:
+        if _path_matches_held(p, held, cache):
+            return True
+        if _path_matches_worktrees(p, protected_wts):
+            return True
+        if _cwd_protected_cached(p, cache):
+            return True
+    return False
+
+
+# ---- /proc scan: open files, mapped files, cwds, active AGY UUIDs (scripts/ap-archive:3146, 4414, 5237) ----
+
+def scan_proc():
+    """Read /proc once. Returns dict with ok, open_inos, cwds, map_paths, active_agy_ids."""
+    base = _prefixed(DEFAULT_PROC)
+    res = {"ok": False, "open_inos": set(), "cwds": set(), "map_paths": set(), "active_agy_ids": set()}
+    try:
+        pids = [n for n in os.listdir(base) if n.isdigit()]
+    except OSError:
+        return res
+    open_inos = res["open_inos"]
+    cwds = res["cwds"]
+    map_paths = res["map_paths"]
+    active_agy = res["active_agy_ids"]
+    for pid in pids:
+        pdir = os.path.join(base, pid)
+        # open_inodes (scripts/ap-archive:3146-3173)
+        try:
+            with os.scandir(os.path.join(pdir, "fd")) as it:
+                fds = list(it)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return res
+        for e in fds:
+            try:
+                st = os.stat(e.path)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                return res
+            open_inos.add((st.st_dev, st.st_ino))
+        # proc_cwds (scripts/ap-archive:4414-4430)
+        try:
+            target = os.readlink(os.path.join(pdir, "cwd"))
+            cwds.add(os.path.normpath(target))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return res
+        # mapped files via map_files (when present) and maps
+        try:
+            with os.scandir(os.path.join(pdir, "map_files")) as it:
+                mfs = list(it)
+        except (FileNotFoundError, ProcessLookupError):
+            mfs = []
+        except OSError:
+            return res
+        for e in mfs:
+            try:
+                st = os.stat(e.path)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                return res
+            open_inos.add((st.st_dev, st.st_ino))
+        try:
+            with open(os.path.join(pdir, "maps"), "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    parts = line.split(None, 5)
+                    if len(parts) == 6:
+                        mp = parts[5].strip()
+                        if mp.endswith(" (deleted)"):
+                            mp = mp[:-10]
+                        if mp.startswith("/"):
+                            map_paths.add(os.path.normpath(mp))
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        except OSError:
+            return res
+        # _active_agy_session_ids (scripts/ap-archive:5237-5272)
+        try:
+            with open(os.path.join(pdir, "cmdline"), "rb") as f:
+                cmd = f.read().decode("utf-8", "replace")
+            for m in UUID_RE.findall(cmd):
+                active_agy.add(m.lower())
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        except OSError:
+            return res
+        for e in fds:
+            try:
+                target = os.readlink(e.path)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                return res
+            if "/.gemini/antigravity-cli/" in target:
+                for m in UUID_RE.findall(target):
+                    active_agy.add(m.lower())
+    res["ok"] = True
+    return res
+
+
+def scan_claude_sessions():
+    """Read /root/.claude/sessions/*.json; returns {'ok': bool, 'ids': set[str]}."""
+    base = _prefixed(DEFAULT_CLAUDE_SESSIONS)
+    res = {"ok": False, "ids": set()}
+    try:
+        st = os.lstat(base)
+    except FileNotFoundError:
+        res["ok"] = True
+        return res
+    except OSError:
+        return res
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return res
+    entries = lsdir(base)
+    if entries is None:
+        return res
+    for e in entries:
+        if not e.name.endswith(".json"):
+            continue
+        state, info = _open_regular_nofollow_abs(e.path)
+        if state != "ok":
+            return {"ok": False, "ids": set()}
+        fd, _ = info
+        try:
+            raw = _read_fd_all(fd)
+        except OSError:
+            return {"ok": False, "ids": set()}
+        finally:
+            os.close(fd)
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeError, RecursionError):
+            return {"ok": False, "ids": set()}
+        if not isinstance(obj, dict):
+            return {"ok": False, "ids": set()}
+        sid = obj.get("sessionId")
+        if sid is not None:
+            if not isinstance(sid, str):
+                return {"ok": False, "ids": set()}
+            if sid.strip():
+                res["ids"].add(sid.strip().lower())
+    res["ok"] = True
+    return res
+
+
+def _any_under(unit_paths, targets):
+    """True when any path in `targets` equals or lies below any variant of `unit_paths`."""
+    if not targets:
+        return False
+    for up in unit_paths:
+        for v in _path_variants(up):
+            prefix = v if v.endswith("/") else v + "/"
+            for t in targets:
+                if t == v or t.startswith(prefix):
+                    return True
+    return False
+
+
+# ---- named references: systemd, cron, settings.json, bin symlinks ----
+
+def scan_named():
+    """Collect absolute path references and symlink targets once. Returns dict with ok, paths, bin_targets, text."""
+    res = {"ok": False, "paths": set(), "bin_targets": set(), "text": ""}
+    texts = []
+    paths = res["paths"]
+    bin_targets = res["bin_targets"]
+
+    def read_text_file(fpath):
+        try:
+            with open(fpath, "rb") as f:
+                data = f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        texts.append(data)
+        for m in _ABS_PATH_RE.findall(data):
+            paths.add(os.path.normpath(m))
+        return True
+
+    def walk_text_dir(dpath):
+        full = _prefixed(dpath)
+        try:
+            os.lstat(full)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        stack = [full]
+        seen_dirs = set()
+        while stack:
+            cur = stack.pop()
+            try:
+                dst = os.stat(cur)
+                did = (dst.st_dev, dst.st_ino)
+                if did in seen_dirs:
+                    continue
+                seen_dirs.add(did)
+                with os.scandir(cur) as it:
+                    entries = list(it)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            for e in entries:
+                try:
+                    est = e.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return False
+                if stat.S_ISLNK(est.st_mode):
+                    try:
+                        tgt = os.readlink(e.path)
+                    except OSError:
+                        continue
+                    if tgt == "/dev/null":
+                        continue
+                    resolved = os.path.normpath(tgt if os.path.isabs(tgt) else os.path.join(cur, tgt))
+                    paths.add(resolved)
+                    continue
+                if stat.S_ISDIR(est.st_mode):
+                    stack.append(e.path)
+                elif stat.S_ISREG(est.st_mode):
+                    if not read_text_file(e.path):
+                        return False
+        return True
+
+    for d in DEFAULT_SYSTEMD_DIRS:
+        if not walk_text_dir(d):
+            return res
+    for f in DEFAULT_CRON_FILES:
+        if not read_text_file(_prefixed(f)):
+            return res
+    for d in DEFAULT_CRON_DIRS:
+        if not walk_text_dir(d):
+            return res
+    if not read_text_file(_prefixed(DEFAULT_CLAUDE_SETTINGS)):
+        return res
+    for d in DEFAULT_BIN_DIRS:
+        full = _prefixed(d)
+        try:
+            with os.scandir(full) as it:
+                entries = list(it)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return res
+        for e in entries:
+            try:
+                if e.is_symlink():
+                    tgt = os.readlink(e.path)
+                    if tgt == "/dev/null":
+                        continue
+                    resolved = os.path.normpath(tgt if os.path.isabs(tgt) else os.path.join(full, tgt))
+                    bin_targets.add(resolved)
+                    try:
+                        bin_targets.add(os.path.realpath(e.path))
+                    except OSError:
+                        pass
+            except OSError:
+                return res
+    res["text"] = "\n".join(texts)
+    res["ok"] = True
+    return res
+
+
+def is_named(unit_paths, named):
+    if not named["ok"]:
+        return True
+    ref_paths = named["paths"]
+    bin_targets = named["bin_targets"]
+    text = named["text"]
+    for up in unit_paths:
+        for v in _path_variants(up):
+            prefix = v if v.endswith("/") else v + "/"
+            for t in bin_targets:
+                if t == v or t.startswith(prefix):
+                    return True
+            for r in ref_paths:
+                if r == v or r.startswith(prefix):
+                    return True
+            if v in text:
+                pat = re.compile(re.escape(v) + r"(?=$|[/\s\"'`,;:\)])")
+                if pat.search(text):
+                    return True
+    return False
+
+
+# ---- store reads: holds, intents, units (scripts/ap-archive:2848-2956, 4305-4412) ----
+
+# From scripts/ap-archive:2848-2866
+def ont(args, body):
+    """One read-only call of `ont` with request on stdin."""
+    env = {k: v for k, v in os.environ.items() if k != "ONT_ROLE"}
+    try:
+        done = subprocess.run(["ont"] + args, input=dumps(body).encode(), stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, env=env, timeout=120)
+        v = json.loads(done.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "unreadable", None
+    if not isinstance(v, dict):
+        return "unreadable", None
+    if v.get("status") == "refused" and isinstance(v.get("code"), str):
+        return "refused", v["code"]
+    if v.get("status") != "ok" or not isinstance(v.get("result"), dict):
+        return "unreadable", None
+    return "ok", v["result"]
+
+
+# From scripts/ap-archive:4305-4316
+def head_field(obj, name):
+    head = obj.get("head")
+    if isinstance(head, dict):
+        fields = head.get("fields")
+    else:
+        obs = [ob for ob in obj.get("observations") or [] if isinstance(ob, dict) and ob.get("revision") == head]
+        fields = obs[0].get("fields") if obs else None
+    if not isinstance(fields, dict):
+        return None
+    v = fields.get(name)
+    return v.get("value") if isinstance(v, dict) and v.get("kind") == "value" else None
+
+
+# From scripts/ap-archive:4319-4337 (returns (list, ok) instead of raising Stop)
+def ont_search_all(object_type):
+    """Every page of `ont search` of `object_type` (limit 1000). Returns `(objects, ok)`."""
+    q, out = {"object_type": object_type, "limit": 1000}, []
+    while True:
+        kind, r = ont(["search"], q)
+        if kind != "ok":
+            return [], False
+        basis = r.get("basis")
+        if not isinstance(basis, dict) or basis.get("qualified") is not True:
+            return [], False
+        objs = r.get("objects")
+        if not isinstance(objs, list):
+            return [], False
+        out.extend(o for o in objs if isinstance(o, dict))
+        c = r.get("continuation")
+        if c is None:
+            break
+        if not isinstance(c, str) or c == q.get("continuation"):
+            return [], False
+        q = dict(q, continuation=c)
+    return out, True
+
+
+# From scripts/ap-archive:4340-4350
+def unit_intent_dir(unit_id, intent_dirs):
+    kind, got = ont(["get"], {"id": unit_id})
+    if kind != "ok":
+        return None
+    objs = got.get("objects")
+    if not isinstance(objs, list) or len(objs) != 1 or not isinstance(objs[0], dict):
+        return None
+    iref = head_field(objs[0], "intent")
+    if isinstance(iref, dict) and isinstance(iref.get("native_key"), str):
+        return intent_dirs.get(iref["native_key"])
+    return None
+
+
+# From scripts/ap-archive:4353-4395 (also collects open units and closed_unit_keys)
+def load_store_state():
+    """Load intents, holds, and units from the store once."""
+    empty = {
+        "ok": False, "excluded_dirs": set(), "effects": [],
+        "unresolved_holds": [], "closed_units": set(), "held_units": set(), "unit_intent_dirs": {},
+    }
+    intents, ok = ont_search_all("intent")
+    if not ok:
+        return empty
+    holds, ok = ont_search_all("hold")
+    if not ok:
+        return empty
+    units, ok = ont_search_all("unit")
+    if not ok:
+        return empty
+    excluded_dirs, intent_dirs, effects, unresolved = set(), {}, [], []
+    closed_units, held_units, unit_intent_keys = set(), set(), {}
+    for o in intents:
+        oid = o.get("id")
+        key = oid.get("native_key") if isinstance(oid, dict) else None
+        status = head_field(o, "status")
+        d = head_field(o, "directory")
+        norm = os.path.normpath(d) if isinstance(d, str) and d.strip() else None
+        if isinstance(key, str) and norm:
+            intent_dirs[key] = norm
+            log = _logical_path(norm)
+            if log != norm:
+                excluded_dirs_add = (norm, log)
+            else:
+                excluded_dirs_add = (norm,)
+            if status not in ("met", "retired"):
+                excluded_dirs.update(excluded_dirs_add)
+    for o in units:
+        oid = o.get("id")
+        ukey = oid.get("native_key") if isinstance(oid, dict) else None
+        state = head_field(o, "state")
+        iref = head_field(o, "intent")
+        if isinstance(ukey, str):
+            if state in CLOSED_UNIT_STATES:
+                closed_units.add(ukey)
+            if isinstance(iref, dict) and isinstance(iref.get("native_key"), str):
+                unit_intent_keys[ukey] = iref["native_key"]
+                if state not in CLOSED_UNIT_STATES:
+                    d = intent_dirs.get(iref["native_key"])
+                    if d:
+                        excluded_dirs.add(d)
+                        excluded_dirs.add(_logical_path(d))
+    for o in holds:
+        if head_field(o, "status") != "active":
+            continue
+        oid = o.get("id")
+        hkey = oid.get("native_key") if isinstance(oid, dict) and isinstance(oid.get("native_key"), str) else "unknown"
+        eff = head_field(o, "effect")
+        has_effect = isinstance(eff, str) and bool(eff.strip())
+        if has_effect:
+            effects.append(eff)
+        subj = head_field(o, "subject")
+        if isinstance(subj, dict) and subj.get("object_type") == "intent":
+            d = intent_dirs.get(subj.get("native_key"))
+            if d:
+                excluded_dirs.add(d)
+                excluded_dirs.add(_logical_path(d))
+            else:
+                unresolved.append(hkey)
+        elif isinstance(subj, dict) and subj.get("object_type") == "unit":
+            uk = subj.get("native_key")
+            if isinstance(uk, str):
+                held_units.add(uk)
+            d = intent_dirs.get(unit_intent_keys.get(uk)) if isinstance(uk, str) else None
+            if not d:
+                d = unit_intent_dir(subj, intent_dirs)
+            if d:
+                excluded_dirs.add(d)
+                excluded_dirs.add(_logical_path(d))
+            else:
+                unresolved.append(hkey)
+        elif subj is None or (isinstance(subj, dict) and subj.get("object_type") == "host"):
+            if not has_effect:
+                unresolved.append(hkey)
+        else:
+            unresolved.append(hkey)
+    return {
+        "ok": True, "excluded_dirs": excluded_dirs, "effects": effects,
+        "unresolved_holds": sorted(unresolved), "closed_units": closed_units, "held_units": held_units,
+        "unit_intent_dirs": {uk: intent_dirs[ik] for uk, ik in unit_intent_keys.items() if ik in intent_dirs},
+    }
+
+
+# From scripts/ap-archive:4398-4404
+def dir_conflicts(path, excluded_dirs):
+    """True when `path` equals, is above, or is below any directory in `excluded_dirs`."""
+    for p in _path_variants(path):
+        for e in excluded_dirs:
+            if p == e or p.startswith(e + "/") or e.startswith(p + "/"):
+                return True
+    return False
+
+
+# From scripts/ap-archive:4407-4411
+def effect_matches(name, path, effects):
+    """True when an active hold's effect text names this unit."""
+    pat = re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(name) + r"(?![A-Za-z0-9_.-])")
+    variants = _path_variants(path)
+    return any(any(v in eff for v in variants) or pat.search(eff) for eff in effects)
+
+
+def store_blocks(unit, store):
+    if not store["ok"]:
+        return True
+    if store["unresolved_holds"]:
+        return True
+    if unit.get("unit_key") and unit["unit_key"] in store["held_units"]:
+        return True
+    for p in unit["paths"]:
+        if dir_conflicts(p, store["excluded_dirs"]):
+            return True
+        name = os.path.basename(os.path.normpath(p))
+        if name and effect_matches(name, p, store["effects"]):
+            return True
+    return False
+
+
+# ---- keyfile check (gate 8) ----
+
+# From scripts/ap-private-copy:27-32, 76-78 (lines 33-40 GIT_CONFIG_SECRET omitted: gate 7 rejects every repo).
+CRED_RE = re.compile(
+    r"(^|[._-])(credentials?|secrets?|service[-_]account|tokens?|cookies?|password)([._-].*)?\.(json|ya?ml|toml|ini|conf|txt)$"
+    r"|\.(pem|key|p12|pfx|kdbx|jks|cred|credentials|secret|secrets|token|env)$|^\.env",
+    re.I,
+)
+CRED_NAMES = frozenset({
+    ".env", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "rclone.conf",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "auth.json", "token.json", "tokens.json", "credentials",
+})
+CRED_DIRS = frozenset({".ssh", ".gnupg"})
+
+
+def is_keyfile(name, path=""):
+    if path and CRED_DIRS.intersection(_logical_path(path).split(os.sep)):
+        return True
+    low = name.lower()
+    if low in CRED_NAMES or CRED_RE.search(name):
+        return True
+    if low.startswith("credentials"):
+        return True
+    return low.startswith(("service-account", "token")) and low.endswith(".json")
+
+
+# ---- lock helpers (scripts/ap-archive:4709-4726, 4786-4817) ----
+
+# From scripts/ap-archive:4709-4726
+def _lock_file_busy(lock_path):
+    if not os.path.exists(lock_path) or os.path.islink(lock_path):
+        return False
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+# From scripts/ap-archive:4786-4817
+def _lock_file_busy_readonly(lock_path, fail_on_nonregular=False):
+    try:
+        lst = os.lstat(lock_path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        return fail_on_nonregular
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return fail_on_nonregular
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+# ---- unit discovery ----
+
+def _has_homes_component(path):
+    return "homes" in _logical_path(path).split("/")
+
+
+def discover_helium():
+    """AGY conversations under /root/.agy-accounts/<a>/.gemini/antigravity-cli and /root/.gemini/antigravity-cli."""
+    # Adapted from scripts/ap-archive:5275-5321 (adds /root/.gemini/antigravity-cli; keeps all UUIDs for gate reporting)
+    cli_roots = []
+    accts_root = _prefixed(DEFAULT_AGY_ACCOUNTS)
+    for acct in lsdir(accts_root) or []:
+        if acct.is_dir(follow_symlinks=False):
+            cli_roots.append(os.path.join(acct.path, ".gemini", "antigravity-cli"))
+    cli_roots.append(_prefixed(DEFAULT_AGY_GEMINI))
+    units = []
+    for cli_root in cli_roots:
+        groups = {}
+        for sub in ("brain", "conversations"):
+            sub_dir = os.path.join(cli_root, sub)
+            for e in lsdir(sub_dir) or []:
+                sid = e.name.split(".", 1)[0]
+                if not UUID_RE.fullmatch(sid):
+                    continue
+                groups.setdefault(sid.lower(), []).append(e.path)
+        for sid_low, paths in sorted(groups.items()):
+            db_cand = os.path.join(cli_root, "conversations", f"{sid_low}.db")
+            db_abs = db_cand if any(p == db_cand for p in paths) else None
+            units.append({
+                "kind": "helium",
+                "root": cli_root,
+                "paths": sorted(paths),
+                "cli_root": cli_root,
+                "sid": sid_low,
+                "db_abs": db_abs,
+            })
+    return units
+
+
+def discover_claude():
+    """Claude sessions under /root/.claude/projects and Codex sessions under /root/.codex/sessions (never homes)."""
+    units = []
+    proj_root = _prefixed(DEFAULT_CLAUDE_PROJECTS)
+    for proj in lsdir(proj_root) or []:
+        if proj.name == "homes":
+            continue
+        if not proj.is_dir(follow_symlinks=False):
+            continue
+        for e in lsdir(proj.path) or []:
+            if e.name == "homes" or not e.name.endswith(".jsonl") or len(e.name) <= len(".jsonl"):
+                continue
+            if _has_homes_component(e.path):
+                continue
+            base = e.name[:-len(".jsonl")]
+            dir_path = os.path.join(proj.path, base)
+            paths = [e.path]
+            try:
+                os.lstat(dir_path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                paths.append(dir_path)
+            else:
+                paths.append(dir_path)
+            units.append({
+                "kind": "claude",
+                "root": proj_root,
+                "paths": sorted(paths),
+                "jsonl_path": e.path,
+                "session_dir": dir_path if len(paths) == 2 else None,
+            })
+    codex_root = _prefixed(DEFAULT_CODEX_SESSIONS)
+    if lsdir(codex_root) is not None:
+        stack = [codex_root]
+        while stack:
+            cur = stack.pop()
+            for e in lsdir(cur) or []:
+                if e.name == "homes":
+                    continue
+                if _has_homes_component(e.path):
+                    continue
+                try:
+                    est = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(est.st_mode):
+                    stack.append(e.path)
+                elif (stat.S_ISREG(est.st_mode) or stat.S_ISLNK(est.st_mode)) and e.name.endswith(".jsonl"):
+                    units.append({
+                        "kind": "claude",
+                        "root": codex_root,
+                        "paths": [e.path],
+                        "jsonl_path": e.path,
+                        "session_dir": None,
+                    })
+    units.sort(key=lambda u: u["paths"][0])
+    return units
+
+
+def _runs_excluded(name):
+    return name == "cases" or name == "host-cases.json" or "gate-mol" in name
+
+
+def discover_runs(store):
+    """evals/intake/*, closed units/* (never _base), reviews/* (never kept), corpus-releases/* (never current/previous)."""
+    units = []
+    # evals/intake
+    intake = _prefixed(DEFAULT_EVALS_INTAKE)
+    for e in lsdir(intake) or []:
+        if _runs_excluded(e.name):
+            continue
+        try:
+            est = e.stat(follow_symlinks=False)
+        except OSError:
+            est = None
+        if est is not None and (stat.S_ISDIR(est.st_mode) or stat.S_ISLNK(est.st_mode)):
+            units.append({"kind": "runs", "root": intake, "paths": [e.path]})
+    # units (from scripts/ap-archive:4682-4706)
+    units_root = _prefixed(DEFAULT_UNITS)
+    for e in lsdir(units_root) or []:
+        if e.name == "_base" or _runs_excluded(e.name):
+            continue
+        if store["ok"] and e.name not in store["closed_units"]:
+            continue
+        try:
+            est = e.stat(follow_symlinks=False)
+        except OSError:
+            est = None
+        if est is not None and (stat.S_ISDIR(est.st_mode) or stat.S_ISLNK(est.st_mode)):
+            units.append({"kind": "runs", "root": units_root, "paths": [e.path], "unit_key": e.name})
+    # reviews
+    reviews = _prefixed(DEFAULT_REVIEWS)
+    for e in lsdir(reviews) or []:
+        if e.name == "kept" or _runs_excluded(e.name):
+            continue
+        try:
+            est = e.stat(follow_symlinks=False)
+        except OSError:
+            est = None
+        if est is not None and (stat.S_ISDIR(est.st_mode) or stat.S_ISLNK(est.st_mode)):
+            units.append({"kind": "runs", "root": reviews, "paths": [e.path]})
+    # corpus-releases (from scripts/ap-archive:4729-4765)
+    corpus = _prefixed(DEFAULT_CORPUS_RELEASES)
+    if lsdir(corpus) is not None:
+        busy = any(_lock_file_busy(os.path.join(corpus, n)) for n in (".build.lock", ".current.lock"))
+        keep, current_ok = set(), False
+        try:
+            with open(os.path.join(corpus, "current.json"), "rb") as f:
+                cur = json.loads(f.read().decode("utf-8"))
+            if isinstance(cur, dict) and isinstance(cur.get("release_id"), str) and cur["release_id"].strip():
+                keep.add(cur["release_id"].strip())
+                prev = cur.get("previous")
+                if isinstance(prev, str) and prev.strip():
+                    keep.add(prev.strip())
+                current_ok = True
+        except (OSError, ValueError):
+            current_ok = False
+        for e in lsdir(corpus) or []:
+            if e.name.startswith(".") or e.name in keep or _runs_excluded(e.name):
+                continue
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                est = None
+            if est is not None and (stat.S_ISDIR(est.st_mode) or stat.S_ISLNK(est.st_mode)):
+                u = {"kind": "runs", "root": corpus, "paths": [e.path]}
+                if busy:
+                    u["force_open"] = True
+                if not current_ok:
+                    u["force_protected"] = True
+                units.append(u)
+    units.sort(key=lambda u: u["paths"][0])
+    return units
+
+
+def discover_work():
+    """Each directory under /root/workspace/work and /root/workspace/archive."""
+    units = []
+    for raw_root in (DEFAULT_WORK, DEFAULT_ARCHIVE_ROOT):
+        root = _prefixed(raw_root)
+        for e in lsdir(root) or []:
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                est = None
+            if est is not None and (stat.S_ISDIR(est.st_mode) or stat.S_ISLNK(est.st_mode)):
+                units.append({"kind": "work", "root": root, "paths": [e.path]})
+    units.sort(key=lambda u: u["paths"][0])
+    return units
+
+
+def discover_dumps(now_ns):
+    """ap-pg-YYYYMMDDTHHMMSSZ.dump excluding the newest three and those of the last day."""
+    # Adapted from scripts/ap-archive:4830-4853 (keeps newest 3 instead of 2; excludes last 1 day)
+    root = _prefixed(DEFAULT_PG_DUMPS)
+    entries = lsdir(root)
+    if entries is None:
+        return []
+    busy = _lock_file_busy_readonly(os.path.join(root, DUMP_DAILY_LOCK), fail_on_nonregular=True)
+    last_day_ns = now_ns - DAY_NS
+    candidates = []
+    for e in entries:
+        if not PG_DUMP_RE.match(e.name):
+            continue
+        try:
+            est = e.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(est.st_mode) or stat.S_ISLNK(est.st_mode):
+            candidates.append((est.st_mtime_ns, e.name, e.path))
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    units = []
+    for mtime_ns, _, path in candidates[PG_DUMPS_KEEP_NEWEST:]:
+        if mtime_ns >= last_day_ns:
+            continue
+        u = {"kind": "dumps", "root": root, "paths": [path]}
+        if busy:
+            u["force_open"] = True
+        units.append(u)
+    units.sort(key=lambda u: u["paths"][0])
+    return units
+
+
+def discover_row(kind, store, now_ns):
+    if kind == "helium":
+        return discover_helium()
+    if kind == "claude":
+        return discover_claude()
+    if kind == "runs":
+        return discover_runs(store)
+    if kind == "work":
+        return discover_work()
+    if kind == "dumps":
+        return discover_dumps(now_ns)
+    return []
+
+
+# ---- single-pass walk & gate ----
+
+def _part_strictly_below_root(part_path, root_path):
+    """True when part_path has no symlink parent below root, is not a symlink, and realpath is strictly below real root."""
+    try:
+        root_real = os.path.realpath(root_path)
+        root_norm = os.path.normpath(root_path)
+        part_norm = os.path.normpath(part_path)
+        if not part_norm.startswith(root_norm + "/"):
+            return False
+        rel = os.path.relpath(part_norm, root_norm)
+        parts = rel.split("/")
+        if any(c in ("", ".", "..") for c in parts):
+            return False
+        cur = root_norm
+        for c in parts:
+            cur = os.path.join(cur, c)
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode):
+                return False
+        part_real = os.path.realpath(part_path)
+        return part_real.startswith(root_real + "/")
+    except OSError:
+        return False
+
+
+def _inspect_unit(unit, open_inos, by_mtime=False):
+    """Single walk over all parts of a unit: stats, timestamps, open inodes, protected names, repos, keyfiles."""
+    info = {
+        "bytes": 0,
+        "files": 0,
+        "newest_ns": None,
+        "path_bad": False,
+        "is_open": False,
+        "name_prot": False,
+        "has_keyfile": False,
+        "repos": [],
+        "run_jsons": [],
+        "jsonls": [],
+    }
+    root = unit["root"]
+    try:
+        root_dev = os.lstat(root).st_dev
+    except OSError:
+        info["path_bad"] = True
+        return info
+
+    def note_ts(st):
+        if by_mtime:
+            ts = st.st_mtime_ns
+        else:
+            ts = st.st_mtime_ns if st.st_mtime_ns >= st.st_ctime_ns else st.st_ctime_ns
+        if info["newest_ns"] is None or ts > info["newest_ns"]:
+            info["newest_ns"] = ts
+
+    def note_name(p):
+        if not info["name_prot"] and _PROTECTED_RE.search(_logical_path(p)):
+            info["name_prot"] = True
+
+    def check_private(p):
+        if info["name_prot"]:
+            return
+        priv = _prefixed(DEFAULT_PRIVATE)
+        pn = os.path.normpath(priv)
+        for cand in (os.path.normpath(p), _logical_path(p)):
+            for target in (pn, DEFAULT_PRIVATE):
+                if cand == target or cand.startswith(target + "/"):
+                    info["name_prot"] = True
+                    return
+
+    for part in unit["paths"]:
+        if not _part_strictly_below_root(part, root):
+            info["path_bad"] = True
+        note_name(part)
+        check_private(part)
+        try:
+            pst = os.lstat(part)
+        except OSError:
+            info["path_bad"] = True
+            continue
+        note_ts(pst)
+        if pst.st_dev != root_dev:
+            info["path_bad"] = True
+        if (pst.st_dev, pst.st_ino) in open_inos:
+            info["is_open"] = True
+        if stat.S_ISLNK(pst.st_mode):
+            info["path_bad"] = True
+            continue
+        if stat.S_ISREG(pst.st_mode):
+            if pst.st_nlink != 1:
+                info["path_bad"] = True
+            info["files"] += 1
+            info["bytes"] += pst.st_size
+            if is_keyfile(os.path.basename(part), part):
+                info["has_keyfile"] = True
+            continue
+        if not stat.S_ISDIR(pst.st_mode):
+            info["path_bad"] = True
+            continue
+        stack = [(part, False)]
+        while stack:
+            cur, in_git = stack.pop()
+            entries = lsdir(cur)
+            if entries is None:
+                info["path_bad"] = True
+                continue
+            names = None if in_git else set()
+            for e in entries:
+                if names is not None:
+                    names.add(e.name)
+                note_name(e.path)
+                try:
+                    est = e.stat(follow_symlinks=False)
+                except OSError:
+                    info["path_bad"] = True
+                    continue
+                note_ts(est)
+                if est.st_dev != root_dev:
+                    info["path_bad"] = True
+                if (est.st_dev, est.st_ino) in open_inos:
+                    info["is_open"] = True
+                if stat.S_ISLNK(est.st_mode):
+                    if is_keyfile(e.name, e.path):
+                        info["has_keyfile"] = True
+                    if e.name.endswith((".run.json", ".jsonl")):
+                        info["run_jsons" if e.name.endswith(".run.json") else "jsonls"].append(e.path)
+                    continue
+                if stat.S_ISDIR(est.st_mode):
+                    stack.append((e.path, in_git or e.name == ".git"))
+                elif stat.S_ISREG(est.st_mode):
+                    if est.st_nlink != 1:
+                        info["path_bad"] = True
+                    info["files"] += 1
+                    info["bytes"] += est.st_size
+                    if is_keyfile(e.name, e.path):
+                        info["has_keyfile"] = True
+                    if e.name.endswith((".run.json", ".jsonl")):
+                        info["run_jsons" if e.name.endswith(".run.json") else "jsonls"].append(e.path)
+                else:
+                    info["path_bad"] = True
+            if names is not None and (".git" in names or {"HEAD", "objects", "refs"}.issubset(names)):
+                info["repos"].append(cur)
+    return info
+
+
+def evaluate_unit(row, unit, ctx, now_ns, by_mtime=False):
+    """Apply the 8 gate rules in order; returns the JSONL output dict for this unit."""
+    proc = ctx["proc"]
+    gone_paths = ctx.get("gone_paths") or ()
+    eff_by_mtime = by_mtime and not any(os.path.normpath(p) in gone_paths for p in unit["paths"])
+    info = _inspect_unit(unit, proc["open_inos"] if proc["ok"] else set(), by_mtime=eff_by_mtime)
+    cutoff_ns = now_ns - row["idle_days"] * DAY_NS
+    newest_ns = info["newest_ns"]
+    newest_str = (
+        datetime.datetime.fromtimestamp(newest_ns / 1e9, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if newest_ns is not None else None
+    )
+
+    conv_state = None
+    if unit["kind"] == "helium":
+        conv_state = _agy_conv_check(unit["cli_root"], unit["sid"])
+
+    def verdict(reason):
+        return {
+            "row": row["name"],
+            "paths": unit["paths"],
+            "bytes": info["bytes"],
+            "files": info["files"],
+            "newest": newest_str,
+            "go": reason == "ok",
+            "reason": reason,
+        }
+
+    # 1. path
+    if info["path_bad"] or conv_state == "bad_path":
+        return verdict("path")
+    # 2. used
+    if newest_ns is None or newest_ns >= cutoff_ns:
+        return verdict("used")
+    # 3. open / proc
+    if not proc["ok"]:
+        return verdict("proc")
+    cs = ctx.get("claude_sessions")
+    if unit["kind"] == "claude" and cs is not None and not cs["ok"]:
+        return verdict("proc")
+    cs_ids = cs["ids"] if cs is not None and cs["ok"] else ()
+    claude_base = os.path.basename(unit["jsonl_path"]) if unit["kind"] == "claude" else ""
+    claude_stem = claude_base[:-len(".jsonl")].lower() if claude_base.endswith(".jsonl") else claude_base.lower()
+    if (
+        info["is_open"]
+        or unit.get("force_open")
+        or conv_state == "bad_open"
+        or _any_under(unit["paths"], proc["cwds"])
+        or _any_under(unit["paths"], proc["map_paths"])
+        or (unit["kind"] == "helium" and unit["sid"] in proc["active_agy_ids"])
+        or (
+            unit["kind"] == "claude"
+            and (
+                claude_stem in cs_ids
+                or any(
+                    m.lower() in proc["active_agy_ids"] or m.lower() in cs_ids
+                    for m in UUID_RE.findall(claude_base)
+                )
+            )
+        )
+    ):
+        return verdict("open")
+    # 4. named
+    if is_named(unit["paths"], ctx["named"]):
+        return verdict("named")
+    # 5. protected
+    if (
+        unit.get("force_protected")
+        or info["name_prot"]
+        or not ctx["held_ok"]
+        or not ctx["wt_ok"]
+        or any(name_protected(p) for p in unit["paths"])
+    ):
+        return verdict("protected")
+    cache = ctx["cache"]
+    held = ctx["held"]
+    pwts = ctx["protected_wts"]
+    for p in unit["paths"]:
+        if _path_matches_held(p, held, cache, include_ancestors=True):
+            return verdict("protected")
+        if _path_matches_worktrees(p, pwts, include_ancestors=True):
+            return verdict("protected")
+    if unit["kind"] == "claude":
+        proj = os.path.basename(os.path.dirname(unit["jsonl_path"]))
+        if proj and os.path.dirname(unit["jsonl_path"]).endswith("/projects/" + proj):
+            for _, _, slugs in held:
+                if any(proj == slug or proj.startswith(slug + "-") for slug in slugs):
+                    return verdict("protected")
+        if _session_cwds_protected(unit["jsonl_path"], unit["session_dir"], held, pwts, cache):
+            return verdict("protected")
+    elif unit["kind"] == "helium":
+        if conv_state != "ok" or _agy_session_protected(unit["db_abs"], held, pwts, cache):
+            return verdict("protected")
+    elif unit["kind"] in ("runs", "work"):
+        if _unit_cwds_protected(info["run_jsons"], info["jsonls"], held, pwts, cache):
+            return verdict("protected")
+        idir = ctx["store"]["unit_intent_dirs"].get(unit["unit_key"]) if unit.get("unit_key") else None
+        if idir and (
+            _path_matches_held(idir, held, cache)
+            or _path_matches_worktrees(idir, pwts)
+            or _cwd_protected_cached(idir, cache)
+        ):
+            return verdict("protected")
+    for repo_dir in info["repos"]:
+        if repo_protected(repo_dir, cache=cache):
+            return verdict("protected")
+    # 6. store
+    if store_blocks(unit, ctx["store"]):
+        return verdict("store")
+    # 7. git (as scripts/ap-archive:3752, 4560: any repo stays)
+    if info["repos"]:
+        return verdict("git")
+    # 8. keyfile
+    if info["has_keyfile"]:
+        return verdict("keyfile")
+    return verdict("ok")
+
+
+def run_plan(rows, row_filter=None, now_ns=None):
+    if now_ns is None:
+        now_ns = time.time_ns()
+    if row_filter is not None:
+        selected = [r for r in rows if r["name"] == row_filter]
+        if not selected:
+            raise ValueError(f"unknown row: {row_filter}")
+    else:
+        selected = list(rows)
+    held, held_ok = load_held_paths()
+    pwts, wt_ok = load_protected_worktrees()
+    ctx = {
+        "proc": scan_proc(),
+        "claude_sessions": scan_claude_sessions(),
+        "named": scan_named(),
+        "held": held,
+        "held_ok": held_ok,
+        "protected_wts": pwts,
+        "wt_ok": wt_ok,
+        "store": load_store_state(),
+        "cache": {"parents": {}, "cwds": {}, "repos": {}, "cwd_check": {}},
+    }
+    results = []
+    for row in selected:
+        units = discover_row(row["units"], ctx["store"], now_ns)
+        for u in units:
+            results.append(evaluate_unit(row, u, ctx, now_ns))
+    return selected, results
+
+
+def format_text(selected_rows, results):
+    lines = []
+    by_row = {r["name"]: [] for r in selected_rows}
+    for item in results:
+        by_row[item["row"]].append(item)
+    for row in selected_rows:
+        items = by_row[row["name"]]
+        gos = [x for x in items if x["go"]]
+        stays = [x for x in items if not x["go"]]
+        go_bytes = sum(x["bytes"] for x in gos)
+        stay_bytes = sum(x["bytes"] for x in stays)
+        lines.append(
+            f"{row['name']}: go {len(gos)} units ({go_bytes} bytes), stay {len(stays)} units ({stay_bytes} bytes)"
+        )
+        for label, group in (("go", gos), ("stay", stays)):
+            top = sorted(group, key=lambda x: (-x["bytes"], x["paths"][0]))[:10]
+            if top:
+                lines.append(f"  {label} (top {len(top)}):")
+                for x in top:
+                    extra = f" (+{len(x['paths']) - 1})" if len(x["paths"]) > 1 else ""
+                    newest = x["newest"] or "-"
+                    lines.append(f"    {x['bytes']}B {x['files']}f {newest} {x['reason']} {x['paths'][0]}{extra}")
+    return "\n".join(lines)
+
+
+def parse_args(argv):
+    if not argv or argv[0] != "plan":
+        return None
+    row_filter = None
+    as_json = False
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--json" and not as_json:
+            as_json = True
+            i += 1
+        elif a == "--row" and row_filter is None and i + 1 < len(argv):
+            row_filter = argv[i + 1]
+            i += 2
+        else:
+            return None
+    return row_filter, as_json
+
+
+# ---- part 2: put, find, get, pass ----
+
+DEFAULT_CONFIG = "/etc/agent-platform/backup.json"  # scripts/ap-archive:55
+DEFAULT_RCLONE_CONFIG = "/root/.config/rclone/rclone.conf"  # scripts/ap-archive:56
+DEFAULT_SHELF_STATE = "/var/lib/agent-platform/shelf"
+DEFAULT_RESTORE_ROOT = "/root/workspace/restored"
+DEFAULT_KEY_SECRET = "vps-store-backup-key-2026-12"  # scripts/ap-archive:67
+DEFAULT_KEY_PROJECT = "project-7a7ef156-6ea9-43dd-a46"  # scripts/ap-archive:68
+DEFAULT_KEY_VERSION = "1"  # scripts/ap-archive:69
+ALLOWED_PROD_REMOTE = "gdrive-lifecycle"  # scripts/ap-archive:91
+KEY_VERSION_RE = re.compile(r"^[1-9][0-9]*$")  # scripts/ap-archive:70
+KEY_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")  # scripts/ap-archive:71
+REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_.+@][A-Za-z0-9_.+@ -]*$")  # scripts/ap-archive:131
+PROVE_SHM_PREFIX = "ap-shelf-prove."
+SHM_PREFIX = "ap-shelf."
+_CLEANUP_SIGNALS = tuple(s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)) if s is not None)  # scripts/ap-archive:73
+SHM = "/dev/shm"  # scripts/ap-archive:74
+CHUNK = 1 << 20  # scripts/ap-archive:130
+
+MANIFEST_MEMBER = ".shelf-list.jsonl"
+SHELF_REMOTE_DIR = "shelf"
+SHELF_CARDS_DIR = "shelf/cards"
+PASS_DAILY_BYTES = 10_000_000_000
+PASS_GROUP_BYTES = 1_000_000_000
+PASS_GROUP_MAX_UNITS = 200
+PASS_MAX_SECONDS = 5000.0
+PASS_MAX_FAILURES = 3
+QUIET_HOURS = frozenset(range(4, 14))  # 04:00 to 13:59 UTC
+FIND_LIMIT = 20
+FIRST_LINE_MAX = 160
+HELIUM_FIRST_LINE_MAX_LINES = 200
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
+_SYS_RENAMEAT2 = {"x86_64": 316, "aarch64": 276}
+CARD_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$")
+
+
+class ShelfError(Exception):
+    def __init__(self, code, exit_code=2, detail=None):
+        super().__init__(code)
+        self.code = code
+        self.exit_code = exit_code
+        self.detail = detail
+
+
+def _err_json(code, detail=None):
+    obj = {"error": {"code": code}}
+    if detail is not None:
+        obj["error"]["detail"] = detail
+    return dumps(obj)
+
+
+def _utc_now():
+    return datetime.datetime.fromtimestamp(time.time(), tz=datetime.timezone.utc)
+
+
+def _iso_utc(dt=None):
+    if dt is None:
+        dt = _utc_now()
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _stamp_compact(dt=None):
+    if dt is None:
+        dt = _utc_now()
+    return dt.strftime("%Y%m%dT%H%M%SZ")
+
+
+def _date_iso(dt=None):
+    if dt is None:
+        dt = _utc_now()
+    return dt.strftime("%Y-%m-%d")
+
+
+# ---- carried over from scripts/ap-archive ----
+
+# From scripts/ap-archive:646-667
+def settings():
+    """(recipient, remote name): each None when the settings do not give it."""
+    path = os.environ.get("AP_BACKUP_CONFIG", DEFAULT_CONFIG)
+    data = {}
+    if path:
+        try:
+            with open(path, "rb") as f:
+                data = json.loads(f.read().decode("utf-8"))
+        except (OSError, ValueError):
+            data = {}
+    if not isinstance(data, dict):
+        data = {}
+    recipient, remote = data.get("recipient"), data.get("remote")
+    if not (isinstance(recipient, str) and os.path.isabs(recipient)):
+        recipient = None
+    name = None
+    if isinstance(remote, str) and ":" in remote:
+        name = remote.split(":", 1)[0]
+        if not REMOTE_NAME_RE.match(name):
+            name = None
+    return recipient, name
+
+
+# From scripts/ap-archive:670-681
+def recipient_digest(recipient):
+    """The SHA-256 of a readable, nonempty recipient file, or None."""
+    if not recipient:
+        return None
+    try:
+        with open(recipient, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            data = f.read()
+    except OSError:
+        return None
+    return hashlib.sha256(data).hexdigest() if data else None
+
+
+# Adapted from scripts/ap-archive:684-699 (uses AP_SHELF_STATE instead of AP_ARCHIVE_STATE)
+def bind_remote_and_recipient():
+    """Validate destination remote and recipient; non-production remote allowed only with test overrides."""
+    cfg_path = os.environ.get("AP_BACKUP_CONFIG", DEFAULT_CONFIG)
+    state_dir = os.path.abspath(os.environ.get("AP_SHELF_STATE") or DEFAULT_SHELF_STATE)
+    recipient, remote = settings()
+    rsha = recipient_digest(recipient)
+    if rsha is None:
+        raise ShelfError("recipient_missing", 2)
+    if remote is None:
+        raise ShelfError("remote_missing", 2)
+    is_non_default = (
+        os.path.abspath(cfg_path) != os.path.abspath(DEFAULT_CONFIG)
+        and state_dir != os.path.abspath(DEFAULT_SHELF_STATE)
+    )
+    if remote != ALLOWED_PROD_REMOTE and not is_non_default:
+        raise ShelfError("remote_missing", 2)
+    return recipient, remote, rsha
+
+
+def _bind_remote():
+    cfg_path = os.environ.get("AP_BACKUP_CONFIG", DEFAULT_CONFIG)
+    state_dir = os.path.abspath(os.environ.get("AP_SHELF_STATE") or DEFAULT_SHELF_STATE)
+    _, remote = settings()
+    if remote is None:
+        raise ShelfError("remote_missing", 2)
+    is_non_default = (
+        os.path.abspath(cfg_path) != os.path.abspath(DEFAULT_CONFIG)
+        and state_dir != os.path.abspath(DEFAULT_SHELF_STATE)
+    )
+    if remote != ALLOWED_PROD_REMOTE and not is_non_default:
+        raise ShelfError("remote_missing", 2)
+    return remote
+
+
+# From scripts/ap-archive:904-918
+def resolve_rclone_config():
+    """Resolve rclone config explicitly so AGY account sessions (overridden HOME) never fail with remote_failed."""
+    for key in ("AP_RCLONE_CONFIG", "RCLONE_CONFIG"):
+        val = os.environ.get(key)
+        if isinstance(val, str):
+            stripped = val.strip()
+            if stripped and os.path.isabs(stripped):
+                return stripped
+    if (
+        not os.path.islink(DEFAULT_RCLONE_CONFIG)
+        and os.path.isfile(DEFAULT_RCLONE_CONFIG)
+        and os.access(DEFAULT_RCLONE_CONFIG, os.R_OK)
+    ):
+        return DEFAULT_RCLONE_CONFIG
+    return None
+
+
+# From scripts/ap-archive:921-926
+def rclone_env():
+    env = dict(os.environ)
+    cfg = resolve_rclone_config()
+    if cfg:
+        env["RCLONE_CONFIG"] = cfg
+    return env
+
+
+# From scripts/ap-archive:929-948
+def list_remote(remote, directory):
+    """Objects of remote directory via rclone lsjson; [] when absent (exit 3), None on failure."""
+    try:
+        done = subprocess.run(["rclone", "lsjson", "--files-only", "--hash-type", "md5", f"{remote}:{directory}"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env=rclone_env())
+    except OSError:
+        return None
+    if done.returncode == 3:
+        return []
+    if done.returncode != 0:
+        return None
+    try:
+        got = json.loads(done.stdout)
+    except ValueError:
+        return None
+    if not isinstance(got, list) or not all(isinstance(o, dict) for o in got):
+        return None
+    return got
+
+
+# From scripts/ap-archive:951-965
+def shm_base():
+    """Base directory for ephemeral GnuPG homes and fetched prove keys: /dev/shm or validated AP_DRILL_SHM_BASE."""
+    base = os.environ.get("AP_DRILL_SHM_BASE")
+    if base is None:
+        return SHM
+    base = base.rstrip("/") or "/"
+    if not os.path.isabs(base):
+        raise ShelfError("usage", 2)
+    try:
+        st = os.lstat(base)
+    except OSError:
+        raise ShelfError("usage", 2)
+    if not stat.S_ISDIR(st.st_mode):
+        raise ShelfError("usage", 2)
+    return base
+
+
+def _open_and_lock_dir(path):
+    """Open directory `path` without following symlinks and take non-blocking exclusive flock; returns fd or None."""
+    try:
+        fd = os.open(path, DIR_FLAGS)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+# From scripts/ap-archive:968-972 (holds flock on directory fd so sweep never touches living runs)
+def gpg_home(prefix=SHM_PREFIX):
+    """A locked GnuPG home of the run: (path, lock_fd) of mode 0700 under shm_base()."""
+    base = shm_base()
+    for _ in range(3):
+        home = tempfile.mkdtemp(prefix=prefix, dir=base)
+        try:
+            os.chmod(home, 0o700)
+            fd = _open_and_lock_dir(home)
+            if fd is not None:
+                return home, fd
+        except OSError:
+            shutil.rmtree(home, ignore_errors=True)
+    raise ShelfError("stream_failed", 3)
+
+
+# From scripts/ap-archive:975-999
+@contextlib.contextmanager
+def _defer_cleanup_signals():
+    """Defer termination signals while removing ephemeral key material so cleanup finishes whole."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    pending = []
+    prev = {}
+
+    def _record(signum, _frame):
+        if not pending:
+            pending.append(signum)
+
+    for sig in _CLEANUP_SIGNALS:
+        cur = signal.getsignal(sig)
+        if cur != signal.SIG_IGN:
+            prev[sig] = cur
+            signal.signal(sig, _record)
+    try:
+        yield
+    finally:
+        for sig, handler in prev.items():
+            signal.signal(sig, handler)
+    if pending:
+        raise SystemExit(128 + pending[0])
+
+
+# From scripts/ap-archive:1002-1005
+def gpg_env():
+    """Environment for gpg and gpgconf without inherited agent, tty or session variables."""
+    drop = {"GPG_AGENT_INFO", "GPG_TTY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "GNUPGHOME"}
+    return {k: v for k, v in os.environ.items() if k not in drop}
+
+
+# From scripts/ap-archive:1008-1016
+def warm_gpg_agent(home):
+    """Best-effort pre-launch of gpg-agent in the ephemeral home to avoid GnuPG autostart stalls under load."""
+    if not shutil.which("gpgconf"):
+        return
+    try:
+        subprocess.run(["gpgconf", "--homedir", home, "--launch", "gpg-agent"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=gpg_env(), timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+# From scripts/ap-archive:1019-1035
+def _kill_and_remove(home):
+    try:
+        if shutil.which("gpgconf"):
+            try:
+                subprocess.run(["gpgconf", "--homedir", home, "--kill", "all"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=gpg_env(), timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def remove_home(home, lock_fd=None):
+    with _defer_cleanup_signals():
+        try:
+            if home:
+                _kill_and_remove(home)
+        finally:
+            if lock_fd is not None:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+
+
+# From scripts/ap-archive:1038-1059 (sweeps ap-shelf-prove.* and ap-shelf.* unlocked by any living owner)
+def sweep_prove_shm(base=None):
+    """Remove stale ap-shelf-prove.* and ap-shelf.* entries under `base` left by a killed run."""
+    if base is None:
+        base = shm_base()
+    with _defer_cleanup_signals():
+        try:
+            entries = os.listdir(base)
+        except OSError:
+            return
+        euid = os.geteuid()
+        for name in entries:
+            if not (name.startswith(PROVE_SHM_PREFIX) or name.startswith(SHM_PREFIX)):
+                continue
+            path = os.path.join(base, name)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if st.st_uid != euid:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                continue
+            lock_fd = _open_and_lock_dir(path)
+            if lock_fd is None:
+                continue
+            try:
+                _kill_and_remove(path)
+            finally:
+                os.close(lock_fd)
+
+
+# From scripts/ap-archive:1062-1086
+def gpg_base(home):
+    return ["gpg", "--homedir", home, "--batch", "--no-tty", "--quiet"]
+
+
+def kill(procs, grace=2.0):
+    """Terminate pipeline children by PID, then SIGKILL survivors."""
+    alive = [p for p in procs if p is not None and p.poll() is None]
+    for p in alive:
+        try:
+            p.terminate()
+        except OSError:
+            pass
+    deadline = time.monotonic() + grace
+    for p in alive:
+        rem = max(0.0, deadline - time.monotonic())
+        try:
+            p.wait(timeout=rem)
+        except subprocess.TimeoutExpired:
+            try:
+                p.kill()
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+
+# From scripts/ap-archive:1090-1122
+class ExactHashingReader:
+    """Reads exactly `size` bytes from `fd`, verifying exact byte count and SHA-256 against manifest."""
+
+    def __init__(self, fd, size, expected_sha256):
+        self.fd = fd
+        self.left = size
+        self.expected_sha256 = expected_sha256
+        self.h = hashlib.sha256()
+        self.read_bytes = 0
+        self.verified = False
+
+    def read(self, n=-1):
+        if self.left <= 0:
+            extra = os.read(self.fd, 1)
+            if extra:
+                raise RuntimeError("source_changed")
+            if not self.verified:
+                if self.left != 0 or self.h.hexdigest() != self.expected_sha256:
+                    raise RuntimeError("source_changed")
+                self.verified = True
+            return b""
+        n = self.left if n is None or n < 0 else min(n, self.left)
+        b = os.read(self.fd, n)
+        if not b:
+            raise RuntimeError("source_changed")
+        self.h.update(b)
+        self.read_bytes += len(b)
+        self.left -= len(b)
+        if self.left == 0:
+            extra = os.read(self.fd, 1)
+            if extra or self.h.hexdigest() != self.expected_sha256:
+                raise RuntimeError("source_changed")
+            self.verified = True
+        return b
+
+
+# From scripts/ap-archive:1239-1257
+class _Bytes:
+    def __init__(self, data):
+        self.data, self.pos = data, 0
+
+    def read(self, n=-1):
+        end = len(self.data) if n is None or n < 0 else self.pos + n
+        b = self.data[self.pos:end]
+        self.pos += len(b)
+        return b
+
+
+def is_openpgp_packet(first):
+    """True for the first byte of an OpenPGP packet (RFC 4880 4.2)."""
+    if not first:
+        return False
+    b = first[0]
+    if not b & 0x80:
+        return False
+    tag = b & 0x3F if b & 0x40 else (b >> 2) & 0x0F
+    return tag != 0
+
+
+# From scripts/ap-archive:2669-2716
+def prove_key_settings():
+    """Return Secret Manager secret, project and pinned numeric version for decrypt key."""
+    secret = os.environ.get("AP_DRILL_SECRET") or DEFAULT_KEY_SECRET
+    project = os.environ.get("AP_DRILL_PROJECT") or DEFAULT_KEY_PROJECT
+    version = os.environ.get("AP_DRILL_VERSION") or DEFAULT_KEY_VERSION
+    if not (KEY_IDENT_RE.fullmatch(secret) and KEY_IDENT_RE.fullmatch(project) and KEY_VERSION_RE.fullmatch(version)):
+        raise ShelfError("usage", 2)
+    return secret, project, version
+
+
+def fetch_prove_key(key_dir, secret, project, version):
+    """Fetch a pinned Secret Manager key version into `key_dir/key.asc` without printing any key bytes."""
+    key_path = os.path.join(key_dir, "key.asc")
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    proc = None
+    try:
+        try:
+            proc = subprocess.Popen(
+                ["gcloud", "secrets", "versions", "access", version, "--secret", secret, "--project", project],
+                stdin=subprocess.DEVNULL, stdout=fd, stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            raise ShelfError("stream_failed", 3)
+        finally:
+            os.close(fd)
+        try:
+            rc = proc.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            kill([proc])
+            proc.wait()
+            raise ShelfError("stream_failed", 3)
+    except BaseException:
+        if proc is not None and proc.poll() is None:
+            kill([proc])
+            proc.wait()
+        raise
+    if rc != 0:
+        raise ShelfError("stream_failed", 3)
+    try:
+        st = os.lstat(key_path)
+    except OSError:
+        raise ShelfError("stream_failed", 3)
+    if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+        raise ShelfError("stream_failed", 3)
+    return key_path
+
+
+# Adapted from scripts/ap-archive:2545-2629 (takes remote object path directly)
+def read_back(obj_path, remote, key_file, consume, unlink_key=False, shm_prefix=SHM_PREFIX):
+    """rclone cat | gpg --decrypt | zstd -d in an ephemeral GnuPG home; plain tar stream passed to `consume`."""
+    obj = f"{remote}:{obj_path}"
+    home, home_fd, procs = None, None, []
+    genv = gpg_env()
+    try:
+        try:
+            home, home_fd = gpg_home(prefix=shm_prefix)
+            key_abs = os.path.abspath(key_file)
+            imp_rc = 1
+            try:
+                for attempt in range(3):
+                    warm_gpg_agent(home)
+                    imp = subprocess.Popen(gpg_base(home) + ["--import", key_abs], stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=genv)
+                    procs.append(imp)
+                    try:
+                        imp_rc = imp.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        kill([imp])
+                        imp.wait()
+                        imp_rc = 1
+                    procs.clear()
+                    if imp_rc == 0:
+                        break
+                    if attempt < 2 and shutil.which("gpgconf"):
+                        try:
+                            subprocess.run(["gpgconf", "--homedir", home, "--kill", "gpg-agent"],
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL, env=genv, timeout=15)
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                        time.sleep(0.2)
+            finally:
+                if unlink_key:
+                    with _defer_cleanup_signals():
+                        try:
+                            os.unlink(key_file)
+                        except OSError:
+                            pass
+            if imp_rc != 0:
+                raise ShelfError("stream_failed", 3)
+            warm_gpg_agent(home)
+            rc = subprocess.Popen(["rclone", "cat", obj], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, env=rclone_env())
+            procs.append(rc)
+            gp = subprocess.Popen(gpg_base(home) + ["--decrypt"], stdin=rc.stdout, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, env=genv)
+            procs.append(gp)
+            rc.stdout.close()
+            zs = subprocess.Popen(["zstd", "-d", "-q", "-c"], stdin=gp.stdout, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL)
+            procs.append(zs)
+            gp.stdout.close()
+        except OSError:
+            kill(procs)
+            for p in procs:
+                p.wait()
+            raise ShelfError("stream_failed", 3)
+        try:
+            found = consume(zs.stdout)
+        except (tarfile.TarError, EOFError, ValueError):
+            found = "restore_mismatch"
+        except OSError:
+            found = "stream_failed"
+        try:
+            while zs.stdout.read(CHUNK):
+                pass
+        except OSError:
+            kill(procs)
+        zs.stdout.close()
+        rcs = [p.wait() for p in procs]
+    except BaseException:
+        kill(procs)
+        for p in procs:
+            if p is not None:
+                p.wait()
+        raise
+    finally:
+        remove_home(home, home_fd)
+    if rcs[0] != 0:
+        raise ShelfError("remote_failed", 3)
+    if rcs[1] != 0 or rcs[2] != 0:
+        raise ShelfError("stream_failed", 3)
+    return found
+
+
+def _with_prove_read_back(obj_path, remote, consume):
+    """Fetch prove key into ephemeral /dev/shm dir, run read_back, always remove key dir."""
+    secret, project, version = prove_key_settings()
+    key_dir, key_fd = gpg_home(prefix=PROVE_SHM_PREFIX)
+    try:
+        key_path = fetch_prove_key(key_dir, secret, project, version)
+        return read_back(obj_path, remote, key_path, consume, unlink_key=True, shm_prefix=PROVE_SHM_PREFIX)
+    finally:
+        with _defer_cleanup_signals():
+            try:
+                shutil.rmtree(key_dir, ignore_errors=True)
+            finally:
+                try:
+                    os.close(key_fd)
+                except OSError:
+                    pass
+
+
+# ---- shelf state, lock, cards, renameat2 ----
+
+def _parse_card_line(raw_line):
+    try:
+        text = raw_line.decode("utf-8") if isinstance(raw_line, (bytes, bytearray)) else raw_line
+        rec = json.loads(text)
+    except (UnicodeError, ValueError):
+        return None
+    if not isinstance(rec, dict) or not isinstance(rec.get("id"), str) or not rec["id"]:
+        return None
+    return rec
+
+
+class ShelfState:
+    def __init__(self, state_dir=None):
+        self.dir = os.path.abspath(state_dir or os.environ.get("AP_SHELF_STATE") or DEFAULT_SHELF_STATE)
+        self.lock_path = os.path.join(self.dir, "lock")
+        self.cards_path = os.path.join(self.dir, "cards.jsonl")
+        self.cards_torn_path = os.path.join(self.dir, "cards.torn")
+        self.cards_sent_path = os.path.join(self.dir, "cards.sent")
+        self.stop_path = os.path.join(self.dir, "STOP")
+        self.lock_fd = None
+        self._tail_mended = False
+
+    def ensure_dir(self):
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        os.chmod(self.dir, 0o700)
+
+    def stop_exists(self):
+        return os.path.lexists(self.stop_path)
+
+    def try_lock(self):
+        """Acquire exclusive flock without blocking; returns True if acquired, False if held."""
+        self.ensure_dir()
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return False
+        except OSError as exc:
+            os.close(fd)
+            if exc.errno in (errno.EAGAIN, errno.EACCES):
+                return False
+            raise
+        self.lock_fd = fd
+        return True
+
+    def lock(self):
+        """Acquire exclusive flock (blocking)."""
+        self.ensure_dir()
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(fd)
+            raise
+        self.lock_fd = fd
+
+    def unlock(self):
+        if self.lock_fd is not None:
+            try:
+                fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self.lock_fd)
+                self.lock_fd = None
+
+    def mend_cards_tail(self):
+        """Under lock, mend a torn last line of cards.jsonl before first append."""
+        if not os.path.lexists(self.cards_path):
+            self._tail_mended = True
+            return
+        fd, pfd = _open_abs_nofollow(self.cards_path, flags=os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        os.close(pfd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ShelfError("cards_invalid", 3)
+            raw = _read_fd_all(fd)
+            if raw and not raw.endswith(b"\n"):
+                last_nl = raw.rfind(b"\n")
+                tail_start = last_nl + 1
+                tail = raw[tail_start:]
+                if _parse_card_line(tail) is not None:
+                    os.lseek(fd, 0, os.SEEK_END)
+                    if os.write(fd, b"\n") != 1:
+                        raise OSError(errno.ENOSPC, "short write")
+                    os.fsync(fd)
+                else:
+                    tfd = os.open(self.cards_torn_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                    try:
+                        os.fchmod(tfd, 0o600)
+                        data = tail + b"\n"
+                        w = 0
+                        while w < len(data):
+                            n = os.write(tfd, data[w:])
+                            if n <= 0:
+                                raise OSError(errno.ENOSPC, "short write")
+                            w += n
+                        os.fsync(tfd)
+                    finally:
+                        os.close(tfd)
+                    os.ftruncate(fd, tail_start)
+                    os.fsync(fd)
+        finally:
+            os.close(fd)
+        self._tail_mended = True
+
+    def append_card(self, card):
+        """Append one JSONL line to cards.jsonl (mode 0600), fsyncing and truncating back on partial write."""
+        self.ensure_dir()
+        if self.lock_fd is not None and not self._tail_mended:
+            self.mend_cards_tail()
+        line = (dumps(card) + "\n").encode("utf-8")
+        fd = os.open(self.cards_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        old_size = 0
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ShelfError("cards_invalid", 3)
+            old_size = st.st_size
+            os.fchmod(fd, 0o600)
+            written = 0
+            while written < len(line):
+                n = os.write(fd, line[written:])
+                if n <= 0:
+                    raise OSError(errno.ENOSPC, "short write")
+                written += n
+            os.fsync(fd)
+        except BaseException:
+            try:
+                os.ftruncate(fd, old_size)
+                os.fsync(fd)
+            except OSError:
+                pass
+            raise
+        finally:
+            os.close(fd)
+
+    def read_cards(self, strict=True):
+        """Return (latest_by_id, seq_by_id) from cards.jsonl; last line for an id wins.
+        A torn last line (no trailing newline) is ignored with a warning on stderr.
+        A bad non-last line is skipped with a warning when strict=False, or raises cards_invalid when strict=True."""
+        if not os.path.lexists(self.cards_path):
+            return {}, {}
+        fd, pfd = _open_abs_nofollow(self.cards_path)
+        os.close(pfd)
+        try:
+            raw = _read_fd_all(fd)
+        finally:
+            os.close(fd)
+        raw_lines = raw.splitlines(keepends=True)
+        if raw_lines and not raw_lines[-1].endswith(b"\n"):
+            sys.stderr.write("ap-shelf: warning: cards.jsonl has torn last line\n")
+            raw_lines = raw_lines[:-1]
+        latest = {}
+        seq = {}
+        for idx, raw_line in enumerate(raw_lines):
+            if not raw_line.strip():
+                continue
+            rec = _parse_card_line(raw_line)
+            if rec is None:
+                if strict:
+                    raise ShelfError("cards_invalid", 3)
+                sys.stderr.write(f"ap-shelf: warning: cards.jsonl skipped bad line {idx + 1}\n")
+                continue
+            cid = rec["id"]
+            latest[cid] = rec
+            seq[cid] = idx
+        return latest, seq
+
+
+_LIBC = None
+
+
+def _get_libc():
+    global _LIBC
+    if _LIBC is None:
+        _LIBC = ctypes.CDLL(None, use_errno=True)
+    return _LIBC
+
+
+def rename_noreplace(old_path, new_path):
+    """Rename old_path to new_path atomically with renameat2(RENAME_NOREPLACE)."""
+    libc = _get_libc()
+    old_b = os.fsencode(old_path)
+    new_b = os.fsencode(new_path)
+    ctypes.set_errno(0)
+    fn = getattr(libc, "renameat2", None)
+    if fn is not None:
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = fn(AT_FDCWD, old_b, AT_FDCWD, new_b, RENAME_NOREPLACE)
+    else:
+        nr = _SYS_RENAMEAT2.get(platform.machine())
+        if nr is None:
+            raise OSError(errno.ENOSYS, "renameat2 unsupported")
+        rc = libc.syscall(
+            ctypes.c_long(nr),
+            ctypes.c_int(AT_FDCWD),
+            ctypes.c_char_p(old_b),
+            ctypes.c_int(AT_FDCWD),
+            ctypes.c_char_p(new_b),
+            ctypes.c_uint(RENAME_NOREPLACE),
+        )
+    if rc != 0:
+        err = ctypes.get_errno() or errno.EIO
+        raise OSError(err, os.strerror(err), old_path, None, new_path)
+
+
+def _fsync_dir(dir_path):
+    fd = os.open(dir_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _remove_tree_nofollow(path):
+    """Remove a file, symlink, or directory tree without following symlinks."""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or stat.S_ISREG(st.st_mode):
+        os.unlink(path)
+        _fsync_dir(os.path.dirname(path))
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        raise ShelfError("unsupported_type", 3)
+    # Ensure directories are writable/searchable for deletion when mode was 0555 etc.
+    dirs = []
+    stack = [path]
+    while stack:
+        cur = stack.pop()
+        cst = os.lstat(cur)
+        if (stat.S_IMODE(cst.st_mode) & 0o700) != 0o700:
+            try:
+                os.chmod(cur, stat.S_IMODE(cst.st_mode) | 0o700)
+            except OSError:
+                pass
+        dirs.append(cur)
+        with os.scandir(cur) as it:
+            for e in it:
+                est = e.stat(follow_symlinks=False)
+                if stat.S_ISDIR(est.st_mode):
+                    stack.append(e.path)
+                else:
+                    os.unlink(e.path)
+    for d in reversed(dirs):
+        os.rmdir(d)
+    _fsync_dir(os.path.dirname(path))
+
+
+def _remote_find_object(remote, directory, name):
+    """Return remote metadata dict matching `name` in `directory`, or None if absent or listing failed.
+    Returns (status, obj) where status is 'ok', 'absent', or 'error'."""
+    items = list_remote(remote, directory)
+    if items is None:
+        return "error", None
+    for item in items:
+        if item.get("Name") == name or item.get("Path") == name:
+            return "ok", item
+    return "absent", None
+
+
+def _remote_matches(item, obj_id, obj_size, obj_md5):
+    hashes = item.get("Hashes")
+    md5 = hashes.get("md5") if isinstance(hashes, dict) else None
+    if not isinstance(md5, str) or not isinstance(item.get("ID"), str):
+        return False
+    return (
+        item.get("ID") == obj_id
+        and item.get("Size") == obj_size
+        and md5.lower() == str(obj_md5).lower()
+    )
+
+
+# ---- entry listing, hashing, first line ----
+
+def _sha256_file_nofollow(abs_path, expected_st=None):
+    fd, pfd = _open_abs_nofollow(abs_path)
+    os.close(pfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ShelfError("path", 2)
+        if expected_st is not None and (
+            st.st_dev != expected_st.st_dev
+            or st.st_ino != expected_st.st_ino
+            or st.st_size != expected_st.st_size
+            or st.st_mtime_ns != expected_st.st_mtime_ns
+        ):
+            raise ShelfError("source_changed", 3)
+        h = hashlib.sha256()
+        total = 0
+        while True:
+            b = os.read(fd, CHUNK)
+            if not b:
+                break
+            h.update(b)
+            total += len(b)
+        if total != st.st_size:
+            raise ShelfError("source_changed", 3)
+        return h.hexdigest(), st
+    finally:
+        os.close(fd)
+
+
+def build_entry_list(part_pairs, expected_dev=None):
+    """Build sorted entry list for `(orig_abs_path, cur_abs_path)` pairs.
+    Returns `(entries, live_map)` where `live_map[rel_path]` is `(cur_abs_path, stat_result)`."""
+    entries = []
+    live_map = {}
+    for orig_part, cur_part in part_pairs:
+        orig_norm = os.path.normpath(orig_part)
+        cur_norm = os.path.normpath(cur_part)
+        pst = os.lstat(cur_norm)
+        if expected_dev is not None and pst.st_dev != expected_dev:
+            raise ShelfError("path", 2)
+        if stat.S_ISREG(pst.st_mode):
+            if pst.st_nlink != 1:
+                raise ShelfError("path", 2)
+            rel = orig_norm.lstrip("/")
+            if unsafe_name(rel):
+                raise ShelfError("path", 2)
+            sha, fst = _sha256_file_nofollow(cur_norm, expected_st=pst)
+            entry = {
+                "path": rel,
+                "type": "file",
+                "mode": stat.S_IMODE(fst.st_mode),
+                "uid": fst.st_uid,
+                "gid": fst.st_gid,
+                "mtime_ns": fst.st_mtime_ns,
+                "size": fst.st_size,
+                "link_target": None,
+                "sha256": sha,
+            }
+            entries.append(entry)
+            live_map[rel] = (cur_norm, fst)
+        elif stat.S_ISDIR(pst.st_mode):
+            stack = [(orig_norm, cur_norm)]
+            while stack:
+                o_cur, c_cur = stack.pop()
+                cst = os.lstat(c_cur)
+                if not stat.S_ISDIR(cst.st_mode):
+                    raise ShelfError("path", 2)
+                if expected_dev is not None and cst.st_dev != expected_dev:
+                    raise ShelfError("path", 2)
+                rel = o_cur.lstrip("/")
+                if unsafe_name(rel):
+                    raise ShelfError("path", 2)
+                entries.append({
+                    "path": rel,
+                    "type": "dir",
+                    "mode": stat.S_IMODE(cst.st_mode),
+                    "uid": cst.st_uid,
+                    "gid": cst.st_gid,
+                    "mtime_ns": cst.st_mtime_ns,
+                    "size": 0,
+                    "link_target": None,
+                    "sha256": None,
+                })
+                live_map[rel] = (c_cur, cst)
+                sub_entries = lsdir(c_cur)
+                if sub_entries is None:
+                    raise ShelfError("path", 2)
+                for e in sub_entries:
+                    est = e.stat(follow_symlinks=False)
+                    o_child = os.path.join(o_cur, e.name)
+                    c_child = e.path
+                    if expected_dev is not None and est.st_dev != expected_dev:
+                        raise ShelfError("path", 2)
+                    c_rel = o_child.lstrip("/")
+                    if unsafe_name(c_rel):
+                        raise ShelfError("path", 2)
+                    if stat.S_ISDIR(est.st_mode):
+                        stack.append((o_child, c_child))
+                    elif stat.S_ISREG(est.st_mode):
+                        if est.st_nlink != 1:
+                            raise ShelfError("path", 2)
+                        sha, fst = _sha256_file_nofollow(c_child, expected_st=est)
+                        entries.append({
+                            "path": c_rel,
+                            "type": "file",
+                            "mode": stat.S_IMODE(fst.st_mode),
+                            "uid": fst.st_uid,
+                            "gid": fst.st_gid,
+                            "mtime_ns": fst.st_mtime_ns,
+                            "size": fst.st_size,
+                            "link_target": None,
+                            "sha256": sha,
+                        })
+                        live_map[c_rel] = (c_child, fst)
+                    elif stat.S_ISLNK(est.st_mode):
+                        target = os.readlink(c_child)
+                        entries.append({
+                            "path": c_rel,
+                            "type": "link",
+                            "mode": stat.S_IMODE(est.st_mode),
+                            "uid": est.st_uid,
+                            "gid": est.st_gid,
+                            "mtime_ns": est.st_mtime_ns,
+                            "size": 0,
+                            "link_target": target,
+                            "sha256": None,
+                        })
+                        live_map[c_rel] = (c_child, est)
+                    else:
+                        raise ShelfError("unsupported_type", 2)
+        else:
+            raise ShelfError("unsupported_type", 2)
+    entries.sort(key=lambda x: x["path"])
+    return entries, live_map
+
+
+def canonical_list_bytes(entries):
+    return "".join(json.dumps(e, sort_keys=True, separators=(",", ":")) + "\n" for e in entries).encode("utf-8")
+
+
+def _clean_first_line(text):
+    if not isinstance(text, str):
+        return ""
+    s = " ".join(text.replace("\r", " ").replace("\n", " ").split())
+    return s[:FIRST_LINE_MAX]
+
+
+def _extract_claude_first_line(jsonl_path):
+    state, info = _open_regular_nofollow_abs(jsonl_path)
+    if state != "ok":
+        return ""
+    fd, _ = info
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                # Claude Code format: {"type":"user","message":{"role":"user","content":...}}
+                if obj.get("type") == "user":
+                    msg = obj.get("message")
+                    if isinstance(msg, dict):
+                        txt = _content_to_text(msg.get("content"))
+                        if txt:
+                            return _clean_first_line(txt)
+                    txt = _content_to_text(obj.get("content"))
+                    if txt:
+                        return _clean_first_line(txt)
+                # Codex event_msg format
+                if obj.get("type") == "event_msg":
+                    payload = obj.get("payload")
+                    if isinstance(payload, dict) and payload.get("type") == "user_message":
+                        txt = _content_to_text(payload.get("message"))
+                        if txt:
+                            return _clean_first_line(txt)
+                # Codex response_item / generic role=="user"
+                payload = obj.get("payload") if obj.get("type") == "response_item" else obj
+                if isinstance(payload, dict) and payload.get("role") == "user":
+                    txt = _content_to_text(payload.get("content"))
+                    if txt:
+                        return _clean_first_line(txt)
+    except OSError:
+        return ""
+    return ""
+
+
+def _content_to_text(content):
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, str) and item.strip():
+                return item.strip()
+            if isinstance(item, dict) and item.get("type") in ("text", "input_text"):
+                t = item.get("text")
+                if isinstance(t, str) and t.strip():
+                    return t.strip()
+    return ""
+
+
+def _extract_helium_first_line(brain_dir):
+    """First object with type USER_INPUT and a text content in <brain dir>/.system_generated/logs/transcript.jsonl."""
+    if not brain_dir:
+        return ""
+    transcript_path = os.path.join(brain_dir, ".system_generated", "logs", "transcript.jsonl")
+    state, info = _open_regular_nofollow_abs(transcript_path)
+    if state != "ok":
+        return ""
+    fd, _ = info
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+            for idx, line in enumerate(f):
+                if idx >= HELIUM_FIRST_LINE_MAX_LINES:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("type") == "USER_INPUT":
+                    content = obj.get("content")
+                    if isinstance(content, str) and content.strip():
+                        return _clean_first_line(content)
+    except OSError:
+        return ""
+    return ""
+
+
+def _extract_dir_heading(dir_path):
+    for name in ("START.md", "README.md"):
+        cand = os.path.join(dir_path, name)
+        state, info = _open_regular_nofollow_abs(cand)
+        if state != "ok":
+            continue
+        fd, _ = info
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    s = line.strip()
+                    if s.startswith("#"):
+                        heading = s.lstrip("#").strip()
+                        if heading:
+                            return _clean_first_line(heading)
+        except OSError:
+            continue
+    return ""
+
+
+def extract_first_line(unit):
+    kind = unit.get("kind")
+    if kind == "claude":
+        return _extract_claude_first_line(unit["jsonl_path"])
+    if kind == "helium":
+        cli_root = unit.get("cli_root")
+        sid = unit.get("sid")
+        brain_dir = os.path.join(cli_root, "brain", sid) if cli_root and sid else None
+        return _extract_helium_first_line(brain_dir)
+    if kind in ("work", "runs"):
+        for p in unit["paths"]:
+            if os.path.isdir(p) and not os.path.islink(p):
+                h = _extract_dir_heading(p)
+                if h:
+                    return h
+    return ""
+
+
+# ---- streaming tar | zstd | gpg | rclone rcat ----
+
+def _mtime_pax_str(mtime_ns):
+    sec, ns = divmod(int(mtime_ns), 1_000_000_000)
+    if ns == 0:
+        return str(sec)
+    return f"{sec}.{ns:09d}"
+
+
+def _write_shelf_tar(out, manifest_bytes, entries, live_map, mtime_s):
+    with tarfile.open(fileobj=out, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+        ti = tarfile.TarInfo(MANIFEST_MEMBER)
+        ti.size = len(manifest_bytes)
+        ti.mode = 0o600
+        ti.mtime = mtime_s
+        tf.addfile(ti, _Bytes(manifest_bytes))
+        for entry in entries:
+            rel = entry["path"]
+            cur_path, meta_st = live_map[rel]
+            etype = entry["type"]
+            if etype == "dir":
+                ti = tarfile.TarInfo(rel)
+                ti.type = tarfile.DIRTYPE
+                ti.mode = entry["mode"]
+                ti.uid = entry["uid"]
+                ti.gid = entry["gid"]
+                ti.mtime = entry["mtime_ns"] / 1e9
+                ti.pax_headers = {"mtime": _mtime_pax_str(entry["mtime_ns"])}
+                ti.size = 0
+                tf.addfile(ti)
+            elif etype == "link":
+                ti = tarfile.TarInfo(rel)
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = entry["link_target"]
+                ti.mode = entry["mode"]
+                ti.uid = entry["uid"]
+                ti.gid = entry["gid"]
+                ti.mtime = entry["mtime_ns"] / 1e9
+                ti.pax_headers = {"mtime": _mtime_pax_str(entry["mtime_ns"])}
+                ti.size = 0
+                tf.addfile(ti)
+            elif etype == "file":
+                fd, pfd = _open_abs_nofollow(cur_path)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise RuntimeError("source_changed")
+                    if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_nlink) != (
+                        meta_st.st_dev, meta_st.st_ino, meta_st.st_size, meta_st.st_mtime_ns, meta_st.st_nlink
+                    ):
+                        raise RuntimeError("source_changed")
+                    ti = tarfile.TarInfo(rel)
+                    ti.size = st.st_size
+                    ti.mode = entry["mode"]
+                    ti.uid = entry["uid"]
+                    ti.gid = entry["gid"]
+                    ti.mtime = entry["mtime_ns"] / 1e9
+                    ti.pax_headers = {"mtime": _mtime_pax_str(entry["mtime_ns"])}
+                    reader = ExactHashingReader(fd, st.st_size, entry["sha256"])
+                    tf.addfile(ti, reader)
+                    if st.st_size == 0 and entry["sha256"] != hashlib.sha256(b"").hexdigest():
+                        raise RuntimeError("source_changed")
+                    if st.st_size > 0 and not reader.verified:
+                        raise RuntimeError("source_changed")
+                finally:
+                    os.close(fd)
+                    os.close(pfd)
+            else:
+                raise RuntimeError("unsupported_type")
+
+
+def stream_upload(manifest_bytes, entries, live_map, mtime_s, recipient, dest, lock_fd=None):
+    """tar (pax) | zstd | gpg --encrypt | rclone rcat; returns (md5_hex, byte_count) or raises ShelfError."""
+    home, home_fd, procs, rcl = None, None, [], None
+    tar_err = []
+    pass_fds = (lock_fd,) if isinstance(lock_fd, int) and lock_fd >= 0 else ()
+    genv = gpg_env()
+    renv = rclone_env()
+    try:
+        home, home_fd = gpg_home()
+        warm_gpg_agent(home)
+        zs = subprocess.Popen(["zstd", "-q", "-c"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, pass_fds=pass_fds)
+        procs.append(zs)
+        gp = subprocess.Popen(gpg_base(home) + ["--encrypt", "--recipient-file", recipient], stdin=zs.stdout,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=genv, pass_fds=pass_fds)
+        procs.append(gp)
+        zs.stdout.close()
+
+        def tar_writer():
+            try:
+                _write_shelf_tar(zs.stdin, manifest_bytes, entries, live_map, mtime_s)
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc)
+                tar_err.append(msg if msg in ("source_changed", "unsupported_type") else "stream_failed")
+            finally:
+                try:
+                    zs.stdin.close()
+                except OSError:
+                    pass
+
+        wt = threading.Thread(target=tar_writer, daemon=True)
+        wt.start()
+        rcl = subprocess.Popen(["rclone", "rcat", dest], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, env=renv, pass_fds=pass_fds)
+        h_md5 = hashlib.md5()
+        total = 0
+        first_seen = False
+        try:
+            while True:
+                b = gp.stdout.read(CHUNK)
+                if not b:
+                    break
+                if not first_seen:
+                    first_seen = True
+                    if not is_openpgp_packet(b[:1]):
+                        raise ShelfError("stream_failed", 3)
+                h_md5.update(b)
+                total += len(b)
+                rcl.stdin.write(b)
+        except BrokenPipeError:
+            pass
+        except OSError as exc:
+            if exc.errno != errno.EPIPE:
+                raise ShelfError("remote_failed", 3)
+        finally:
+            try:
+                gp.stdout.close()
+            except OSError:
+                pass
+            try:
+                if rcl is not None and rcl.stdin:
+                    rcl.stdin.close()
+            except OSError:
+                pass
+        wt.join(timeout=30)
+        rc_rcl = rcl.wait() if rcl is not None else 1
+        rc_gp = gp.wait()
+        rc_zs = zs.wait()
+        if any(e in ("source_changed", "unsupported_type") for e in tar_err):
+            raise ShelfError(tar_err[0], 3)
+        if rc_rcl != 0:
+            raise ShelfError("remote_failed", 3)
+        if tar_err:
+            raise ShelfError(tar_err[0], 3)
+        if rc_zs != 0 or rc_gp != 0 or not first_seen:
+            raise ShelfError("stream_failed", 3)
+        return h_md5.hexdigest(), total
+    except ShelfError:
+        kill(procs + ([rcl] if rcl is not None else []))
+        for p in procs + ([rcl] if rcl is not None else []):
+            try:
+                p.wait()
+            except OSError:
+                pass
+        raise
+    except OSError:
+        kill(procs + ([rcl] if rcl is not None else []))
+        for p in procs + ([rcl] if rcl is not None else []):
+            try:
+                p.wait()
+            except OSError:
+                pass
+        raise ShelfError("stream_failed", 3)
+    finally:
+        remove_home(home, home_fd)
+
+
+def upload_encrypted_file(src_path, recipient, dest, lock_fd=None):
+    """Compress one file with zstd, encrypt with gpg, and upload via rclone rcat (used for cards.jsonl backup)."""
+    home, home_fd, procs = None, None, []
+    pass_fds = (lock_fd,) if isinstance(lock_fd, int) and lock_fd >= 0 else ()
+    genv = gpg_env()
+    renv = rclone_env()
+    try:
+        home, home_fd = gpg_home()
+        warm_gpg_agent(home)
+        with open(src_path, "rb") as src_f:
+            zs = subprocess.Popen(
+                ["zstd", "-q", "-c"],
+                stdin=src_f, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                pass_fds=pass_fds,
+            )
+            procs.append(zs)
+            gp = subprocess.Popen(
+                gpg_base(home) + ["--encrypt", "--recipient-file", recipient],
+                stdin=zs.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=genv, pass_fds=pass_fds,
+            )
+            procs.append(gp)
+            zs.stdout.close()
+            rcl = subprocess.Popen(
+                ["rclone", "rcat", dest],
+                stdin=gp.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env=renv, pass_fds=pass_fds,
+            )
+            procs.append(rcl)
+            gp.stdout.close()
+            rc_rcl = rcl.wait()
+            rc_gp = gp.wait()
+            rc_zs = zs.wait()
+        if rc_zs != 0 or rc_gp != 0 or rc_rcl != 0:
+            raise ShelfError("cards_backup_failed", 3)
+    except OSError:
+        kill(procs)
+        for p in procs:
+            try:
+                p.wait()
+            except OSError:
+                pass
+        raise ShelfError("cards_backup_failed", 3)
+    finally:
+        remove_home(home, home_fd)
+
+
+# ---- read-back compare & extract ----
+
+def _member_type(m):
+    if m.isreg():
+        return "file"
+    if m.isdir():
+        return "dir"
+    if m.issym():
+        return "link"
+    return "other"
+
+
+def _compare_shelf_stream(fileobj, entries, manifest_sha256):
+    first = True
+    idx = 0
+    with tarfile.open(fileobj=fileobj, mode="r|") as tf:
+        for m in tf:
+            if first:
+                if not m.isreg() or m.name != MANIFEST_MEMBER:
+                    return "restore_mismatch"
+                h = hashlib.sha256()
+                f = tf.extractfile(m)
+                for b in iter(lambda: f.read(CHUNK), b""):
+                    h.update(b)
+                if h.hexdigest() != manifest_sha256:
+                    return "restore_mismatch"
+                first = False
+                continue
+            if idx >= len(entries):
+                return "restore_mismatch"
+            exp = entries[idx]
+            idx += 1
+            mtype = _member_type(m)
+            if (
+                m.name != exp["path"]
+                or mtype != exp["type"]
+                or stat.S_IMODE(m.mode) != exp["mode"]
+                or m.uid != exp["uid"]
+                or m.gid != exp["gid"]
+            ):
+                return "restore_mismatch"
+            if mtype == "link":
+                if m.linkname != exp["link_target"]:
+                    return "restore_mismatch"
+            elif mtype == "file":
+                if m.size != exp["size"]:
+                    return "restore_mismatch"
+                h = hashlib.sha256()
+                f = tf.extractfile(m)
+                for b in iter(lambda: f.read(CHUNK), b""):
+                    h.update(b)
+                if h.hexdigest() != exp["sha256"]:
+                    return "restore_mismatch"
+    if first or idx != len(entries):
+        return "restore_mismatch"
+    return True
+
+
+def _path_matches_any_unit_part(rel_path, unit_rels):
+    for ur in unit_rels:
+        if rel_path == ur or rel_path.startswith(ur + "/"):
+            return True
+    return False
+
+
+def _make_dirs_nofollow(top_fd, parts):
+    fd = os.dup(top_fd)
+    try:
+        for c in parts:
+            try:
+                os.mkdir(c, 0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            nfd = os.open(c, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _extract_shelf_stream(fileobj, manifest_sha256, target_unit_paths, staging_dir):
+    """Verify whole archive stream against its manifest member and extract entries belonging to target_unit_paths."""
+    unit_rels = [os.path.normpath(p).lstrip("/") for p in target_unit_paths]
+    is_root = os.geteuid() == 0
+    first = True
+    manifest_entries = None
+    idx = 0
+    seen_links = set()
+    dir_metas = []
+    staging_fd = os.open(staging_dir, DIR_FLAGS)
+    try:
+        with tarfile.open(fileobj=fileobj, mode="r|") as tf:
+            for m in tf:
+                if first:
+                    if not m.isreg() or m.name != MANIFEST_MEMBER:
+                        return "restore_mismatch"
+                    raw_chunks = []
+                    h = hashlib.sha256()
+                    f = tf.extractfile(m)
+                    for b in iter(lambda: f.read(CHUNK), b""):
+                        h.update(b)
+                        raw_chunks.append(b)
+                    if h.hexdigest() != manifest_sha256:
+                        return "restore_mismatch"
+                    try:
+                        manifest_entries = [json.loads(line) for line in b"".join(raw_chunks).decode("utf-8").splitlines() if line]
+                    except (ValueError, UnicodeError):
+                        return "restore_mismatch"
+                    first = False
+                    continue
+                name = m.name
+                if "\x00" in name or unsafe_name(name):
+                    return "member_unsafe"
+                # Refuse any member below a previously seen symlink
+                parts = name.split("/")
+                for k in range(1, len(parts)):
+                    if "/".join(parts[:k]) in seen_links:
+                        return "member_unsafe"
+                if idx >= len(manifest_entries):
+                    return "restore_mismatch"
+                exp = manifest_entries[idx]
+                idx += 1
+                mtype = _member_type(m)
+                if (
+                    mtype == "other"
+                    or name != exp["path"]
+                    or mtype != exp["type"]
+                    or stat.S_IMODE(m.mode) != exp["mode"]
+                    or m.uid != exp["uid"]
+                    or m.gid != exp["gid"]
+                ):
+                    return "restore_mismatch"
+                if mtype == "link":
+                    seen_links.add(name)
+                    if m.linkname != exp["link_target"]:
+                        return "restore_mismatch"
+                want = _path_matches_any_unit_part(name, unit_rels)
+                if mtype == "dir":
+                    if want:
+                        dfd = _make_dirs_nofollow(staging_fd, parts)
+                        os.close(dfd)
+                        dir_metas.append((name, exp))
+                    continue
+                if mtype == "link":
+                    if want:
+                        pfd = _make_dirs_nofollow(staging_fd, parts[:-1])
+                        try:
+                            os.symlink(exp["link_target"], parts[-1], dir_fd=pfd)
+                            if is_root:
+                                os.chown(parts[-1], exp["uid"], exp["gid"], dir_fd=pfd, follow_symlinks=False)
+                            try:
+                                os.utime(parts[-1], ns=(exp["mtime_ns"], exp["mtime_ns"]), dir_fd=pfd, follow_symlinks=False)
+                            except (NotImplementedError, OSError):
+                                pass
+                        finally:
+                            os.close(pfd)
+                    continue
+                # regular file
+                if m.size != exp["size"]:
+                    return "restore_mismatch"
+                h = hashlib.sha256()
+                f = tf.extractfile(m)
+                if want:
+                    pfd = _make_dirs_nofollow(staging_fd, parts[:-1])
+                    try:
+                        fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=pfd)
+                        try:
+                            for b in iter(lambda: f.read(CHUNK), b""):
+                                h.update(b)
+                                view = memoryview(b)
+                                while view:
+                                    view = view[os.write(fd, view):]
+                            if h.hexdigest() != exp["sha256"]:
+                                return "restore_mismatch"
+                            if is_root:
+                                os.fchown(fd, exp["uid"], exp["gid"])
+                            os.fchmod(fd, exp["mode"])
+                            os.utime(fd, ns=(exp["mtime_ns"], exp["mtime_ns"]))
+                        finally:
+                            os.close(fd)
+                    finally:
+                        os.close(pfd)
+                else:
+                    for b in iter(lambda: f.read(CHUNK), b""):
+                        h.update(b)
+                    if h.hexdigest() != exp["sha256"]:
+                        return "restore_mismatch"
+        if first or manifest_entries is None or idx != len(manifest_entries):
+            return "restore_mismatch"
+        # Apply dir ownership, mode, and mtime bottom-up (deepest first).
+        dir_metas.sort(key=lambda pair: pair[0].count("/"), reverse=True)
+        for name, exp in dir_metas:
+            dpath = os.path.join(staging_dir, name)
+            dfd = os.open(dpath, DIR_FLAGS)
+            try:
+                if is_root:
+                    os.fchown(dfd, exp["uid"], exp["gid"])
+                os.fchmod(dfd, exp["mode"])
+                os.utime(dfd, ns=(exp["mtime_ns"], exp["mtime_ns"]))
+            finally:
+                os.close(dfd)
+        return True
+    finally:
+        os.close(staging_fd)
+
+
+# ---- recovery & core put execution ----
+
+def _recheck_aside_proc(unit, aside_paths, proc):
+    """True when no process holds any aside part open, mapped, cwd, or active session ID."""
+    if not proc["ok"]:
+        return False
+    open_inos = proc["open_inos"]
+    for ap in aside_paths:
+        try:
+            st = os.lstat(ap)
+        except OSError:
+            return False
+        if (st.st_dev, st.st_ino) in open_inos:
+            return False
+        if stat.S_ISDIR(st.st_mode):
+            stack = [ap]
+            while stack:
+                cur = stack.pop()
+                entries = lsdir(cur)
+                if entries is None:
+                    return False
+                for e in entries:
+                    try:
+                        est = e.stat(follow_symlinks=False)
+                    except OSError:
+                        return False
+                    if (est.st_dev, est.st_ino) in open_inos:
+                        return False
+                    if stat.S_ISDIR(est.st_mode):
+                        stack.append(e.path)
+    if _any_under(aside_paths, proc["cwds"]) or _any_under(aside_paths, proc["map_paths"]):
+        return False
+    if unit.get("kind") == "helium" and unit.get("sid") in proc["active_agy_ids"]:
+        return False
+    if unit.get("kind") == "claude" and any(
+        m.lower() in proc["active_agy_ids"] for m in UUID_RE.findall(os.path.basename(unit["jsonl_path"]))
+    ):
+        return False
+    return True
+
+
+def _rollback_moves(state, card, moves):
+    """Rename moved parts back to old paths with RENAME_NOREPLACE; append 'stayed' or 'both'."""
+    conflicts = []
+    fsync_dirs = set()
+    for m in reversed(moves):
+        old_p, new_p = m["old"], m["new"]
+        if not os.path.lexists(new_p):
+            if not os.path.lexists(old_p):
+                conflicts.append({"old": old_p, "new": new_p, "reason": "missing_both"})
+            continue
+        try:
+            rename_noreplace(new_p, old_p)
+            fsync_dirs.add(os.path.dirname(old_p))
+            fsync_dirs.add(os.path.dirname(new_p))
+        except OSError as exc:
+            conflicts.append({"old": old_p, "new": new_p, "errno": exc.errno})
+    for d in sorted(fsync_dirs):
+        try:
+            _fsync_dir(d)
+        except OSError:
+            pass
+    if conflicts:
+        both_card = dict(card, state="both", conflicts=conflicts, ts=_iso_utc())
+        state.append_card(both_card)
+        return "both"
+    stayed_card = dict(card, state="stayed", ts=_iso_utc())
+    state.append_card(stayed_card)
+    return "stayed"
+
+
+def recover_state(state, remote=None):
+    """Recover incomplete cards under lock at start of put --apply and pass.
+    Returns `(recovered_count, errors)`."""
+    latest, _ = state.read_cards()
+    recovered = 0
+    errors = []
+    for cid, card in sorted(latest.items()):
+        st = card.get("state")
+        if st == "aside":
+            moves = card.get("moves") or []
+            res = _rollback_moves(state, card, moves)
+            recovered += 1
+            if res == "both":
+                errors.append({"id": cid, "code": "both"})
+        elif st == "deleting":
+            if remote is None:
+                try:
+                    remote = _bind_remote()
+                except ShelfError as exc:
+                    errors.append({"id": cid, "code": exc.code})
+                    continue
+            obj = card.get("object", "")
+            obj_name = os.path.basename(obj)
+            obj_dir = os.path.dirname(obj) or SHELF_REMOTE_DIR
+            rstat, ritem = _remote_find_object(remote, obj_dir, obj_name)
+            if rstat != "ok" or not _remote_matches(ritem, card.get("object_id"), card.get("object_size"), card.get("object_md5")):
+                errors.append({"id": cid, "code": "remote_object_mismatch"})
+                continue
+            moves = card.get("moves") or []
+            del_err = None
+            for m in moves:
+                np = m["new"]
+                if os.path.lexists(np):
+                    try:
+                        _remove_tree_nofollow(np)
+                    except (OSError, ShelfError) as exc:
+                        del_err = str(exc)
+                        break
+            if del_err is not None:
+                errors.append({"id": cid, "code": "delete_failed"})
+                continue
+            now_dt = _utc_now()
+            gone_card = dict(card, state="gone", ts=_iso_utc(now_dt), gone_date=_date_iso(now_dt))
+            state.append_card(gone_card)
+            recovered += 1
+        elif st in ("sending", "proved"):
+            abandoned = dict(card, state="abandoned", ts=_iso_utc())
+            state.append_card(abandoned)
+            recovered += 1
+    return recovered, errors
+
+
+def _make_card_id(row_name, stamp_compact, list_sha):
+    return f"{row_name}-{stamp_compact}-{list_sha[:16]}"
+
+
+def _prepare_unit(row, unit, stamp_compact):
+    try:
+        root_dev = os.lstat(unit["root"]).st_dev
+    except OSError:
+        raise ShelfError("path", 2)
+    entries, live_map = build_entry_list([(p, p) for p in unit["paths"]], expected_dev=root_dev)
+    list_bytes = canonical_list_bytes(entries)
+    list_sha = hashlib.sha256(list_bytes).hexdigest()
+    cid = _make_card_id(row["name"], stamp_compact, list_sha)
+    first_line = extract_first_line(unit)
+    total_bytes = sum(e["size"] for e in entries if e["type"] == "file")
+    total_files = sum(1 for e in entries if e["type"] == "file")
+    return {
+        "row": row,
+        "unit": unit,
+        "id": cid,
+        "entries": entries,
+        "live_map": live_map,
+        "list_bytes": list_bytes,
+        "list_sha256": list_sha,
+        "first_line": first_line,
+        "bytes": total_bytes,
+        "files": total_files,
+        "root_dev": root_dev,
+    }
+
+
+def _put_group(state, recipient, remote, preps, now_dt=None, by_mtime=False):
+    """Archive one or more prepared units (same row) into one Drive object, then run e-g per unit.
+    Returns list of `(card_id, outcome, bytes_freed, err_code)`."""
+    if now_dt is None:
+        now_dt = _utc_now()
+    stamp_compact = _stamp_compact(now_dt)
+    row_name = preps[0]["row"]["name"]
+
+    if len(preps) == 1:
+        obj_id = preps[0]["id"]
+        combined_entries = preps[0]["entries"]
+        combined_live = preps[0]["live_map"]
+        manifest_bytes = preps[0]["list_bytes"]
+        manifest_sha = preps[0]["list_sha256"]
+    else:
+        combined_entries = []
+        combined_live = {}
+        for pr in preps:
+            combined_entries.extend(pr["entries"])
+            combined_live.update(pr["live_map"])
+        combined_entries.sort(key=lambda e: e["path"])
+        manifest_bytes = canonical_list_bytes(combined_entries)
+        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+        obj_id = _make_card_id(row_name, stamp_compact, manifest_sha)
+
+    # Never reuse an existing card id (refuse before upload)
+    existing_cards, _ = state.read_cards()
+    seen_ids = set()
+    for pr in preps:
+        cid = pr["id"]
+        if cid in seen_ids or cid in existing_cards:
+            raise ShelfError("card_exists", 3, cid)
+        seen_ids.add(cid)
+
+    obj_name = f"{obj_id}.tar.zst.gpg"
+    obj_path = f"{SHELF_REMOTE_DIR}/{obj_name}"
+    dest = f"{remote}:{obj_path}"
+
+    # Never overwrite an existing object on Drive
+    rstat, _ = _remote_find_object(remote, SHELF_REMOTE_DIR, obj_name)
+    if rstat == "error":
+        raise ShelfError("remote_failed", 3)
+    if rstat == "ok":
+        raise ShelfError("object_exists", 3)
+
+    # Step c: card "sending" for every unit, then stream upload
+    base_cards = {}
+    for pr in preps:
+        card = {
+            "id": pr["id"],
+            "row": row_name,
+            "state": "sending",
+            "paths": pr["unit"]["paths"],
+            "bytes": pr["bytes"],
+            "files": pr["files"],
+            "newest": pr.get("newest"),
+            "first_line": pr["first_line"],
+            "list_sha256": pr["list_sha256"],
+            "manifest_sha256": manifest_sha,
+            "object": obj_path,
+            "date": _date_iso(now_dt),
+            "ts": _iso_utc(now_dt),
+        }
+        state.append_card(card)
+        base_cards[pr["id"]] = card
+
+    streamed_md5, streamed_size = stream_upload(
+        manifest_bytes, combined_entries, combined_live, int(now_dt.timestamp()),
+        recipient, dest, lock_fd=state.lock_fd,
+    )
+
+    # Verify remote object metadata exists and matches what we streamed
+    rstat, ritem = _remote_find_object(remote, SHELF_REMOTE_DIR, obj_name)
+    if rstat != "ok":
+        raise ShelfError("remote_failed", 3)
+    hashes = ritem.get("Hashes")
+    rem_md5 = hashes.get("md5") if isinstance(hashes, dict) else None
+    rem_id = ritem.get("ID")
+    rem_size = ritem.get("Size")
+    if (
+        not isinstance(rem_id, str) or not rem_id
+        or rem_size != streamed_size
+        or not isinstance(rem_md5, str) or rem_md5.lower() != streamed_md5.lower()
+    ):
+        raise ShelfError("remote_mismatch", 3)
+
+    # Step d: read back from Drive, decrypt in memory, compare every entry & hash
+    cmp_res = _with_prove_read_back(
+        obj_path, remote, lambda f: _compare_shelf_stream(f, combined_entries, manifest_sha)
+    )
+    if cmp_res is not True:
+        raise ShelfError(cmp_res if isinstance(cmp_res, str) else "restore_mismatch", 3)
+
+    proved_cards = {}
+    proved_ts = _iso_utc()
+    for pr in preps:
+        pcard = dict(
+            base_cards[pr["id"]],
+            state="proved",
+            object_id=rem_id,
+            object_size=rem_size,
+            object_md5=rem_md5.lower(),
+            ts=proved_ts,
+        )
+        state.append_card(pcard)
+        proved_cards[pr["id"]] = pcard
+
+    # Fresh facts & gate after proof and before the first rename
+    post_ctx, post_map, post_now_ns = _refresh_row_facts(preps[0]["row"], by_mtime=by_mtime, state=state)
+    outcomes = []
+    ready_preps = []
+    for pr in preps:
+        cid = pr["id"]
+        unit = pr["unit"]
+        pcard = proved_cards[cid]
+        fresh_u = post_map.get(tuple(unit["paths"]))
+        if fresh_u is None:
+            fail_reason = "path"
+        else:
+            post_v = evaluate_unit(pr["row"], fresh_u, post_ctx, post_now_ns, by_mtime=by_mtime)
+            fail_reason = None if post_v["go"] else post_v["reason"]
+        if fail_reason is not None:
+            state.append_card(dict(pcard, state="abandoned", reason=fail_reason, ts=_iso_utc()))
+            outcomes.append((cid, "abandoned", 0, fail_reason))
+            continue
+        ready_preps.append(pr)
+
+    # Steps e -> f -> g individually for each unit
+    for pr in ready_preps:
+        cid = pr["id"]
+        unit = pr["unit"]
+        pcard = proved_cards[cid]
+        moves = [
+            {"old": part, "new": os.path.join(os.path.dirname(part), f".shelf-{cid}-{i}")}
+            for i, part in enumerate(unit["paths"])
+        ]
+        # Step e: card "aside" + renameat2(RENAME_NOREPLACE) + fsync dirs
+        aside_card = dict(pcard, state="aside", moves=moves, ts=_iso_utc())
+        state.append_card(aside_card)
+
+        moved = []
+        rename_err = None
+        fsync_dirs = set()
+        for m in moves:
+            try:
+                rename_noreplace(m["old"], m["new"])
+                moved.append(m)
+                fsync_dirs.add(os.path.dirname(m["old"]))
+                fsync_dirs.add(os.path.dirname(m["new"]))
+            except OSError as exc:
+                rename_err = exc
+                break
+        for d in sorted(fsync_dirs):
+            try:
+                _fsync_dir(d)
+            except OSError:
+                pass
+        if rename_err is not None:
+            res = _rollback_moves(state, aside_card, moved)
+            outcomes.append((cid, res, 0, "rename_failed" if res == "stayed" else "both"))
+            continue
+
+        # Step f: re-check proc, entry list (ctime excluded), and Drive object
+        aside_paths = [m["new"] for m in moves]
+        proc = scan_proc()
+        ok_f = True
+        fail_code = None
+        if not _recheck_aside_proc(unit, aside_paths, proc):
+            ok_f = False
+            fail_code = "open"
+        if ok_f:
+            try:
+                new_entries, _ = build_entry_list(
+                    [(m["old"], m["new"]) for m in moves], expected_dev=pr["root_dev"]
+                )
+                if new_entries != pr["entries"]:
+                    ok_f = False
+                    fail_code = "source_changed"
+            except (OSError, ShelfError):
+                ok_f = False
+                fail_code = "source_changed"
+        if ok_f:
+            rs2, ri2 = _remote_find_object(remote, SHELF_REMOTE_DIR, obj_name)
+            if rs2 != "ok" or not _remote_matches(ri2, rem_id, rem_size, rem_md5):
+                ok_f = False
+                fail_code = "remote_object_mismatch"
+
+        if not ok_f:
+            res = _rollback_moves(state, aside_card, moves)
+            outcomes.append((cid, res, 0, fail_code if res == "stayed" else "both"))
+            continue
+
+        # Step g: card "deleting", delete aside parts, card "gone"
+        del_card = dict(aside_card, state="deleting", ts=_iso_utc())
+        state.append_card(del_card)
+        try:
+            for m in moves:
+                _remove_tree_nofollow(m["new"])
+        except (OSError, ShelfError):
+            outcomes.append((cid, "deleting", 0, "delete_failed"))
+            continue
+        gdt = _utc_now()
+        gone_card = dict(del_card, state="gone", ts=_iso_utc(gdt), gone_date=_date_iso(gdt))
+        state.append_card(gone_card)
+        outcomes.append((cid, "gone", pr["bytes"], "gone"))
+    return outcomes
+
+
+# ---- unit discovery / lookup helpers ----
+
+def _load_gone_paths(state):
+    latest, _ = state.read_cards(strict=True)
+    out = set()
+    for card in latest.values():
+        if card.get("state") == "gone":
+            for p in card.get("paths") or []:
+                if isinstance(p, str) and p:
+                    out.add(os.path.normpath(p))
+    return frozenset(out)
+
+
+def _refresh_row_facts(row, by_mtime=False, state=None):
+    """Load store state, held paths, protected worktrees, named paths, /proc, claude sessions, and discover row anew."""
+    held, held_ok = load_held_paths()
+    pwts, wt_ok = load_protected_worktrees()
+    store = load_store_state()
+    ctx = {
+        "proc": scan_proc(),
+        "claude_sessions": scan_claude_sessions(),
+        "named": scan_named(),
+        "held": held,
+        "held_ok": held_ok,
+        "protected_wts": pwts,
+        "wt_ok": wt_ok,
+        "store": store,
+        "cache": {"parents": {}, "cwds": {}, "repos": {}, "cwd_check": {}},
+    }
+    if by_mtime:
+        ctx["gone_paths"] = _load_gone_paths(state if state is not None else ShelfState())
+    now_ns = time.time_ns()
+    fresh_map = {tuple(u["paths"]): u for u in discover_row(row["units"], store, now_ns)}
+    return ctx, fresh_map, now_ns
+
+
+def _discover_all_with_plan(rows, row_filter=None, by_mtime=False, now_ns=None, state=None):
+    if now_ns is None:
+        now_ns = time.time_ns()
+    if row_filter is not None:
+        selected = [r for r in rows if r["name"] == row_filter]
+        if not selected:
+            raise ShelfError(f"unknown_row:{row_filter}", 2)
+    else:
+        selected = list(rows)
+    held, held_ok = load_held_paths()
+    pwts, wt_ok = load_protected_worktrees()
+    ctx = {
+        "proc": scan_proc(),
+        "claude_sessions": scan_claude_sessions(),
+        "named": scan_named(),
+        "held": held,
+        "held_ok": held_ok,
+        "protected_wts": pwts,
+        "wt_ok": wt_ok,
+        "store": load_store_state(),
+        "cache": {"parents": {}, "cwds": {}, "repos": {}, "cwd_check": {}},
+    }
+    if by_mtime:
+        ctx["gone_paths"] = _load_gone_paths(state if state is not None else ShelfState())
+    pairs = []
+    for row in selected:
+        for u in discover_row(row["units"], ctx["store"], now_ns):
+            verdict = evaluate_unit(row, u, ctx, now_ns, by_mtime=by_mtime)
+            pairs.append((row, u, verdict))
+    return pairs, ctx, now_ns
+
+
+def _group_units(items, max_units=PASS_GROUP_MAX_UNITS, max_bytes=PASS_GROUP_BYTES, budget_bytes=None, reasons=None, allow_oversize_alone=False):
+    """Group consecutive small units of the same row up to max_units / max_bytes / budget_bytes."""
+    groups = []
+    cur = []
+    cur_row = None
+    cur_bytes = 0
+    total_bytes = 0
+    for item in items:
+        row, unit, verdict = item
+        ub = verdict["bytes"]
+        if budget_bytes is not None and total_bytes + ub > budget_bytes:
+            if allow_oversize_alone and not groups and not cur and total_bytes == 0:
+                groups.append([item])
+                total_bytes += ub
+                allow_oversize_alone = False
+                continue
+            if reasons is not None:
+                reasons["budget"] = reasons.get("budget", 0) + 1
+            continue
+        if cur and (
+            row["name"] != cur_row
+            or len(cur) >= max_units
+            or cur_bytes + ub > max_bytes
+        ):
+            groups.append(cur)
+            cur = []
+            cur_row = None
+            cur_bytes = 0
+        cur.append(item)
+        cur_row = row["name"]
+        cur_bytes += ub
+        total_bytes += ub
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def _freed_bytes_today(latest_cards, today_iso):
+    total = 0
+    for card in latest_cards.values():
+        if card.get("state") == "gone" and (card.get("gone_date") == today_iso or (not card.get("gone_date") and str(card.get("ts", "")).startswith(today_iso))):
+            b = card.get("bytes")
+            if isinstance(b, int) and b >= 0:
+                total += b
+    return total
+
+
+def _summary_state_ids(state):
+    """Return sorted (both_ids, deleting_ids, aside_ids) from cards.jsonl."""
+    latest, _ = state.read_cards(strict=True)
+    both_ids = sorted(cid for cid, c in latest.items() if c.get("state") == "both")
+    deleting_ids = sorted(cid for cid, c in latest.items() if c.get("state") == "deleting")
+    aside_ids = sorted(cid for cid, c in latest.items() if c.get("state") == "aside")
+    return both_ids, deleting_ids, aside_ids
+
+
+def _select_put_units(rows, paths, row_name, limit_bytes, by_mtime, state=None):
+    reasons = {}
+    if row_name is not None:
+        pairs, ctx, now_ns = _discover_all_with_plan(rows, row_filter=row_name, by_mtime=by_mtime, state=state)
+        selected = []
+        for pair in pairs:
+            r = pair[2]["reason"]
+            reasons[r] = reasons.get(r, 0) + 1
+            if pair[2]["go"]:
+                selected.append(pair)
+    else:
+        pairs, ctx, now_ns = _discover_all_with_plan(rows, row_filter=None, by_mtime=by_mtime, state=state)
+        wanted = [os.path.normpath(p) for p in paths]
+        selected = []
+        seen_keys = set()
+        for wp in wanted:
+            matched = None
+            for pair in pairs:
+                u_paths = [os.path.normpath(x) for x in pair[1]["paths"]]
+                if wp in u_paths:
+                    matched = pair
+                    break
+            if matched is None:
+                raise ShelfError("path", 2, wp)
+            key = tuple(matched[1]["paths"])
+            if key not in seen_keys:
+                seen_keys.add(key)
+                selected.append(matched)
+
+    for row, unit, verdict in selected:
+        if not verdict["go"]:
+            raise ShelfError(verdict["reason"], 2, unit["paths"][0])
+
+    selected.sort(key=lambda p: (p[2]["newest"] or "", p[1]["paths"][0]))
+    if limit_bytes is not None:
+        limited = []
+        acc = 0
+        for item in selected:
+            ub = item[2]["bytes"]
+            if limited and acc + ub > limit_bytes:
+                break
+            if not limited and ub > limit_bytes:
+                break
+            limited.append(item)
+            acc += ub
+        selected = limited
+    return selected, reasons, ctx, now_ns
+
+
+# ---- CLI verbs: put, find, get, pass ----
+
+def cmd_put(paths, row_name, limit_bytes, by_mtime, apply_flag):
+    rows = load_table()
+    row_mode = row_name is not None
+    if not apply_flag:
+        selected, _, _, _ = _select_put_units(rows, paths, row_name, limit_bytes, by_mtime)
+        for r, u, v in selected:
+            sys.stdout.write(dumps(
+                {"row": r["name"], "paths": u["paths"], "bytes": v["bytes"], "go": v["go"], "reason": v["reason"]}
+            ) + "\n")
+        return 0
+
+    if row_mode and _utc_now().hour in QUIET_HOURS:
+        sys.stdout.write("quiet: utc hour 04-13\n")
+        return 0
+
+    recipient, remote, _ = bind_remote_and_recipient()
+    state = ShelfState()
+    state.lock()
+    try:
+        sweep_prove_shm()
+        state.mend_cards_tail()
+        _, rec_errors = recover_state(state, remote=remote)
+        reasons = {}
+        had_error = False
+        first_err = None
+        if any(e.get("code") == "both" for e in rec_errors):
+            reasons["both"] = reasons.get("both", 0) + sum(1 for e in rec_errors if e.get("code") == "both")
+            both_ids, deleting_ids, aside_ids = _summary_state_ids(state)
+            sys.stdout.write(dumps({
+                "units": 0, "bytes": 0, "results": [],
+                "reasons": reasons, "both": both_ids, "deleting": deleting_ids, "aside": aside_ids,
+            }) + "\n")
+            raise ShelfError("both", 3)
+        if rec_errors:
+            code = rec_errors[0]["code"]
+            for e in rec_errors:
+                ec = e.get("code", "io_error")
+                reasons[ec] = reasons.get(ec, 0) + 1
+            both_ids, deleting_ids, aside_ids = _summary_state_ids(state)
+            sys.stdout.write(dumps({
+                "units": 0, "bytes": 0, "results": [],
+                "reasons": reasons, "both": both_ids, "deleting": deleting_ids, "aside": aside_ids,
+            }) + "\n")
+            raise ShelfError(code, 3)
+
+        try:
+            _backup_cards(state, recipient, remote, _utc_now(), only_if_grown=True)
+        except ShelfError:
+            reasons["cards_backup_failed"] = reasons.get("cards_backup_failed", 0) + 1
+            had_error = True
+            first_err = "cards_backup_failed"
+
+        selected, sel_reasons, _, _ = _select_put_units(rows, paths, row_name, limit_bytes, by_mtime, state=state)
+        for r, c in sel_reasons.items():
+            reasons[r] = reasons.get(r, 0) + c
+
+        if not selected:
+            try:
+                _backup_cards(state, recipient, remote, _utc_now(), only_if_grown=False)
+            except ShelfError:
+                reasons["cards_backup_failed"] = reasons.get("cards_backup_failed", 0) + 1
+                had_error = True
+                if first_err is None:
+                    first_err = "cards_backup_failed"
+            both_ids, deleting_ids, aside_ids = _summary_state_ids(state)
+            sys.stdout.write(dumps({
+                "units": 0, "bytes": 0, "results": [],
+                "reasons": reasons, "both": both_ids, "deleting": deleting_ids, "aside": aside_ids,
+            }) + "\n")
+            if had_error:
+                sys.stderr.write(_err_json(first_err or "put_failed") + "\n")
+                return 3
+            return 0
+        groups = _group_units(selected, max_units=PASS_GROUP_MAX_UNITS, max_bytes=PASS_GROUP_BYTES)
+        total_freed = 0
+        total_units = 0
+        all_results = []
+        consec_failures = 0
+        stop_early = False
+        groups_done = 0
+        for grp in groups:
+            if stop_early:
+                break
+            if row_mode and _utc_now().hour in QUIET_HOURS:
+                reasons["quiet"] = reasons.get("quiet", 0) + 1
+                break
+            if row_mode and state.stop_exists():
+                reasons["stopped"] = reasons.get("stopped", 0) + 1
+                break
+            fresh_ctx, fresh_map, fresh_now_ns = _refresh_row_facts(grp[0][0], by_mtime=by_mtime, state=state)
+            now_dt = _utc_now()
+            stamp_compact = _stamp_compact(now_dt)
+            preps = []
+            for row, unit, verdict in grp:
+                fresh_u = fresh_map.get(tuple(unit["paths"]))
+                if fresh_u is None:
+                    reasons["path"] = reasons.get("path", 0) + 1
+                    continue
+                # Step a: re-run gate right before moving with fresh facts
+                fresh_v = evaluate_unit(row, fresh_u, fresh_ctx, fresh_now_ns, by_mtime=by_mtime)
+                if not fresh_v["go"]:
+                    r = fresh_v["reason"]
+                    reasons[r] = reasons.get(r, 0) + 1
+                    continue
+                if row_mode:
+                    try:
+                        pr = _prepare_unit(row, fresh_u, stamp_compact)
+                    except ShelfError as exc:
+                        reasons[exc.code] = reasons.get(exc.code, 0) + 1
+                        continue
+                    except OSError:
+                        reasons["io_error"] = reasons.get("io_error", 0) + 1
+                        continue
+                else:
+                    pr = _prepare_unit(row, fresh_u, stamp_compact)
+                pr["newest"] = fresh_v["newest"]
+                preps.append(pr)
+            if not preps:
+                continue
+            if row_mode:
+                try:
+                    outcomes = _put_group(state, recipient, remote, preps, now_dt=now_dt, by_mtime=by_mtime)
+                except ShelfError as exc:
+                    reasons[exc.code] = reasons.get(exc.code, 0) + 1
+                    had_error = True
+                    if first_err is None:
+                        first_err = exc.code
+                    consec_failures += 1
+                    if consec_failures >= PASS_MAX_FAILURES:
+                        break
+                    continue
+                except OSError:
+                    reasons["io_error"] = reasons.get("io_error", 0) + 1
+                    had_error = True
+                    if first_err is None:
+                        first_err = "io_error"
+                    consec_failures += 1
+                    if consec_failures >= PASS_MAX_FAILURES:
+                        break
+                    continue
+            else:
+                outcomes = _put_group(state, recipient, remote, preps, now_dt=now_dt, by_mtime=by_mtime)
+            for cid, outcome, freed, code in outcomes:
+                all_results.append({"id": cid, "state": outcome, "bytes": freed, "reason": code})
+                if outcome == "gone":
+                    total_freed += freed
+                    total_units += 1
+                    consec_failures = 0
+                    reasons["gone"] = reasons.get("gone", 0) + 1
+                elif outcome == "abandoned":
+                    reasons[code] = reasons.get(code, 0) + 1
+                elif outcome == "both":
+                    reasons["both"] = reasons.get("both", 0) + 1
+                    had_error = True
+                    first_err = "both"
+                    stop_early = True
+                    break
+                else:
+                    reasons[code] = reasons.get(code, 0) + 1
+                    had_error = True
+                    if first_err is None:
+                        first_err = code
+                    if row_mode:
+                        consec_failures += 1
+                        if consec_failures >= PASS_MAX_FAILURES:
+                            stop_early = True
+                            break
+            groups_done += 1
+            if groups_done % 10 == 0:
+                try:
+                    _backup_cards(state, recipient, remote, _utc_now(), only_if_grown=False)
+                except ShelfError:
+                    reasons["cards_backup_failed"] = reasons.get("cards_backup_failed", 0) + 1
+                    had_error = True
+                    if first_err is None:
+                        first_err = "cards_backup_failed"
+        try:
+            _backup_cards(state, recipient, remote, _utc_now(), only_if_grown=False)
+        except ShelfError:
+            reasons["cards_backup_failed"] = reasons.get("cards_backup_failed", 0) + 1
+            had_error = True
+            if first_err is None:
+                first_err = "cards_backup_failed"
+        both_ids, deleting_ids, aside_ids = _summary_state_ids(state)
+        sys.stdout.write(dumps({
+            "units": total_units, "bytes": total_freed, "results": all_results,
+            "reasons": reasons, "both": both_ids, "deleting": deleting_ids, "aside": aside_ids,
+        }) + "\n")
+        if had_error:
+            sys.stderr.write(_err_json(first_err or "put_failed") + "\n")
+            return 3
+        return 0
+    finally:
+        state.unlock()
+
+
+def cmd_find(words, as_json, include_all=False):
+    state = ShelfState()
+    latest, seq = state.read_cards(strict=False)
+    low_words = [w.lower() for w in words]
+    matches = []
+    for cid, card in latest.items():
+        if not include_all and card.get("state") in ("abandoned", "stayed"):
+            continue
+        hay = " ".join(
+            [cid] + [str(p) for p in (card.get("paths") or [])] + [str(card.get("first_line") or "")]
+        ).lower()
+        if all(w in hay for w in low_words):
+            matches.append((card.get("ts") or "", seq.get(cid, 0), card))
+    matches.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    total = len(matches)
+    shown = [t[2] for t in matches[:FIND_LIMIT]]
+    more = max(0, total - len(shown))
+    if as_json:
+        sys.stdout.write(dumps({"cards": shown, "total": total, "more": more}) + "\n")
+        return 0
+    for c in shown:
+        paths_s = ", ".join(c.get("paths") or [])
+        fl = c.get("first_line") or ""
+        tail = f" | {fl}" if fl else ""
+        sys.stdout.write(
+            f"{c.get('id')}  {c.get('state')}  {c.get('row')}  {c.get('bytes', 0)}B  {c.get('date', '')}  {paths_s}{tail}\n"
+        )
+    if more > 0:
+        sys.stdout.write(f"... {more} more\n")
+    return 0
+
+
+def cmd_get(card_id, into_dir, back_flag):
+    if not card_id or not CARD_ID_RE.fullmatch(card_id):
+        raise ShelfError("usage", 2)
+    sweep_prove_shm()
+    remote = _bind_remote()
+    state = ShelfState()
+    latest, _ = state.read_cards(strict=False)
+    card = latest.get(card_id)
+    if card is None:
+        raise ShelfError("unknown_card", 2)
+    if back_flag and card.get("state") in ("sending", "proved", "aside", "deleting"):
+        raise ShelfError("busy", 2, card.get("state"))
+    obj_path = card.get("object")
+    manifest_sha = card.get("manifest_sha256") or card.get("list_sha256")
+    unit_paths = card.get("paths") or []
+    if not obj_path or not manifest_sha or not card.get("object_id") or not unit_paths:
+        raise ShelfError("card_not_proved", 2)
+
+    if back_flag:
+        for p in unit_paths:
+            if os.path.lexists(p):
+                raise ShelfError("target_exists", 2, p)
+        # Extract into staging dir per parent filesystem, then renameat2(RENAME_NOREPLACE)
+        parent_dir = os.path.dirname(os.path.normpath(unit_paths[0]))
+        os.makedirs(parent_dir, exist_ok=True)
+        staging = tempfile.mkdtemp(prefix=f".shelf-get-{card_id}-", dir=parent_dir)
+        try:
+            res = _with_prove_read_back(
+                obj_path, remote,
+                lambda f: _extract_shelf_stream(f, manifest_sha, unit_paths, staging),
+            )
+            if res is not True:
+                raise ShelfError(res if isinstance(res, str) else "restore_mismatch", 3)
+            # Double-check none of the targets appeared during download
+            for p in unit_paths:
+                if os.path.lexists(p):
+                    raise ShelfError("target_exists", 3, p)
+            moved = []
+            fsync_dirs = set()
+            try:
+                for p in unit_paths:
+                    norm_p = os.path.normpath(p)
+                    src = os.path.join(staging, norm_p.lstrip("/"))
+                    if not os.path.lexists(src):
+                        raise ShelfError("restore_mismatch", 3)
+                    rename_noreplace(src, norm_p)
+                    moved.append(norm_p)
+                    fsync_dirs.add(os.path.dirname(norm_p))
+                for d in sorted(fsync_dirs):
+                    _fsync_dir(d)
+            except BaseException:
+                # Clean up anything moved during a partial failure
+                for mp in reversed(moved):
+                    try:
+                        _remove_tree_nofollow(mp)
+                    except (OSError, ShelfError):
+                        pass
+                raise
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        sys.stdout.write(dumps({"id": card_id, "mode": "back", "paths": unit_paths}) + "\n")
+        return 0
+
+    dest = into_dir if into_dir is not None else os.path.join(_prefixed(DEFAULT_RESTORE_ROOT), card_id)
+    dest = os.path.abspath(dest)
+    if os.path.lexists(dest):
+        raise ShelfError("target_exists", 2, dest)
+    parent = os.path.dirname(dest)
+    os.makedirs(parent, exist_ok=True)
+    staging = tempfile.mkdtemp(prefix=f".shelf-get-{card_id}-", dir=parent)
+    try:
+        res = _with_prove_read_back(
+            obj_path, remote,
+            lambda f: _extract_shelf_stream(f, manifest_sha, unit_paths, staging),
+        )
+        if res is not True:
+            raise ShelfError(res if isinstance(res, str) else "restore_mismatch", 3)
+        rename_noreplace(staging, dest)
+        _fsync_dir(parent)
+        staging = None
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+    sys.stdout.write(dumps({"id": card_id, "mode": "into", "into": dest}) + "\n")
+    return 0
+
+
+def _disk_free_bytes():
+    target = _prefixed("/")
+    if not os.path.exists(target):
+        target = "/"
+    return shutil.disk_usage(target).free
+
+
+def _read_cards_sent(state):
+    try:
+        fd, pfd = _open_abs_nofollow(state.cards_sent_path)
+    except OSError:
+        return None
+    os.close(pfd)
+    try:
+        raw = _read_fd_all(fd).decode("ascii").strip()
+        val = int(raw)
+        return val if val >= 0 else None
+    except (OSError, ValueError, UnicodeError):
+        return None
+    finally:
+        os.close(fd)
+
+
+def _write_cards_sent(state, size):
+    state.ensure_dir()
+    fd, tmp_path = tempfile.mkstemp(prefix=".cards.sent.", dir=state.dir)
+    try:
+        os.fchmod(fd, 0o600)
+        data = f"{size}\n".encode("ascii")
+        w = 0
+        while w < len(data):
+            n = os.write(fd, data[w:])
+            if n <= 0:
+                raise OSError(errno.ENOSPC, "short write")
+            w += n
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, state.cards_sent_path)
+        _fsync_dir(state.dir)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if os.path.lexists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _backup_cards(state, recipient, remote, now_dt, only_if_grown=False):
+    if not os.path.lexists(state.cards_path):
+        return
+    try:
+        st = os.lstat(state.cards_path)
+    except OSError:
+        raise ShelfError("cards_backup_failed", 3)
+    if not stat.S_ISREG(st.st_mode):
+        raise ShelfError("cards_backup_failed", 3)
+    cur_size = st.st_size
+    if only_if_grown:
+        sent_size = _read_cards_sent(state)
+        if sent_size is not None and cur_size <= sent_size:
+            return
+    candidates = (
+        f"{_date_iso(now_dt)}.zst.gpg",
+        f"{now_dt.strftime('%Y-%m-%dT%H%M%SZ')}.zst.gpg",
+        f"{now_dt.strftime('%Y-%m-%dT%H%M%SZ')}-{cur_size}.zst.gpg",
+    )
+    name = None
+    for cand in candidates:
+        rstat, _ = _remote_find_object(remote, SHELF_CARDS_DIR, cand)
+        if rstat == "absent":
+            name = cand
+            break
+        if rstat != "ok":
+            raise ShelfError("cards_backup_failed", 3)
+    if name is None:
+        raise ShelfError("cards_backup_failed", 3)
+    dest = f"{remote}:{SHELF_CARDS_DIR}/{name}"
+    upload_encrypted_file(state.cards_path, recipient, dest, lock_fd=state.lock_fd)
+    try:
+        _write_cards_sent(state, cur_size)
+    except OSError:
+        raise ShelfError("cards_backup_failed", 3)
+
+
+def cmd_pass():
+    now_dt = _utc_now()
+    if now_dt.hour in QUIET_HOURS:
+        sys.stdout.write("quiet: utc hour 04-13\n")
+        return 0
+    state = ShelfState()
+    if state.stop_exists():
+        sys.stdout.write("stopped: STOP file present\n")
+        return 0
+    if not state.try_lock():
+        sys.stdout.write("locked: another writer holds lock\n")
+        return 0
+    t_start = time.monotonic()
+    try:
+        sweep_prove_shm()
+        state.mend_cards_tail()
+        free_before = _disk_free_bytes()
+        recipient, remote, _ = bind_remote_and_recipient()
+        _, rec_errors = recover_state(state, remote=remote)
+        if any(e.get("code") == "both" for e in rec_errors):
+            both_ids, deleting_ids, aside_ids = _summary_state_ids(state)
+            sys.stdout.write(dumps({
+                "free_before": free_before,
+                "free_after": _disk_free_bytes(),
+                "units": 0,
+                "bytes": 0,
+                "reasons": {"both": sum(1 for e in rec_errors if e.get("code") == "both")},
+                "both": both_ids,
+                "deleting": deleting_ids,
+                "aside": aside_ids,
+            }) + "\n")
+            raise ShelfError("both", 3)
+
+        reasons = {}
+        try:
+            _backup_cards(state, recipient, remote, _utc_now(), only_if_grown=True)
+        except ShelfError:
+            reasons["cards_backup_failed"] = reasons.get("cards_backup_failed", 0) + 1
+
+        latest, _ = state.read_cards(strict=True)
+        today_iso = _date_iso(now_dt)
+        freed_today = _freed_bytes_today(latest, today_iso)
+        rows = load_table()
+        pairs, _, _ = _discover_all_with_plan(rows, row_filter=None, by_mtime=False, state=state)
+        gos = []
+        for row, unit, verdict in pairs:
+            r = verdict["reason"]
+            reasons[r] = reasons.get(r, 0) + 1
+            if verdict["go"]:
+                gos.append((row, unit, verdict))
+        gos.sort(key=lambda p: (p[2]["newest"] or "", p[1]["paths"][0]))
+
+        units_done = 0
+        bytes_done = 0
+        consec_failures = 0
+        remaining_budget = max(0, PASS_DAILY_BYTES - freed_today)
+        groups = _group_units(
+            gos, max_units=PASS_GROUP_MAX_UNITS, max_bytes=PASS_GROUP_BYTES,
+            budget_bytes=remaining_budget, reasons=reasons, allow_oversize_alone=(freed_today == 0),
+        )
+        stop_early = False
+        groups_done = 0
+
+        for grp in groups:
+            if stop_early:
+                break
+            cur_dt = _utc_now()
+            if cur_dt.hour in QUIET_HOURS or state.stop_exists():
+                break
+            if time.monotonic() - t_start >= PASS_MAX_SECONDS:
+                break
+            if freed_today + bytes_done >= PASS_DAILY_BYTES:
+                break
+            if consec_failures >= PASS_MAX_FAILURES:
+                break
+            try:
+                fresh_ctx, fresh_map, fresh_now_ns = _refresh_row_facts(grp[0][0], by_mtime=False, state=state)
+                preps = []
+                stamp_compact = _stamp_compact(cur_dt)
+                for row, unit, verdict in grp:
+                    if _utc_now().hour in QUIET_HOURS or state.stop_exists() or time.monotonic() - t_start >= PASS_MAX_SECONDS:
+                        stop_early = True
+                        break
+                    fresh_u = fresh_map.get(tuple(unit["paths"]))
+                    if fresh_u is None:
+                        reasons["path"] = reasons.get("path", 0) + 1
+                        continue
+                    fresh_v = evaluate_unit(row, fresh_u, fresh_ctx, fresh_now_ns, by_mtime=False)
+                    if not fresh_v["go"]:
+                        reasons[fresh_v["reason"]] = reasons.get(fresh_v["reason"], 0) + 1
+                        continue
+                    try:
+                        pr = _prepare_unit(row, fresh_u, stamp_compact)
+                    except ShelfError as exc:
+                        reasons[exc.code] = reasons.get(exc.code, 0) + 1
+                        continue
+                    except OSError:
+                        reasons["io_error"] = reasons.get("io_error", 0) + 1
+                        continue
+                    pr["newest"] = fresh_v["newest"]
+                    preps.append(pr)
+                if stop_early or not preps:
+                    continue
+                outcomes = _put_group(state, recipient, remote, preps, now_dt=cur_dt, by_mtime=False)
+                for _, outcome, freed, code in outcomes:
+                    if outcome == "gone":
+                        units_done += 1
+                        bytes_done += freed
+                        consec_failures = 0
+                        reasons["gone"] = reasons.get("gone", 0) + 1
+                    elif outcome == "abandoned":
+                        reasons[code] = reasons.get(code, 0) + 1
+                    elif outcome == "both":
+                        reasons["both"] = reasons.get("both", 0) + 1
+                        stop_early = True
+                        break
+                    else:
+                        reasons[code] = reasons.get(code, 0) + 1
+                        consec_failures += 1
+                        if consec_failures >= PASS_MAX_FAILURES:
+                            stop_early = True
+                            break
+                groups_done += 1
+                if groups_done % 10 == 0:
+                    try:
+                        _backup_cards(state, recipient, remote, _utc_now(), only_if_grown=False)
+                    except ShelfError:
+                        reasons["cards_backup_failed"] = reasons.get("cards_backup_failed", 0) + 1
+            except ShelfError as exc:
+                reasons[exc.code] = reasons.get(exc.code, 0) + 1
+                consec_failures += 1
+                if consec_failures >= PASS_MAX_FAILURES:
+                    break
+            except OSError:
+                reasons["io_error"] = reasons.get("io_error", 0) + 1
+                consec_failures += 1
+                if consec_failures >= PASS_MAX_FAILURES:
+                    break
+
+        try:
+            _backup_cards(state, recipient, remote, _utc_now(), only_if_grown=False)
+        except ShelfError:
+            reasons["cards_backup_failed"] = reasons.get("cards_backup_failed", 0) + 1
+        both_ids, deleting_ids, aside_ids = _summary_state_ids(state)
+        free_after = _disk_free_bytes()
+        sys.stdout.write(
+            dumps({
+                "free_before": free_before,
+                "free_after": free_after,
+                "units": units_done,
+                "bytes": bytes_done,
+                "reasons": reasons,
+                "both": both_ids,
+                "deleting": deleting_ids,
+                "aside": aside_ids,
+            }) + "\n"
+        )
+        return 3 if (reasons.get("both") or reasons.get("cards_backup_failed")) else 0
+    finally:
+        state.unlock()
+
+
+def _parse_put_args(argv):
+    paths = []
+    row_name = None
+    limit_bytes = None
+    by_mtime = False
+    apply_flag = False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--row" and row_name is None and i + 1 < len(argv):
+            row_name = argv[i + 1]
+            i += 2
+        elif a == "--limit-bytes" and limit_bytes is None and i + 1 < len(argv):
+            try:
+                limit_bytes = int(argv[i + 1])
+            except ValueError:
+                return None
+            if limit_bytes < 0:
+                return None
+            i += 2
+        elif a == "--by-mtime" and not by_mtime:
+            by_mtime = True
+            i += 1
+        elif a == "--apply" and not apply_flag:
+            apply_flag = True
+            i += 1
+        elif a.startswith("--"):
+            return None
+        else:
+            paths.append(a)
+            i += 1
+    if (row_name is None and not paths) or (row_name is not None and paths):
+        return None
+    return paths, row_name, limit_bytes, by_mtime, apply_flag
+
+
+def _parse_find_args(argv):
+    words = []
+    as_json = False
+    include_all = False
+    for a in argv:
+        if a == "--json" and not as_json:
+            as_json = True
+        elif a == "--all" and not include_all:
+            include_all = True
+        elif a.startswith("--"):
+            return None
+        else:
+            words.append(a)
+    if not words:
+        return None
+    return words, as_json, include_all
+
+
+def _parse_get_args(argv):
+    if not argv or argv[0].startswith("--"):
+        return None
+    card_id = argv[0]
+    into_dir = None
+    back_flag = False
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--into" and into_dir is None and not back_flag and i + 1 < len(argv):
+            into_dir = argv[i + 1]
+            i += 2
+        elif a == "--back" and not back_flag and into_dir is None:
+            back_flag = True
+            i += 1
+        else:
+            return None
+    return card_id, into_dir, back_flag
+
+
+def _on_signal(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+def main(argv=None):
+    os.umask(0o077)
+    if threading.current_thread() is threading.main_thread():
+        for sig in _CLEANUP_SIGNALS:
+            if signal.getsignal(sig) != signal.SIG_IGN:
+                signal.signal(sig, _on_signal)
+    args = sys.argv[1:] if argv is None else list(argv)
+    if not args:
+        sys.stderr.write("usage: ap-shelf <plan|put|find|get|pass> ...\n")
+        return 2
+    cmd = args[0]
+    if cmd == "plan":
+        parsed = parse_args(args)
+        if parsed is None:
+            sys.stderr.write("usage: ap-shelf plan [--row NAME] [--json]\n")
+            return 2
+        row_filter, as_json = parsed
+        try:
+            rows = load_table()
+            selected_rows, results = run_plan(rows, row_filter=row_filter)
+        except (OSError, ValueError) as exc:
+            sys.stderr.write(f"ap-shelf: {exc}\n")
+            return 2
+        if as_json:
+            for item in results:
+                sys.stdout.write(dumps(item) + "\n")
+        else:
+            text = format_text(selected_rows, results)
+            if text:
+                sys.stdout.write(text + "\n")
+        return 0
+    try:
+        if cmd == "put":
+            parsed = _parse_put_args(args[1:])
+            if parsed is None:
+                sys.stderr.write("usage: ap-shelf put (<path>... | --row NAME) [--limit-bytes N] [--by-mtime] [--apply]\n")
+                return 2
+            return cmd_put(*parsed)
+        if cmd == "find":
+            parsed = _parse_find_args(args[1:])
+            if parsed is None:
+                sys.stderr.write("usage: ap-shelf find <words>... [--all] [--json]\n")
+                return 2
+            return cmd_find(*parsed)
+        if cmd == "get":
+            parsed = _parse_get_args(args[1:])
+            if parsed is None:
+                sys.stderr.write("usage: ap-shelf get <id> [--into DIR | --back]\n")
+                return 2
+            return cmd_get(*parsed)
+        if cmd == "pass":
+            if args[1:]:
+                sys.stderr.write("usage: ap-shelf pass\n")
+                return 2
+            return cmd_pass()
+    except ShelfError as exc:
+        sys.stderr.write(_err_json(exc.code, exc.detail) + "\n")
+        return exc.exit_code
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(_err_json("io_error", type(exc).__name__) + "\n")
+        return 3
+    sys.stderr.write("usage: ap-shelf <plan|put|find|get|pass> ...\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

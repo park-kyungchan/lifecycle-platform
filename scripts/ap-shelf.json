@@ -1,0 +1,9 @@
+{
+  "rows": [
+    {"name": "helium", "units": "helium", "idle_days": 1},
+    {"name": "claude", "units": "claude", "idle_days": 3},
+    {"name": "runs", "units": "runs", "idle_days": 7},
+    {"name": "work", "units": "work", "idle_days": 7},
+    {"name": "dumps", "units": "dumps", "idle_days": 2}
+  ]
+}

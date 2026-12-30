@@ -20,11 +20,12 @@ these six members are equal as JSON values. A member an entry of `repositories.j
 managed: it is never compared and never written. A live ruleset that no file names is reported with
 `wanted` null and is never changed or deleted.
 
-The file names three repositories. Two are the repositories of the host, by the names of the regroup:
+The file names four repositories. Two are the repositories of the host, by the names of the regroup:
 `park-kyungchan/lifecycle-platform` (formerly `agent-platform`: `ap`, the shared instructions, the engine in
 `engine/`, the host's configuration in `host/`) and `park-kyungchan/academy-platform` (formerly
 `education-platform`); GitHub renamed both and redirects the old names. The third, `park-kyungchan/lifecycle-corpus`,
-is the repository of the corpus of design sources, whose clone is under /root/workspace/external.
+is the repository of the corpus of design sources, whose clone is under /root/workspace/external. The fourth,
+`park-kyungchan/studio`, is the music and art school's program and its van-list page.
 
 The top-level `visibility` map declares the expected visibility of seven repositories:
 `park-kyungchan/lifecycle-platform`, `park-kyungchan/lifecycle-corpus`,
@@ -34,8 +35,8 @@ The top-level `visibility` map declares the expected visibility of seven reposit
 `park-kyungchan/kcpalantir-dashboard` became `public` on 2026-12-27 (`act-rq-66ec7260790cd820f4d3199ca35f105e`),
 and secret scanning and push protection were switched on for both (read back live via `GET repos/<r>`
 `security_and_analysis`). Every repository under `repositories` must stand in
-`visibility`. The four repositories that stand in `visibility` alone are read with one `GET repos/<r>`
-for their `visibility` comparison and never written. Each entry under `repositories` wants the
+`visibility`. The three repositories that stand in `visibility` alone are read with one `GET repos/<r>`
+for their `visibility` comparison and never written. Each of the first three entries under `repositories` wants the
 same: the four merge settings; the Actions policy
 `selected` with the actions GitHub owns, no other verified creator, SHA pinning, and the patterns its
 workflows use (lifecycle-platform `Swatinem/rust-cache@*`; academy-platform `Swatinem/rust-cache@*` and
@@ -43,6 +44,11 @@ workflows use (lifecycle-platform `Swatinem/rust-cache@*`; academy-platform `Swa
 secret scanning and its push protection `enabled` for the two public repositories (whose GitHub
 `security_and_analysis` answer holds them; `academy-platform` is private, GitHub answers `null` for it,
 so its entry holds neither); and no Actions secret (`actions_secrets` empty), since no workflow of the three reads one.
+`park-kyungchan/studio` wants the same three rulesets and the Actions policy `selected` with GitHub-owned
+actions, no other verified creator, SHA pinning, and no extra patterns (its workflows on `main` and open pull
+requests use only SHA-pinned `actions/*`), secret scanning with its push protection as they are, and no Actions
+secret. Its merge buttons and Dependabot stay unmanaged: other sessions keep stacked drafts there, and the
+rulesets already allow a merge commit alone.
 
 The protection of `main` is split into `ruleset-main-checks.json` (checks, deletion, non-fast-forward) and
 `ruleset-main-pull-request.json` (the pull-request rule), both with no bypass actors (`bypass_actors: []`).

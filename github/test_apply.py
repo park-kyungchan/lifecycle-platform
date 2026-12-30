@@ -995,6 +995,22 @@ class Files(unittest.TestCase):
             entry("park-kyungchan/academy-platform", ["Swatinem/rust-cache@*", "oven-sh/setup-bun@*"],
                   security_and_analysis=False),
             entry("park-kyungchan/lifecycle-corpus", []),
+            {
+                "repository": "park-kyungchan/studio",
+                "actions": {
+                    "enabled": True,
+                    "allowed_actions": "selected",
+                    "sha_pinning_required": True,
+                    "selected_actions": {
+                        "github_owned_allowed": True,
+                        "verified_allowed": False,
+                        "patterns_allowed": [],
+                    },
+                },
+                "secret_scanning": "enabled",
+                "secret_scanning_push_protection": "enabled",
+                "actions_secrets": [],
+            },
         ])
         self.assertEqual(visibility, {
             "park-kyungchan/lifecycle-platform": "public",

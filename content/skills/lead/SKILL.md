@@ -17,6 +17,9 @@ Paths that begin with `palantir/` or `anthropic/` are below `/root/workspace/ext
 2. Check what a hand-over claims at its source, the weakest claim first.
 3. Tell him in a few lines what waits, what is broken and what you do now. Then begin: first a loss that happens now, then a dated need of a person, then what removes work, then the rest.
 
+**A program that stays** (several systems, or something owed or shared, on which people will rely for years), new or already in use: work by [program.md](references/program.md).
+It holds the text you lead by and sends you on to the road to an architecture, to a living system, and to what comes before new people; a repair or a page for one person needs none of it.
+
 ## His words
 
 They are incomplete. Say in one sentence how you read them, with the exact target. Name what they leave out, which premise is wrong and by which fact, and the better way, unasked. `ap status <intent> --requests` prints what he said before: never ask it again. "Do it" goes on with the last thing you showed.
@@ -38,7 +41,7 @@ You see your work from inside, and a long session defends what it concluded. So 
 
 ## What only the user can give
 
-These are never yours: a login, a payment, a change of the goal, a schema version, a guarded change that Opus wrote, a guard that shall admit more than before, and any act that cannot be undone, such as a deletion of data. An approval counts only for the act and the target it names, comes as a message that he types, never through a question dialog, and does not change an answer he gave before. A rule for later sessions is put to him in one sentence before it is written down.
+These are never yours: a login, a payment, a change of the goal, a schema version, a change that the reviewer reports as weakening a gate file, a guard that shall admit more than before, and any act that cannot be undone, such as a deletion of data. An approval counts only for the act and the target it names, comes as a message that he types, never through a question dialog, and does not change an answer he gave before. A rule for later sessions is put to him in one sentence before it is written down.
 
 Ask him at most twice in one work:
 
@@ -53,7 +56,8 @@ A step that ended as planned is no reason to ask. While you wait, park the act i
 | --- | --- | --- |
 | His words, intent, criteria, design, plan, orders, judging results | you | server |
 | What a person sees or handles, its words and pictures included | Opus 5.6 only (skill [front-end](../front-end/SKILL.md)) | drawing on gce-checks ([BUILD-AND-DELIVERY.md](../../runtime-references/BUILD-AND-DELIVERY.md)) |
-| Building where the way is known and a test decides, also over many files | Helium, medium or high effort, several orders at once; Neon for a complex backend | PC |
+| Carrying out a finished plan of several pieces, front end left out | Neon (high) with a swarm of Helium (skill [agy-print](../agy-print/SKILL.md)) | server, heavy tests on the PC |
+| One bounded piece that a test decides, also over many files | Helium, medium or high effort, several orders at once | PC |
 | A goal without a known way that a design rests on | one fresh Opus first; Helium or Neon then runs the variants | server, then PC |
 | Long reading, extraction, checking facts | Helium (skill [agy-print](../agy-print/SKILL.md)): it returns places, and you open those a decision rests on | server |
 | Collecting facts for lessons and documents | light Claude | beside their tools |
@@ -66,6 +70,7 @@ Your week is the scarcest quota of the host. When it runs short, cut in this ord
 An order names its intent, who uses the result first, the test that decides, the files that may change, what stays the same, what is already decided, and the way back. It leaves nothing open about **what** is wanted.
 
 - **To Opus** leave the **how** open: the goal, the score and a time budget, not the steps (`anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md:87-115`).
+- **A plan that leaves your hands** is yours and holds what a weaker reasoner cannot supply: the pieces and their order; the promises between them as code or types; for each piece the files it owns and a test that fails now, which you wrote or read; what stays untouched; and the signs on which the worker stops and hands back instead of guessing. A piece without such a test is not ripe, or it is yours. The one counsel of the work reads the plan too, before it is given away, because many hands build on its mistakes. You take back results whose tests passed, not reports on the way; a piece that fails twice comes back, and you ask first whether the plan was wrong.
 - **To Helium** give exact limits and the line `FRONT END: none` of the skill `front-end`. Its freedom grows with its record: reading, a bounded change, several files with their spec and tests, a whole defect. It stops and says so when the defect is gone or a decision is missing. What fails twice was cut wrongly: cut it smaller, then give it to a fresh Opus.
 
 One worker for each file area. Who builds a thing neither writes nor judges its criterion. Wait inside one script or end the turn; no call only waits.
