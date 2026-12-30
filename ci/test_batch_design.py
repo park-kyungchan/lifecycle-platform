@@ -997,18 +997,19 @@ class Programs(unittest.TestCase):
         # spec: specs/evals/ontology.md#R15
         # spec: specs/evals/ontology.md#R16
         text = SPEC.read_text()
+        rule_text = lambda n: (m := re.search(r"^- R%d \[draft\]: (.*(?:\n  .*)*)" % n, text, re.M)) and " ".join(m.group(1).split())
         for n, words in ((13, "ANSWER construct="), (14, "same_family"), (15, "points"),
                          (16, "record_eval_run")):
-            m = re.search(r"^- R%d \[draft\]: (.*)$" % n, text, re.M)
-            self.assertTrue(m, n)
-            self.assertIn(words, m.group(1))
+            body = rule_text(n)
+            self.assertIsNotNone(body, n)
+            self.assertIn(words, body)
         prompt = (DESIGN / "answer.md").read_text().rstrip("\n").splitlines()[-1]
         self.assertTrue(prompt.startswith("ANSWER construct=<construct>; name=<snake_case>; cite=palantir/"))
         # The prompt asks for the line first and last, so that an answer cut at its limit still carries it.
         self.assertIn("The first line of your answer and its last line", (DESIGN / "answer.md").read_text())
         for n, words in ((13, "first line of the answer that matches"), (14, "--judge-max-tokens"),
                          (15, "--judge-max-tokens")):
-            self.assertIn(words, re.search(r"^- R%d \[draft\]: (.*)$" % n, text, re.M).group(1))
+            self.assertIn(words, rule_text(n))
 
     def test_exportable_parameters(self):
         # The export rule of evals/batch/README.md lives in evals/batch/lib.py, which stays.
