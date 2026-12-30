@@ -4,7 +4,7 @@
 Reads recipient and remote from AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json), reads
 student names, slugs and keys from the live academy store (SQLite or PostgreSQL, as named by
 backend.json beside --academy-db) via scripts/ap_pupil_store.py (refusing with student_terms_failed
-and exit 3 when the store is missing, empty, unreadable, or its marker invalid or changed), packs allowlisted engineering task directories (ws-*, ap-*, ont-*, mem-*, lifecycle-*, studio-*),
+and exit 3 when the store is missing, empty, unreadable, or its marker invalid or changed), packs allowlisted engineering task directories (ws-*, ap-*, ont-*, mem-*, lifecycle-*, studio-*, lc-*, learn-*),
 bundles of unpushed commits for allowlisted repositories (lifecycle-platform, lifecycle-corpus,
 kcpalantir-dashboard), and archive-state/ (log.jsonl cut after the last newline at its opening size,
 and <name>.manifest.gz directly inside --archive-state, default /var/lib/agent-platform/archive,
@@ -58,7 +58,7 @@ pupil_store = _load_pupil_store()
 REMOTE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*:[A-Za-z0-9_./-]*$")
 FOLDER_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 COPY_RE = re.compile(r"^live-copy-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.tar\.gz\.gpg$")
-ALLOWED_WORK_PREFIXES = ("ws-", "ap-", "ont-", "mem-", "lifecycle-", "studio-")
+ALLOWED_WORK_PREFIXES = ("ws-", "ap-", "ont-", "mem-", "lifecycle-", "studio-", "lc-", "learn-")
 Terms = tuple[tuple[bytes, ...], tuple[bytes, ...], int]
 Seen = dict[str, dict[int, str] | None]
 ALLOWED_REPOS = frozenset({"lifecycle-platform", "lifecycle-corpus", "kcpalantir-dashboard"})

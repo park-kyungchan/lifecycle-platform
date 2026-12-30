@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 """Nightly encrypted copy of data that exists once, to gdrive-lifecycle:vps-private-copy-enc.
 
-Reads sets from host/private-copy.json (copy, made_again), verifies each upload by fetching,
+Reads sets from host/private-copy.json (copy, left_out), verifies each upload by fetching,
 decrypting and comparing every file hash inside a mode-0700 /dev/shm directory, prunes only
-older archives matching its own name pattern after verification, and exits 1 after copying
-if any directory directly below work or tools has no owner rule. Prints counts and hashes
-only for copied data, never a file name or content below edu-lessons or academy trees.
+older archives matching its own name pattern after verification, holds an exclusive lock file
+(exiting 4 when another run holds it), and exits 1 after copying if any live directory (a file
+outside .git, node_modules, target, .venv, wt changed in the last 14 days, or unreadable)
+directly below work or tools has no owner rule. Prints counts and hashes only for copied data,
+never a file name or content below edu-lessons or academy trees.
 """
-import argparse, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, time
+import argparse, errno, fcntl, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_CONFIG = HERE.parent / "host" / "private-copy.json"
 DEFAULT_RCPT = "/etc/agent-platform/backup-recipient.asc"
 DEFAULT_DEST = "gdrive-lifecycle:vps-private-copy-enc"
+DEFAULT_LOCK = "/run/lock/ap-private-copy.lock"
 DEFAULT_SECRET, DEFAULT_PROJECT, DEFAULT_KEEP = "vps-store-backup-key-2026-12", "project-7a7ef156-6ea9-43dd-a46", 14
 DEFAULT_WORK_ROOT, DEFAULT_TOOLS_ROOT = "/root/workspace/work", "/root/workspace/tools"
+GAP_LIVE_SECONDS = 14 * 86400
+GAP_SKIP_DIRS = frozenset({".git", "node_modules", "target", ".venv", "wt"})
 FORBIDDEN = ("/etc/line-gateway/env", "/var/lib/studio", "/var/lib/phoneagent")
 SET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 CRED = re.compile(
@@ -85,10 +90,10 @@ def _validate_path(raw: object, check_forbidden: bool = True) -> str:
 def load_config(path: str) -> tuple[dict[str, tuple[list[str], list[str]]], dict[str, str]]:
     try: data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError): raise CopyError("config_unreadable")
-    if not isinstance(data, dict) or set(data) != {"copy", "made_again"}:
+    if not isinstance(data, dict) or set(data) != {"copy", "left_out"}:
         raise CopyError("config_invalid")
-    raw_copy, raw_made = data["copy"], data["made_again"]
-    if not isinstance(raw_copy, dict) or not raw_copy or not isinstance(raw_made, dict):
+    raw_copy, raw_left = data["copy"], data["left_out"]
+    if not isinstance(raw_copy, dict) or not raw_copy or not isinstance(raw_left, dict):
         raise CopyError("config_invalid")
     copy_sets: dict[str, tuple[list[str], list[str]]] = {}
     for name, spec in raw_copy.items():
@@ -97,12 +102,12 @@ def load_config(path: str) -> tuple[dict[str, tuple[list[str], list[str]]], dict
         if not (isinstance(spec["trees"], list) and isinstance(spec["databases"], list)):
             raise CopyError("config_invalid")
         copy_sets[name] = ([_validate_path(p) for p in spec["trees"]], [_validate_path(p) for p in spec["databases"]])
-    made_again: dict[str, str] = {}
-    for p, reason in raw_made.items():
+    left_out: dict[str, str] = {}
+    for p, reason in raw_left.items():
         if not isinstance(reason, str) or not reason.strip():
             raise CopyError("config_invalid")
-        made_again[_validate_path(p, check_forbidden=False)] = reason.strip()
-    return copy_sets, made_again
+        left_out[_validate_path(p, check_forbidden=False)] = reason.strip()
+    return copy_sets, left_out
 
 
 def _run_quiet(cmd: list[str], **kw) -> int:
@@ -228,10 +233,51 @@ def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespa
         signal.signal(signal.SIGTERM, prev_term); signal.signal(signal.SIGINT, prev_int)
 
 
-def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[str], list[str]]], made_again: dict[str, str]) -> list[str]:
+def _dir_is_live(path: str, cutoff: float) -> bool:
+    unreadable = False
+    def on_err(_exc: OSError) -> None:
+        nonlocal unreadable
+        unreadable = True
+    for d, ds, fs in os.walk(path, followlinks=False, onerror=on_err):
+        if unreadable:
+            return True
+        ds[:] = [x for x in ds if x not in GAP_SKIP_DIRS]
+        for n in fs:
+            try:
+                st = os.lstat(os.path.join(d, n))
+            except OSError:
+                return True
+            if stat.S_ISREG(st.st_mode) and st.st_mtime >= cutoff:
+                return True
+    return unreadable
+
+
+def _acquire_lock(path: str) -> int | None:
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError:
+        raise CopyError("lock_failed")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise CopyError("lock_failed")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            return None
+        raise CopyError("lock_failed")
+
+
+def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[str], list[str]]], left_out: dict[str, str]) -> list[str]:
     live_copy = _load_live_copy()
-    covered = [p for trees, _ in copy_sets.values() for p in trees] + list(made_again)
+    covered = [p for trees, _ in copy_sets.values() for p in trees] + list(left_out)
     covered_dbs = {p for _, dbs in copy_sets.values() for p in dbs}
+    cutoff = time.time() - GAP_LIVE_SECONDS
     gaps: list[str] = []
     for root, is_work in ((work_root, True), (tools_root, False)):
         if not os.path.isdir(root): raise CopyError(f"gap_root_missing: {root}")
@@ -239,11 +285,15 @@ def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[s
         try: entries = sorted(os.scandir(norm_root), key=lambda e: e.name)
         except OSError: raise CopyError(f"gap_root_unreadable: {root}")
         for entry in entries:
-            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False): continue
             full = os.path.normpath(entry.path)
+            try:
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False): continue
+            except OSError:
+                gaps.append(full); continue
             if (is_work and live_copy.allowed_work_root(entry.name)) or full in covered_dbs or any(full == c or full.startswith(c + "/") for c in covered):
                 continue
-            gaps.append(full)
+            if _dir_is_live(full, cutoff):
+                gaps.append(full)
     return gaps
 
 
@@ -251,7 +301,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Nightly encrypted copy of data that exists once.")
     for flag, default in (("--config", str(DEFAULT_CONFIG)), ("--recipient", DEFAULT_RCPT), ("--dest", DEFAULT_DEST),
                           ("--secret", DEFAULT_SECRET), ("--project", DEFAULT_PROJECT),
-                          ("--work-root", DEFAULT_WORK_ROOT), ("--tools-root", DEFAULT_TOOLS_ROOT)):
+                          ("--work-root", DEFAULT_WORK_ROOT), ("--tools-root", DEFAULT_TOOLS_ROOT),
+                          ("--lock-file", DEFAULT_LOCK)):
         ap.add_argument(flag, default=default)
     ap.add_argument("--keep", type=int, default=DEFAULT_KEEP)
     ap.add_argument("--retry-wait", type=float, default=20.0)
@@ -259,21 +310,28 @@ def main(argv: list[str] | None = None) -> int:
     opts = ap.parse_args(argv)
     if not (1 <= opts.keep <= 365) or opts.retry_wait < 0:
         print("private-copy: invalid_args", file=sys.stderr); return 2
-    try: copy_sets, made_again = load_config(opts.config)
+    try: copy_sets, left_out = load_config(opts.config)
     except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); return 2
     chosen = opts.sets or list(copy_sets)
     if unknown := [s for s in chosen if s not in copy_sets]:
         print(f"private-copy: unknown_set ({','.join(unknown)})", file=sys.stderr); return 2
-    failed = False
-    for name in chosen:
-        try: print(copy_set(name, *copy_sets[name], opts))
-        except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); failed = True
-    try: gaps = find_gaps(opts.work_root, opts.tools_root, copy_sets, made_again)
-    except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); return 3 if failed else 1
-    if gaps:
-        print(f"private-copy: gap {len(gaps)} uncovered: {', '.join(gaps)}", file=sys.stderr)
-        return 3 if failed else 1
-    return 3 if failed else 0
+    try: lock_fd = _acquire_lock(opts.lock_file)
+    except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); return 3
+    if lock_fd is None:
+        print("private-copy: busy", file=sys.stderr); return 4
+    try:
+        failed = False
+        for name in chosen:
+            try: print(copy_set(name, *copy_sets[name], opts))
+            except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); failed = True
+        try: gaps = find_gaps(opts.work_root, opts.tools_root, copy_sets, left_out)
+        except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); return 3 if failed else 1
+        if gaps:
+            print(f"private-copy: gap {len(gaps)} uncovered: {', '.join(gaps)}", file=sys.stderr)
+            return 3 if failed else 1
+        return 3 if failed else 0
+    finally:
+        os.close(lock_fd)
 
 
 if __name__ == "__main__":

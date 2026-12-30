@@ -21,5 +21,20 @@
       ]
     }
   },
-  "made_again": {}
+  "left_out": {
+    "/root/workspace/work/edu-lesson-marble": "not copied: code in worktrees of academy-platform, orders and measured runs of a build (3 GB); the owner has not been asked",
+    "/root/workspace/work/edu-item-cache-pgvector": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-lesson-prompts": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-lessons-loop": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-ops-findings-20261216": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-skill-pattern-refit": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-student-db-arch": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-counsel-app-link": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/ws-edu-host-ontology": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/ws-edu-math-theory-corpus": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/phone-backend-arch": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/tools/line-gateway": "its history is copied (.git in the set small); the checkout is made again from it",
+    "/root/workspace/tools/rea": "made again by downloading the tools",
+    "/root/workspace/tools/rea-android": "made again by downloading the tools"
+  }
 }

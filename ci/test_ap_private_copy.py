@@ -1,6 +1,7 @@
 """Tests of scripts/ap-private-copy, host/private-copy.json, and deploy/ap-private-copy.{service,timer}."""
-import json, os, shutil, sqlite3, subprocess, sys, tarfile, tempfile, unittest
+import errno, fcntl, importlib.machinery, importlib.util, json, os, shutil, sqlite3, subprocess, sys, tarfile, tempfile, time, unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "scripts" / "ap-private-copy"
@@ -159,15 +160,15 @@ class PrivateCopyTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def write_cfg(self, copy_sets=None, made_again=None) -> None:
+    def write_cfg(self, copy_sets=None, left_out=None) -> None:
         if copy_sets is None:
             copy_sets = {
                 "edu-lessons": {"trees": [str(self.edu)], "databases": []},
                 "small": {"trees": [str(self.small)], "databases": [str(self.db)]},
             }
-        self.cfg_path.write_text(json.dumps({"copy": copy_sets, "made_again": made_again or {}}), encoding="utf-8")
+        self.cfg_path.write_text(json.dumps({"copy": copy_sets, "left_out": left_out or {}}), encoding="utf-8")
 
-    def run_copy(self, extra_args=(), extra_env=None) -> subprocess.CompletedProcess[str]:
+    def run_copy(self, extra_args=(), extra_env=None, lock_file=None) -> subprocess.CompletedProcess[str]:
         env = {
             **os.environ,
             "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
@@ -184,12 +185,13 @@ class PrivateCopyTest(unittest.TestCase):
             "--dest", "fake:vps-private-copy-enc",
             "--work-root", str(self.work),
             "--tools-root", str(self.tools),
+            "--lock-file", str(lock_file or (self.root / "ap-private-copy.lock")),
             "--retry-wait", "0",
             *extra_args,
         ]
         return subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
 
-    def decrypt_member_names(self, enc_path: Path) -> list[str]:
+    def decrypt_members(self, enc_path: Path) -> dict[str, bytes]:
         with tempfile.TemporaryDirectory(prefix="pcopy-dec.") as td:
             home = Path(td) / "g"
             home.mkdir(mode=0o700)
@@ -209,7 +211,10 @@ class PrivateCopyTest(unittest.TestCase):
             tar_file = Path(td) / "out.tar"
             tar_file.write_bytes(raw)
             with tarfile.open(tar_file, "r:") as tf:
-                return tf.getnames()
+                return {m.name: (tf.extractfile(m).read() if m.isfile() else b"") for m in tf.getmembers()}
+
+    def decrypt_member_names(self, enc_path: Path) -> list[str]:
+        return list(self.decrypt_members(enc_path))
 
     # spec: specs/ap/archive.md#R66
     def test_round_trip_equals_and_no_file_name_in_output(self) -> None:
@@ -248,6 +253,12 @@ class PrivateCopyTest(unittest.TestCase):
         # Two archive-create calls (attempt 1 mutated the file, attempt 2 succeeded) plus one unpack call.
         self.assertEqual(int(state.read_text()), 3)
         self.assertEqual(target.read_bytes(), b"changed-content-v2")
+        folder = self.remote / "fake" / "vps-private-copy-enc"
+        edu_enc = next(p for p in folder.iterdir() if p.name.startswith("edu-lessons-"))
+        members = self.decrypt_members(edu_enc)
+        matched = [body for name, body in members.items() if name.endswith(self.secret_fname)]
+        self.assertEqual(matched, [b"changed-content-v2"])
+        self.assertFalse(any(name.endswith("credentials.json") for name in members))
         self.assertNotIn(self.secret_fname, res.stdout + res.stderr)
 
     # spec: specs/ap/archive.md#R66
@@ -272,14 +283,91 @@ class PrivateCopyTest(unittest.TestCase):
     def test_planted_gap_directory_exits_one_after_copy(self) -> None:
         planted = self.tools / "unlisted-tool"
         planted.mkdir()
-        (self.work / "ws-allowed-by-live-copy").mkdir()
+        (planted / "active.txt").write_text("live", encoding="utf-8")
+        stale = self.tools / "stale-tool"
+        stale.mkdir()
+        old_file = stale / "old.txt"
+        old_file.write_text("old", encoding="utf-8")
+        old_ts = time.time() - 15 * 86400
+        os.utime(old_file, (old_ts, old_ts))
+        skip_only = self.tools / "skip-only-tool"
+        for sub in (".git", "node_modules", "target", ".venv", "wt"):
+            d = skip_only / sub
+            d.mkdir(parents=True)
+            (d / "recent.txt").write_text("fresh", encoding="utf-8")
+        (self.tools / "empty-tool").mkdir()
+        for ok_name in ("ws-allowed-by-live-copy", "lc-platform-work", "learn-linux"):
+            d = self.work / ok_name
+            d.mkdir()
+            (d / "note.txt").write_text("ok", encoding="utf-8")
+        blocked = self.work / "lc-edu-bad"
+        blocked.mkdir()
+        (blocked / "note.txt").write_text("no", encoding="utf-8")
+
         res = self.run_copy()
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         self.assertIn("edu-lessons: sent ", res.stdout)
         self.assertIn("small: sent ", res.stdout)
-        self.assertIn("gap 1 uncovered:", res.stderr)
+        self.assertIn("gap 2 uncovered:", res.stderr)
         self.assertIn(str(planted), res.stderr)
-        self.assertNotIn("ws-allowed-by-live-copy", res.stderr)
+        self.assertIn(str(blocked), res.stderr)
+        for absent in ("stale-tool", "skip-only-tool", "empty-tool", "ws-allowed-by-live-copy", "lc-platform-work", "learn-linux"):
+            self.assertNotIn(absent, res.stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_unreadable_gap_directory_counts_as_gap(self) -> None:
+        loader = importlib.machinery.SourceFileLoader("ap_private_copy", str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        denied = self.tools / "denied-tool"
+        denied.mkdir()
+        sub = denied / "sub"
+        sub.mkdir()
+        real_walk = os.walk
+        def walk_err(top, *a, onerror=None, **kw):
+            for cur, ds, fs in real_walk(top, *a, onerror=onerror, **kw):
+                if cur == str(denied) and onerror is not None:
+                    onerror(PermissionError(errno.EACCES, "denied", str(sub)))
+                yield cur, ds, fs
+        with mock.patch("os.walk", side_effect=walk_err):
+            gaps = mod.find_gaps(str(self.work), str(self.tools), {"edu-lessons": ([str(self.edu)], [])}, {})
+        self.assertEqual(gaps, [str(denied)])
+
+        stat_bad = self.tools / "lstat-bad"
+        stat_bad.mkdir()
+        f = stat_bad / "secret.txt"
+        f.write_text("x", encoding="utf-8")
+        real_lstat = os.lstat
+        def fail_lstat(path, *a, **kw):
+            if os.fspath(path) == str(f):
+                raise PermissionError(errno.EACCES, "denied", str(f))
+            return real_lstat(path, *a, **kw)
+        with mock.patch("os.lstat", side_effect=fail_lstat):
+            gaps = mod.find_gaps(str(self.work), str(self.tools), {"edu-lessons": ([str(self.edu)], [])}, {})
+        self.assertEqual(gaps, [str(stat_bad)])
+
+    # spec: specs/ap/archive.md#R66
+    def test_lock_prevents_concurrent_run_and_symlink_refused(self) -> None:
+        lock = self.root / "run.lock"
+        with open(lock, "w", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            busy = self.run_copy(lock_file=lock)
+        self.assertEqual(busy.returncode, 4, busy.stderr)
+        self.assertIn("private-copy: busy", busy.stderr)
+        self.assertFalse((self.remote / "fake" / "vps-private-copy-enc").exists())
+
+        link = self.root / "link.lock"
+        link.symlink_to(self.root / "target.lock")
+        bad = self.run_copy(lock_file=link)
+        self.assertEqual(bad.returncode, 3, bad.stderr)
+        self.assertIn("private-copy: lock_failed", bad.stderr)
+        self.assertFalse((self.remote / "fake" / "vps-private-copy-enc").exists())
+
+        ok = self.run_copy(lock_file=lock)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
 
     # spec: specs/ap/archive.md#R66
     def test_retention_deletes_only_fifteenth_oldest_and_nothing_on_bad_readback(self) -> None:
@@ -327,7 +415,7 @@ class PrivateCopyTest(unittest.TestCase):
     # spec: specs/ap/archive.md#R66
     def test_config_and_systemd_units(self) -> None:
         cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
-        self.assertEqual(set(cfg.keys()), {"copy", "made_again"})
+        self.assertEqual(set(cfg.keys()), {"copy", "left_out"})
         self.assertEqual(cfg["copy"]["edu-lessons"], {"trees": ["/root/workspace/work/edu-lessons"], "databases": []})
         self.assertEqual(
             cfg["copy"]["small"],
@@ -346,6 +434,27 @@ class PrivateCopyTest(unittest.TestCase):
                 ],
             },
         )
+        expected_left_out = {
+            "/root/workspace/work/edu-lesson-marble": "not copied: code in worktrees of academy-platform, orders and measured runs of a build (3 GB); the owner has not been asked",
+            "/root/workspace/work/edu-item-cache-pgvector": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/edu-lesson-prompts": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/edu-lessons-loop": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/edu-ops-findings-20261216": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/edu-skill-pattern-refit": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/edu-student-db-arch": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/edu-counsel-app-link": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/ws-edu-host-ontology": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/ws-edu-math-theory-corpus": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/phone-backend-arch": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/tools/line-gateway": "its history is copied (.git in the set small); the checkout is made again from it",
+            "/root/workspace/tools/rea": "made again by downloading the tools",
+            "/root/workspace/tools/rea-android": "made again by downloading the tools",
+        }
+        self.assertEqual(cfg["left_out"], expected_left_out)
+        self.cfg_path.write_text(json.dumps({"copy": {"edu-lessons": {"trees": [str(self.edu)], "databases": []}}, "made_again": {}}), encoding="utf-8")
+        old_key = self.run_copy(extra_args=("--set", "edu-lessons"))
+        self.assertEqual(old_key.returncode, 2)
+        self.assertIn("config_invalid", old_key.stderr)
         svc = (DEPLOY / "ap-private-copy.service").read_text(encoding="utf-8")
         tmr = (DEPLOY / "ap-private-copy.timer").read_text(encoding="utf-8")
         for line in R52_LINES:
