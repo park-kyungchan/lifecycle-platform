@@ -152,26 +152,35 @@ class EffectTraceTest(unittest.TestCase):
         for leaked in (INV_PHONE, INV_DIGITS, INV_NAME, INV_LINE, INV_TEXT, INV_PUPIL, "FakeOwner", owner_msg):
             self.assertNotIn(leaked, res.stdout)
         data = json.loads(res.stdout)
+        self.assertEqual(data["note"], "The records show where an id stands; they do not prove who acted: every session on this host is root.")
         by_id = {e["id"]: e for e in data["effects"]}
-        self.assertEqual((by_id[sms_id]["runtime"], by_id[sms_id]["session"], by_id[sms_id]["end"], by_id[sms_id]["receiver_named_by_owner"]), ("agy", agy_cid, "sent", "yes"))
-        self.assertEqual((by_id[line_id]["runtime"], by_id[line_id]["session"], by_id[line_id]["end"], by_id[line_id]["receiver_named_by_owner"]), ("claude", cc_sid, "sent", "yes"))
-        self.assertEqual((by_id[edu_id]["session"], by_id[edu_id]["channel"], by_id[edu_id]["end"], by_id[edu_id]["receiver_named_by_owner"]), (None, "alimtalk", "sent", "not checked"))
+        self.assertEqual((by_id[sms_id]["first"]["runtime"], by_id[sms_id]["first"]["session"], by_id[sms_id]["first"]["call"], by_id[sms_id]["end"], by_id[sms_id]["receiver_named_by_owner"]),
+                         ("agy", agy_cid, "sending", "sent", "yes"))
+        self.assertEqual((by_id[line_id]["first"]["runtime"], by_id[line_id]["first"]["session"], by_id[line_id]["first"]["call"], by_id[line_id]["end"], by_id[line_id]["receiver_named_by_owner"]),
+                         ("claude", cc_sid, "sending", "sent", "yes"))
+        self.assertEqual((by_id[edu_id]["first"], by_id[edu_id]["also_in"], by_id[edu_id]["channel"], by_id[edu_id]["end"], by_id[edu_id]["receiver_named_by_owner"]),
+                         (None, [], "alimtalk", "sent", "not checked"))
         self.assertEqual(by_id[edu_id]["receivers"][0]["named_by_owner"], "not checked")
         self.assertFalse(by_id[sms_id]["search_incomplete"])
         self.assertRegex(by_id[sms_id]["to_hmac"], r"^[0-9a-f]{64}$")
-        for want in ("PC", "root", "line-ctl send", "phone-approve", "symlinked", "Antigravity", "parent is not named", "mail, slack, share, calendar", "calls inside scripts"):
+        for want in ("PC", "line-ctl send", "phone-approve", "symlinked", "unchanged since --since", "24 h", "Antigravity", "parent is not named", "mail, slack, share, calendar", "calls inside scripts"):
             self.assertTrue(any(want in line for line in data["cannot_see"]), want)
         txt = self._run()
         self.assertEqual(txt.returncode, 0, txt.stderr)
+        lines = txt.stdout.splitlines()
+        self.assertEqual(lines[0], "The records show where an id stands; they do not prove who acted: every session on this host is root.")
         for leaked in (INV_PHONE, INV_DIGITS, INV_NAME, INV_LINE, INV_TEXT, INV_PUPIL, "FakeOwner"):
             self.assertNotIn(leaked, txt.stdout)
-        self.assertIn("no session found", txt.stdout)
-        self.assertIn("receiver named by the owner (number or address): yes", txt.stdout)
-        self.assertIn("receiver named by the owner (number or address): not checked", txt.stdout)
-        self.assertNotIn("receiver named by the owner (number or address): no\n", txt.stdout)
+        for bad in ("who did", "who wanted", "not_proven"):
+            self.assertNotIn(bad, txt.stdout); self.assertNotIn(bad, res.stdout)
+        self.assertNotRegex(txt.stdout, r"(?i)\bproven\b"); self.assertNotRegex(res.stdout, r"(?i)\bproven\b")
+        self.assertIn("no record holds this id", txt.stdout)
+        self.assertIn("receiver written in one of them (number or address): yes", txt.stdout)
+        self.assertIn("receiver written in one of them (number or address): not checked", txt.stdout)
+        self.assertNotIn("receiver written in one of them (number or address): no\n", txt.stdout)
         self.assertRegex(txt.stdout, r"to=hmac-sha256:[0-9a-f]{12}(?:\s|$)")
         self.assertNotRegex(txt.stdout, r"to=hmac-sha256:[0-9a-f]{13}")
-        self.assertEqual(sum(1 for ln in txt.stdout.splitlines() if ln.startswith(("who wanted:", "who did:", "what:", "end:"))), 12)
+        self.assertEqual(sum(1 for ln in lines if ln.startswith(("messages of a person in that session before that line:", "first in the records:", "what:", "end:"))), 12)
         self.assertEqual(self._run("--channel", "mail").returncode, 2)
 
     # spec: specs/ap/effect-trace.md#R2
@@ -241,7 +250,7 @@ class EffectTraceTest(unittest.TestCase):
         ], [])
         txt = self._run().stdout
         self.assertEqual(txt.count("no person in this session"), 2)
-        self.assertEqual(txt.count("receiver named by the owner (number or address): not checked"), 2)
+        self.assertEqual(txt.count("receiver written in one of them (number or address): not checked"), 2)
         effs = json.loads(self._run("--json").stdout)["effects"]
         self.assertTrue(all(e["receiver_named_by_owner"] == "not checked" for e in effs))
 
@@ -308,6 +317,9 @@ class EffectTraceTest(unittest.TestCase):
         data = json.loads(out)
         self.assertEqual({e["id"]: e for e in data["effects"]}[lid_agy]["session"], "agy-trunc-id")
         self.assertTrue(any("ledger-id: 2 id(s) skipped" in u for u in data["unavailable"]))
+        txt = self._run().stdout
+        self.assertIn("id=invalid", txt)
+        self.assertNotIn("bad\nid", txt)
 
     # spec: specs/ap/effect-trace.md#R3
     # spec: specs/ap/effect-trace.md#R8
@@ -451,9 +463,9 @@ class EffectTraceTest(unittest.TestCase):
         mod._scan_claude = slow_cc
         rc, text, _ = self._run_mod(mod, "--max-seconds", "0.5")
         self.assertEqual(rc, 3)
-        self.assertIn("who did: agy agy-hit (headless) (not searched to the end)", text)
-        self.assertIn("session not searched to the end", text)
-        self.assertNotIn("no session found", text)
+        self.assertIn("first in the records: agy agy-hit L2@2026-12-28T10:00:01Z by a sending call (not searched to the end)", text)
+        self.assertIn("not searched to the end", text)
+        self.assertNotIn("no record holds this id", text)
         self.assertEqual(self._run("--max-seconds", "0").returncode, 2)
         rc_j, out_j, err_j = self._run_mod(mod, "--max-seconds", "0.5", "--json")
         self.assertEqual((rc_j, err_j), (3, ""))
@@ -461,12 +473,12 @@ class EffectTraceTest(unittest.TestCase):
         self.assertEqual((by_id[id_found]["session"], by_id[id_found]["search_incomplete"]), ("agy-hit", True))
         self.assertEqual((by_id[id_miss]["owner_status"], by_id[id_miss]["receiver_named_by_owner"], by_id[id_miss]["search_incomplete"]),
                          ("session_not_searched_to_end", "not checked", True))
-        # Missing grep must exit 3 and never claim no session found.
+        # Missing grep must exit 3 and never claim no record holds this id.
         no_grep = self._run(env={**os.environ, "PATH": str(self.root / "empty-bin")})
         self.assertEqual(no_grep.returncode, 3)
         self.assertIn("grep: missing", no_grep.stdout)
-        self.assertIn("session not searched to the end", no_grep.stdout)
-        self.assertNotIn("no session found", no_grep.stdout)
+        self.assertIn("not searched to the end", no_grep.stdout)
+        self.assertNotIn("no record holds this id", no_grep.stdout)
         # Non-0/1 grep exit (e.g. rc=2) must also exit 3 and report failure.
         mod2 = load_mod("ap_effect_trace_grep_err")
         orig_run = subprocess.run
@@ -512,10 +524,10 @@ class EffectTraceTest(unittest.TestCase):
         mod._scan_claude = stop_on_parent
         rc, txt, _ = self._run_mod(mod)
         self.assertEqual(rc, 3)
-        self.assertIn("who wanted: not checked (session not searched to the end)", txt)
-        self.assertIn("receiver named by the owner (number or address): not checked", txt)
-        self.assertIn(f"who did: claude {parent_sid} (not searched to the end)", txt)
-        self.assertNotIn("none before call", txt)
+        self.assertIn("messages of a person in that session before that line: not checked (not searched to the end)", txt)
+        self.assertIn("receiver written in one of them (number or address): not checked", txt)
+        self.assertIn(f"first in the records: claude {parent_sid} L2@2026-12-28T09:16:51Z by a sending call (not searched to the end)", txt)
+        self.assertNotIn("none before that line", txt)
         self.assertIn("stopped (time_limit): 1 session record(s) not read", txt)
         rc_j, out_j, _ = self._run_mod(mod, "--json")
         self.assertEqual(rc_j, 3)
@@ -557,27 +569,27 @@ class EffectTraceTest(unittest.TestCase):
         ])
         os.utime(p_r, (1798506010, 1798506010)); os.utime(p_c, (1798449430, 1798449430))
         by_id = {e["id"]: e for e in json.loads(self._run("--json").stdout)["effects"]}
-        self.assertEqual((by_id[lid]["runtime"], by_id[lid]["session"], by_id[lid]["readers"]), ("claude", "claude-caller", 1))
+        self.assertEqual((by_id[lid]["first"]["runtime"], by_id[lid]["first"]["session"], by_id[lid]["first"]["call"], len(by_id[lid]["also_in"])), ("claude", "claude-caller", "sending", 1))
         self.assertEqual([x["line"] for x in by_id[lid]["owner_lines"]], [1])
-        self.assertEqual((by_id[lid_read]["session"], by_id[lid_read]["owner_status"], by_id[lid_read]["readers"], by_id[lid_read]["receiver_named_by_owner"]),
-                         (None, "not_proven", 1, "not checked"))
+        self.assertEqual((by_id[lid_read]["first"]["session"], by_id[lid_read]["first"]["call"], by_id[lid_read]["owner_status"], by_id[lid_read]["also_in"], by_id[lid_read]["receiver_named_by_owner"]),
+                         ("only-reader", "other", "not_sending", [], "not checked"))
         self.assertEqual(by_id[lid_read]["owner_lines"], [])
-        self.assertEqual((by_id[lid_old]["session"], by_id[lid_old]["readers"], by_id[lid_old]["receiver_named_by_owner"]), (None, 0, "not checked"))
+        self.assertEqual((by_id[lid_old]["first"], by_id[lid_old]["also_in"], by_id[lid_old]["receiver_named_by_owner"]), (None, [], "not checked"))
         txt = self._run().stdout
-        self.assertIn("who did: no session found", txt)
-        self.assertIn("who did: not proven | seen by: claude only-reader", txt)
-        self.assertIn("who wanted: not checked | receiver named by the owner (number or address): not checked", txt)
+        self.assertIn("first in the records: no record holds this id", txt)
+        self.assertIn("first in the records: claude only-reader L2@2026-12-29T02:00:02Z by an other call", txt)
+        self.assertIn("messages of a person in that session before that line: not checked | receiver written in one of them (number or address): not checked", txt)
 
     # spec: specs/ap/effect-trace.md#R3
     # spec: specs/ap/effect-trace.md#R6
-    def test_phone_requires_ph_propose_call_and_ties_are_not_proven(self):
-        s1, s2, s3, s4, s5, s6, s7 = (f"f100000{i}" for i in range(1, 8))
+    def test_phone_requires_sending_call_and_ties_name_both_sessions(self):
+        s1, s2, s3, s4, s5, s6, s7, s8, s9 = (f"f100000{i}" for i in range(1, 10))
         write_jsonl(self.phone_journal, [
             {"t": "2026-12-28T09:20:00Z", "op": "result", "id": s, "kind": "sms", "sent": True}
-            for s in (s1, s2, s3, s4, s5, s6, s7)
+            for s in (s1, s2, s3, s4, s5, s6, s7, s8, s9)
         ])
         self.phone_proposals.write_text(json.dumps({s: {"id": s, "kind": "sms", "payload": {"to": INV_DIGITS, "text": INV_TEXT}}
-                                                    for s in (s1, s2, s3, s4, s5, s6, s7)}), encoding="utf-8")
+                                                    for s in (s1, s2, s3, s4, s5, s6, s7, s8, s9)}), encoding="utf-8")
         write_jsonl(self.claude_dir / "proj" / "s-prop.jsonl", [
             cc_human("2026-12-28T09:16:40Z", f"propose sms {INV_PHONE}"),
             cc_use("2026-12-28T09:16:48Z", "a1", "Bash", {"command": "python3 -c 'ph_propose_sms()'"}),
@@ -601,52 +613,57 @@ class EffectTraceTest(unittest.TestCase):
         write_jsonl(self.claude_dir / "proj" / "s-first-out.jsonl", [
             cc_use("2026-12-28T09:16:49Z", "fo1", "Bash", {"command": "ph_propose_sms"}), cc_res("2026-12-28T09:16:51Z", "fo1", s3),
         ])
-        # Lone reader inside old 130 s window (no ph_propose_) is NOT proven!
+        # Lone reader with description mentioning ph_propose_ is an other call.
         write_jsonl(self.claude_dir / "proj" / "s-fast-list.jsonl", [
             cc_human("2026-12-28T09:16:50Z", f"peek {INV_PHONE}"),
             cc_use("2026-12-28T09:16:55Z", "fl1", "Bash", {"command": "ls", "description": "check ph_propose_sms"}),
             cc_res("2026-12-28T09:16:56Z", "fl1", s4),
         ])
-        # Direct MCP tool name containing ph_propose_ is proven.
+        # Direct MCP tool name containing ph_propose_ is sending.
         write_jsonl(self.claude_dir / "proj" / "s-mcp-kakao.jsonl", [
             cc_use("2026-12-28T09:16:50Z", "mk1", "mcp__phone__ph_propose_kakao", {"friend": "x"}),
             cc_res("2026-12-28T09:16:51Z", "mk1", s5),
         ])
-        # Non-exec / read tool mentioning ph_propose_ is NOT proven.
+        # Non-exec / read tool / grep shell / agent-spawn prompt mentioning ph_propose_ are other calls.
         write_jsonl(self.claude_dir / "proj" / "s-read-tool.jsonl", [
             cc_use("2026-12-28T09:16:50Z", "rt1", "read_file", {"Path": "/x/ph_propose_sms.py"}),
             cc_res("2026-12-28T09:16:51Z", "rt1", s6),
             cc_use("2026-12-28T09:16:50Z", "ed1", "Edit", {"new_string": "ph_propose_sms"}),
             cc_res("2026-12-28T09:16:51Z", "ed1", s7),
+            cc_use("2026-12-28T09:16:50Z", "gr1", "Bash", {"command": "grep -n ph_propose_sms server.py; cat approvals.json"}),
+            cc_res("2026-12-28T09:16:51Z", "gr1", s8),
+            cc_use("2026-12-28T09:16:50Z", "ag1", "invoke_subagent", {"Prompt": "call ph_propose_sms"}),
+            cc_res("2026-12-28T09:16:51Z", "ag1", s9),
         ])
         by_id = {e["id"]: e for e in json.loads(self._run("--json").stdout)["effects"]}
-        self.assertEqual((by_id[s1]["session"], [x["line"] for x in by_id[s1]["owner_lines"]], by_id[s1]["readers"], by_id[s1]["receiver_named_by_owner"]),
-                         ("s-prop", [1], 1, "yes"))
-        self.assertEqual((by_id[s2]["session"], by_id[s2]["owner_status"], by_id[s2]["readers"], by_id[s2]["owner_lines"], by_id[s2]["receiver_named_by_owner"]),
-                         (None, "not_proven", 3, [], "not checked"))
-        self.assertEqual(by_id[s2]["seen_by"], [{"runtime": "claude", "session": "s-list"}, {"runtime": "claude", "session": "s-t2"}, {"runtime": "claude", "session": "s-t1"}])
-        self.assertEqual((by_id[s3]["session"], by_id[s3]["readers"]), ("s-first-out", 1))
-        self.assertEqual((by_id[s4]["session"], by_id[s4]["owner_status"], by_id[s4]["owner_lines"], by_id[s4]["receiver_named_by_owner"]),
-                         (None, "not_proven", [], "not checked"))
-        self.assertEqual(by_id[s4]["seen_by"], [{"runtime": "claude", "session": "s-fast-list"}])
-        self.assertEqual(by_id[s5]["session"], "s-mcp-kakao")
-        self.assertEqual((by_id[s6]["owner_status"], by_id[s7]["owner_status"]), ("not_proven", "not_proven"))
+        self.assertEqual((by_id[s1]["first"]["session"], by_id[s1]["first"]["call"], [x["line"] for x in by_id[s1]["owner_lines"]], len(by_id[s1]["also_in"]), by_id[s1]["receiver_named_by_owner"]),
+                         ("s-prop", "sending", [1], 1, "yes"))
+        self.assertEqual((by_id[s2]["owner_status"], by_id[s2]["owner_lines"], by_id[s2]["receiver_named_by_owner"]), ("tied", [], "not checked"))
+        self.assertEqual((by_id[s2]["first"]["session"], [x["session"] for x in by_id[s2]["also_in"]]), ("s-t1", ["s-t2", "s-list"]))
+        self.assertEqual((by_id[s3]["first"]["session"], len(by_id[s3]["also_in"])), ("s-first-out", 1))
+        self.assertEqual((by_id[s4]["first"]["session"], by_id[s4]["first"]["call"], by_id[s4]["owner_status"], by_id[s4]["owner_lines"], by_id[s4]["receiver_named_by_owner"]),
+                         ("s-fast-list", "other", "not_sending", [], "not checked"))
+        self.assertEqual((by_id[s5]["first"]["session"], by_id[s5]["first"]["call"]), ("s-mcp-kakao", "sending"))
+        for sid_x in (s6, s7, s8, s9):
+            self.assertEqual((by_id[sid_x]["first"]["call"], by_id[sid_x]["owner_status"]), ("other", "not_sending"), sid_x)
+        txt = self._run().stdout
+        self.assertIn("first in the records: claude s-t1 L2@2026-12-28T09:16:51Z by a sending call, claude s-t2 L2@2026-12-28T09:16:51Z by a sending call | also in: claude s-list L3@2026-12-28T09:18:01Z", txt)
 
     # spec: specs/ap/effect-trace.md#R3
-    def test_line_and_edu_ops_doer_beats_nearer_reader_and_ties_are_not_sure(self):
+    def test_line_and_edu_ops_sending_beats_reader_and_rejects_dry_run_or_plan(self):
         ms = lambda s: int(dt.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() * 1000)
-        l1, l2, l3, l4 = (f"10000000-0000-0000-0000-00000000000{i}" for i in range(1, 5))
-        e1, e2, e3 = (f"20000000-0000-0000-0000-00000000000{i}" for i in range(1, 4))
+        l1, l2, l3, l4, l5 = (f"10000000-0000-0000-0000-00000000000{i}" for i in range(1, 6))
+        e1, e2, e3, e4, e5, e6 = (f"20000000-0000-0000-0000-00000000000{i}" for i in range(1, 7))
         self._make_line_db([
             (l1, INV_LINE, "push", INV_TEXT, ms("2026-12-28T09:18:20Z"), "sent"),
             (l2, INV_LINE, "push", INV_TEXT, ms("2026-12-28T09:19:20Z"), "sent"),
             (l3, INV_LINE, "push", INV_TEXT, ms("2026-12-28T09:17:20Z"), "sent"),
             (l4, INV_LINE, "push", INV_TEXT, ms("2026-12-28T09:16:20Z"), "sent"),
+            (l5, INV_LINE, "push", INV_TEXT, ms("2026-12-28T09:15:20Z"), "sent"),
         ])
         write_jsonl(self.edu_attempts, [
-            {"kind": "attempt", "attemptId": e1, "tool": "academy_alimtalk", "state": "persisted", "at": "2026-12-28T09:11:00Z"},
-            {"kind": "attempt", "attemptId": e2, "tool": "academy_alimtalk", "state": "persisted", "at": "2026-12-28T09:12:00Z"},
-            {"kind": "attempt", "attemptId": e3, "tool": "academy_alimtalk", "state": "persisted", "at": "2026-12-28T09:13:00Z"},
+            {"kind": "attempt", "attemptId": e, "tool": "academy_alimtalk", "state": "persisted", "at": f"2026-12-28T09:1{i}:00Z"}
+            for i, e in enumerate((e1, e2, e3, e4, e5, e6), 1)
         ])
         write_jsonl(self.claude_dir / "proj" / "s-line-send.jsonl", [
             cc_use("2026-12-28T09:18:10Z", "ls1", "Bash", {"command": "line-ctl send"}), cc_res("2026-12-28T09:18:21Z", "ls1", l1),
@@ -678,19 +695,26 @@ class EffectTraceTest(unittest.TestCase):
         write_jsonl(self.claude_dir / "proj" / "s-line-lone-read.jsonl", [
             cc_human("2026-12-28T09:15:50Z", "check line"),
             cc_use("2026-12-28T09:16:00Z", "llr1", "Bash", {"command": "line-ctl chats"}), cc_res("2026-12-28T09:16:01Z", "llr1", l4),
+            cc_use("2026-12-28T09:15:00Z", "llr2", "Bash", {"command": "line-ctl history send"}), cc_res("2026-12-28T09:15:01Z", "llr2", l5),
         ])
         write_jsonl(self.claude_dir / "proj" / "s-edu-lone-read.jsonl", [
             cc_human("2026-12-28T09:12:20Z", "read attempts"),
             cc_use("2026-12-28T09:12:30Z", "elr1", "Bash", {"command": "cat attempts.jsonl"}), cc_res("2026-12-28T09:12:31Z", "elr1", e3),
+            cc_use("2026-12-28T09:12:30Z", "elr2", "Bash", {"command": "edu-ops print plan"}), cc_res("2026-12-28T09:12:31Z", "elr2", e4),
+            cc_use("2026-12-28T09:12:30Z", "elr3", "Bash", {"command": "edu-ops print printers --jobs"}), cc_res("2026-12-28T09:12:31Z", "elr3", e5),
+            cc_use("2026-12-28T09:12:30Z", "elr4", "Bash", {"command": "edu-ops exam save --dry-run"}), cc_res("2026-12-28T09:12:31Z", "elr4", e6),
         ])
         by_id = {e["id"]: e for e in json.loads(self._run("--json").stdout)["effects"]}
-        self.assertEqual((by_id[l1]["session"], by_id[l1]["readers"]), ("s-line-send", 1))
-        self.assertEqual((by_id[l2]["owner_status"], by_id[l2]["seen_by"], by_id[l2]["owner_lines"]), ("not_proven", [{"runtime": "claude", "session": "s-l2"}, {"runtime": "claude", "session": "s-l1"}], []))
-        self.assertEqual((by_id[l3]["session"], by_id[l3]["owner_status"], by_id[l3]["seen_by"]), (None, "not_proven", [{"runtime": "claude", "session": "s-line-after"}]))
-        self.assertEqual((by_id[l4]["session"], by_id[l4]["owner_status"], by_id[l4]["seen_by"], by_id[l4]["owner_lines"]), (None, "not_proven", [{"runtime": "claude", "session": "s-line-lone-read"}], []))
-        self.assertEqual((by_id[e1]["session"], by_id[e1]["readers"]), ("s-edu-send", 1))
-        self.assertEqual((by_id[e2]["owner_status"], by_id[e2]["seen_by"], by_id[e2]["owner_lines"]), ("not_proven", [{"runtime": "claude", "session": "s-e2"}, {"runtime": "claude", "session": "s-e1"}], []))
-        self.assertEqual((by_id[e3]["session"], by_id[e3]["owner_status"], by_id[e3]["seen_by"], by_id[e3]["owner_lines"]), (None, "not_proven", [{"runtime": "claude", "session": "s-edu-lone-read"}], []))
+        self.assertEqual((by_id[l1]["first"]["session"], by_id[l1]["first"]["call"], len(by_id[l1]["also_in"])), ("s-line-send", "sending", 1))
+        self.assertEqual((by_id[l2]["first"]["session"], by_id[l2]["also_in"][0]["session"], by_id[l2]["owner_lines"]), ("s-l1", "s-l2", []))
+        self.assertEqual((by_id[l3]["first"]["session"], by_id[l3]["first"]["call"], by_id[l3]["owner_status"]), ("s-line-after", "other", "not_sending"))
+        self.assertEqual((by_id[l4]["first"]["session"], by_id[l4]["first"]["call"], by_id[l4]["owner_status"], by_id[l4]["owner_lines"]), ("s-line-lone-read", "other", "not_sending", []))
+        self.assertEqual((by_id[l5]["first"]["call"], by_id[l5]["owner_status"]), ("other", "not_sending"))
+        self.assertEqual((by_id[e1]["first"]["session"], by_id[e1]["first"]["call"], len(by_id[e1]["also_in"])), ("s-edu-send", "sending", 1))
+        self.assertEqual((by_id[e2]["first"]["session"], by_id[e2]["also_in"][0]["session"], by_id[e2]["owner_lines"]), ("s-e1", "s-e2", []))
+        for ex in (e3, e4, e5, e6):
+            self.assertEqual((by_id[ex]["first"]["session"], by_id[ex]["first"]["call"], by_id[ex]["owner_status"], by_id[ex]["owner_lines"]),
+                             ("s-edu-lone-read", "other", "not_sending", []), ex)
 
     # spec: specs/ap/effect-trace.md#R6
     def test_receiver_phone_boundaries_international_and_numeric_keys(self):
@@ -729,6 +753,29 @@ class EffectTraceTest(unittest.TestCase):
         self.assertTrue(mod._rcv_in_text("8212345678", "학생 8212345678 알림톡 보내"))
         self.assertFalse(mod._rcv_in_text("8212345678", "82123456789"))
         self.assertFalse(mod._rcv_in_text("8212345678", "98212345678"))
+        # Names are not checked; keys and LINE ids require boundaries.
+        self.assertIsNone(mod._rcv_in_text("몽룡", "이몽룡에게 보내"))
+        self.assertIsNone(mod._rcv_in_text("Al", "also send"))
+        self.assertIsNone(mod._rcv_in_text("Foo2", "Foo2", allow_key=False))
+        self.assertFalse(mod._rcv_in_text("pupil-1", "pupil-10"))
+        self.assertTrue(mod._rcv_in_text("pupil-1", "send to pupil-1 now"))
+        self.assertFalse(mod._rcv_in_text(INV_LINE, INV_LINE + "0"))
+        self.assertTrue(mod._rcv_in_text(INV_LINE, f"reply {INV_LINE}!"))
+        # End-to-end Kakao friend name reports not checked even when contained in owner text.
+        k_id = "f2000002"
+        write_jsonl(self.phone_journal, [
+            {"t": "2026-12-28T10:12:00Z", "op": "propose", "id": k_id, "kind": "kakao"},
+            {"t": "2026-12-28T10:12:01Z", "op": "result", "id": k_id, "kind": "kakao", "sent": True},
+        ])
+        self.phone_proposals.write_text(json.dumps({k_id: {"id": k_id, "kind": "kakao", "payload": {"friend": "몽룡", "text": INV_TEXT}}}), encoding="utf-8")
+        write_jsonl(self.claude_dir / "proj" / "s-kakao-name.jsonl", [
+            cc_human("2026-12-28T10:11:00Z", "이몽룡에게 연락해"),
+            cc_use("2026-12-28T10:11:59Z", "kk1", "Bash", {"command": "ph_propose_kakao"}),
+            cc_res("2026-12-28T10:12:00Z", "kk1", k_id),
+        ])
+        k_eff = json.loads(self._run("--channel", "kakao", "--json").stdout)["effects"][0]
+        self.assertEqual((k_eff["first"]["session"], k_eff["receiver_named_by_owner"], k_eff["receivers"][0]["named_by_owner"]),
+                         ("s-kakao-name", "not checked", "not checked"))
         sms_id = "f2000001"
         write_jsonl(self.phone_journal, [
             {"t": "2026-12-28T10:10:00Z", "op": "propose", "id": sms_id, "kind": "sms"},
@@ -765,7 +812,7 @@ class EffectTraceTest(unittest.TestCase):
         self.assertEqual(eff["receiver_named_by_owner"], "some (2/3)")
         self.assertEqual([r["named_by_owner"] for r in eff["receivers"]], ["yes", "no", "yes"])
         txt = self._run("--channel", "alimtalk").stdout
-        self.assertIn("receiver named by the owner (number or address): some (2/3)", txt)
+        self.assertIn("receiver written in one of them (number or address): some (2/3)", txt)
         self.assertRegex(txt, r"to=hmac-sha256:[0-9a-f]{12}\(yes\),hmac-sha256:[0-9a-f]{12}\(no\),hmac-sha256:[0-9a-f]{12}\(yes\)")
         self.assertEqual(len(json.loads(self._run("--channel", "alimtalk", "--to", eb, "--json").stdout)["effects"]), 1)
         self.assertEqual(len(json.loads(self._run("--channel", "alimtalk", "--to", "99999999", "--json").stdout)["effects"]), 0)
@@ -793,7 +840,7 @@ class EffectTraceTest(unittest.TestCase):
         os.utime(p_sender, (1798449411, 1798449411))  # 09:16:51Z, before effect 09:17:05Z and before --since 09:17:00Z
         os.utime(p_mon, (1798449450, 1798449450))
         eff = json.loads(self._run("--json", since="2026-12-28T09:17:00Z").stdout)["effects"][0]
-        self.assertEqual((eff["session"], eff["readers"]), ("s-sender", 1))
+        self.assertEqual((eff["first"]["session"], eff["first"]["call"], len(eff["also_in"])), ("s-sender", "sending", 1))
 
     # spec: specs/ap/effect-trace.md#R5
     def test_sidechain_tool_calls_count_but_owner_lines_main_chain_only(self):
@@ -822,11 +869,11 @@ class EffectTraceTest(unittest.TestCase):
 
     # spec: specs/ap/effect-trace.md#R3
     # spec: specs/ap/effect-trace.md#R5
-    def test_agy_call_timestamp_and_truncated_output_alignment(self):
-        lid, lid2 = "e0060001-1111-2222-3333-444444444444", "e0060002-1111-2222-3333-444444444444"
+    def test_agy_planner_step_pairing_and_system_generic_ignored(self):
+        lid, lid2, lid3, lid4, lid5 = (f"e006000{i}-1111-2222-3333-444444444444" for i in range(1, 6))
         write_jsonl(self.phone_journal, [
-            {"t": "2026-12-28T10:00:08Z", "op": "result", "id": lid, "kind": "sms", "ok": True, "sent": True},
-            {"t": "2026-12-28T10:01:08Z", "op": "result", "id": lid2, "kind": "sms", "ok": True, "sent": True},
+            {"t": f"2026-12-28T10:0{i}:08Z", "op": "result", "id": x, "kind": "sms", "ok": True, "sent": True}
+            for i, x in enumerate((lid, lid2, lid3, lid4, lid5))
         ])
         hist_rows = [
             {"conversationId": "agy-ts", "display": "first order", "timestamp": 1798452000000},
@@ -846,9 +893,32 @@ class EffectTraceTest(unittest.TestCase):
             {"type": "GENERIC", "created_at": "2026-12-28T10:01:01Z", "step_index": 1, "truncated_fields": ["content"], "content": "cut"},
             {"type": "GENERIC", "created_at": "2026-12-28T10:01:02Z", "step_index": 2, "content": f"id={lid2}"},
         ], hist_rows, full_rows=[])
+        # Unanswered sending call in step 1 must NOT shift onto step 2's cat output.
+        self._make_agy("agy-unanswered", [
+            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T10:02:00Z", "step_index": 0, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ph_propose_sms"}}]},
+            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T10:02:01Z", "step_index": 1, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "cat approvals.json"}}]},
+            {"type": "GENERIC", "created_at": "2026-12-28T10:02:02Z", "step_index": 2, "content": f"id={lid3}"},
+        ], hist_rows)
+        # Count mismatch (2 calls, 1 answer) records as other.
+        self._make_agy("agy-mismatch", [
+            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T10:03:00Z", "step_index": 0, "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": "ph_propose_sms"}},
+                {"name": "run_command", "args": {"CommandLine": "ls"}},
+            ]},
+            {"type": "GENERIC", "created_at": "2026-12-28T10:03:01Z", "step_index": 1, "content": f"id={lid4}"},
+        ], hist_rows)
+        # SYSTEM/SYSTEM_SDK GENERIC lines do not consume call slots and count as other if they hold an id.
+        self._make_agy("agy-system", [
+            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T10:04:00Z", "step_index": 0, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ph_propose_sms"}}]},
+            {"type": "GENERIC", "source": "SYSTEM", "created_at": "2026-12-28T10:04:01Z", "step_index": 1, "content": f"id={lid5}"},
+            {"type": "GENERIC", "source": "MODEL", "created_at": "2026-12-28T10:04:02Z", "step_index": 2, "content": f"ok {lid5}"},
+        ], hist_rows)
         by_id = {e["id"]: e for e in json.loads(self._run("--json").stdout)["effects"]}
-        self.assertEqual((by_id[lid]["runtime"], [x["line"] for x in by_id[lid]["owner_lines"]]), ("agy", [1]))
-        self.assertEqual((by_id[lid2]["runtime"], by_id[lid2]["session"]), ("agy", "agy-trunc-align"))
+        self.assertEqual((by_id[lid]["first"]["runtime"], by_id[lid]["first"]["call"], [x["line"] for x in by_id[lid]["owner_lines"]]), ("agy", "sending", [1]))
+        self.assertEqual((by_id[lid2]["first"]["runtime"], by_id[lid2]["first"]["session"], by_id[lid2]["first"]["call"]), ("agy", "agy-trunc-align", "sending"))
+        self.assertEqual((by_id[lid3]["first"]["session"], by_id[lid3]["first"]["call"], by_id[lid3]["owner_status"]), ("agy-unanswered", "other", "not_sending"))
+        self.assertEqual((by_id[lid4]["first"]["session"], by_id[lid4]["first"]["call"], by_id[lid4]["owner_status"]), ("agy-mismatch", "other", "not_sending"))
+        self.assertEqual((by_id[lid5]["first"]["session"], by_id[lid5]["first"]["line"], by_id[lid5]["first"]["call"]), ("agy-system", 3, "sending"))
 
     # spec: specs/ap/effect-trace.md#R1
     # spec: specs/ap/effect-trace.md#R2
@@ -923,7 +993,7 @@ class EffectTraceTest(unittest.TestCase):
         self.assertEqual((by_id[orphan_id]["session"], by_id[orphan_id]["owner_status"], by_id[orphan_id]["owner_lines"], by_id[orphan_id]["receiver_named_by_owner"]),
                          (orphan_sid, "parent_missing", [], "not checked"))
         txt = self._run().stdout
-        self.assertIn("who wanted: not checked (parent session file absent)", txt)
+        self.assertIn("messages of a person in that session before that line: not checked (parent session file absent)", txt)
 
     # spec: specs/ap/effect-trace.md#R3
     # spec: specs/ap/effect-trace.md#R6
@@ -942,8 +1012,8 @@ class EffectTraceTest(unittest.TestCase):
         self.assertEqual((by_ch["sms"]["session"], by_ch["sms"]["owner_status"], by_ch["sms"]["receiver_named_by_owner"]),
                          ("s-gone", "found", "not checked"))
         txt = self._run().stdout
-        self.assertIn("who did: no id to search for", txt)
-        self.assertIn("receiver named by the owner (number or address): not checked", txt)
+        self.assertIn("first in the records: no id to search for", txt)
+        self.assertIn("receiver written in one of them (number or address): not checked", txt)
         filtered = json.loads(self._run("--to", INV_PHONE, "--json").stdout)
         self.assertTrue(any("to-filter: 1 row(s) with no known receiver skipped" in u for u in filtered["unavailable"]))
 
