@@ -195,6 +195,8 @@ BAD = {
     "base_is_a_branch": (lambda w: w.plan.update(base="main"), "base_missing"), "nobody_knows_whose_data": (lambda w: w.git("remote", "remove", "origin"), "origin_missing"),
     "a_hand_may_never_get_it": (lambda w: w.git("remote", "set-url", "origin", "https://github.com/example/school"), "pupils_data"),
     "pupils_data_though_no_line_says_so": (lambda w: w.git("remote", "set-url", "origin", "https://github.com/" + words.PUPILS[1]), "pupils_data"),
+    "pupils_data_for_a_piece_that_needs_nothing": (lambda w: (w.git("remote", "set-url", "origin", "https://github.com/" + words.PUPILS[1]), [p.update(needs=[]) for p in w.plan["pieces"]]), "pupils_data"),
+    "a_hand_may_never_get_what_needs_only_tests": (lambda w: (w.git("remote", "set-url", "origin", "https://github.com/example/school"), w.hands[1].update(never=[]), [p.update(needs=["tests"]) for p in w.plan["pieces"]]), "pupils_data"),
     "the_sealed_lie_in_the_repository": (lambda w: (shutil.copytree(w.sealed, w.repo / "s"), w.plan["sealed"].update(dir=str(w.repo / "s"))), "sealed_in_repository"),
     "the_sealed_were_changed": (lambda w: w.put(w.sealed / "ci/s.py", "pass\n"), "sealed_changed"),
     "a_test_is_green_already": (lambda w: (w.put(w.repo / "app/a.py", "VALUE = 1\n"), w.git("commit", "-qam", "y"), w.plan.update(base=w.git("rev-parse", "HEAD")), w.plan["sealed"].update(w.lines(["ci/s.py", "b"], ["b"], ", sealed"))), "test_not_red"),
@@ -315,6 +317,9 @@ class Out(World):
     def test_a_piece_no_hand_can_keep_is_told(self):
         self.plan["pieces"].pop(); self.play(one=["fail"] * 9, two=["fail"] * 9); self.go(75); self.assertEqual(sorted(self.made()), [("one", ["a"])] * 2 + [("two", ["a"])] * 2)
     def test_a_hand_that_may_not_get_it_gets_nothing(self): self.hands[0]["never"] = ["example/toy"]; self.go(); self.assertEqual((self.made(), self.taken()), ([("two", ["a", "b"])], ["a", "b"]))
+    def test_a_repository_of_pupils_goes_to_no_gemini(self):
+        self.save(); self.run_plan("check"); self.git("remote", "set-url", "origin", "https://github.com/" + words.PUPILS[1]); self.hands[0]["never"] = self.hands[1]["never"] = []; self.save()
+        self.assertEqual(self.run_plan("out").returncode, 75); self.assertEqual(self.made(), [])
     def test_no_machine_judges_and_the_work_waits(self):
         self.plan["pieces"].pop(); self.hands[1]["at_once"] = 0; self.play(away=["two"]); self.go(75); self.assertEqual((len(self.made()), self.events("red", "taken", "yours")), (1, []))
         self.play(); self.again(); self.assertEqual((len(self.made()), self.taken()), (1, ["a"]), "work that nobody could test went out again")

@@ -28,7 +28,6 @@ LEFT_OUT_ON_PURPOSE = {
     "content/skills/interview/assets/answers.js": "skill asset under test by ci/test_interview.py, not a check",
     "content/skills/interview/scripts/interview": "skill script under test by ci/test_interview.py, not a check",
     "content/skills/lead/SKILL.md": "skill doc used as a synthetic fixture path in ci/test_batch_evals.py and ci/test_check_schema_use.py and listed as a doc path in ci/test_ci_lists.py, not a check",
-    "content/skills/lead/references/plan.md": "doc of the program plan, named in a refusal of lead-review; what decides is content/skills/lead/scripts/**, which is listed, not a check",
     "content/skills/ontology-engineering/SKILL.md": "skill doc loaded into prompt in ci/test_batch_design.py and checked by ci/test_skill_ontology.py, not a check",
     "content/skills/ontology-engineering/references/decision-tables.md": "skill reference doc checked by ci/test_skill_ontology.py, not a check",
     "crates/ap/README.md": "doc whose headings ci/check-content.py checks (also referenced by ci/test_check_content.py, ci/test_check_schema_use.py, ci/test_ci_lists.py, and ci/test_ontology_readme.py), not a check",
