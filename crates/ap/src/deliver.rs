@@ -4962,15 +4962,38 @@ fn checkout_matches_delivered(url: &str, delivered_repo: &str, delivered_url: &s
             .eq_ignore_ascii_case(crate::policy::current_name(delivered_repo))
     })
 }
-/// Steps 4 to 6 of one checkout (R3, R93); `target` pins the delivered repository's checkout to the
-/// 40-hex commit this run judged instead of `refs/remotes/origin/main`. `from` and `to` are the
-/// record's, set where the steps read them.
+/// The short (7-hex) form of a commit id.
+fn short_id(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+/// First-parent accepted target in `(head, origin_tip]` for a non-delivered repository (R93).
+/// Walks oldest-first; returns `(target, first_unaccepted_short)`.
+fn accepted_target<'a>(
+    chain_newest_first: &'a [String],
+    accepted: &HashSet<&str>,
+) -> (Option<&'a str>, Option<String>) {
+    let mut best = None;
+    for commit in chain_newest_first.iter().rev() {
+        if accepted.contains(commit.as_str()) {
+            best = Some(commit.as_str());
+        } else {
+            return (best, Some(short_id(commit).to_owned()));
+        }
+    }
+    (best, None)
+}
+/// Steps 5 to 7 of one checkout (R3, R93); `target` pins the delivered repository's checkout to the
+/// 40-hex commit this run judged instead of `refs/remotes/origin/main`; for another repository,
+/// `other` carries `(repo, landed_merges)` so the walk stops before the first unaccepted commit.
+/// `from`, `to` and `detail` are the record's, set where the steps read them.
 fn steps(
     s: &mut impl System,
     path: &str,
     target: Option<&str>,
+    other: Option<(&str, &[Value])>,
     from: &mut Option<String>,
     to: &mut Option<String>,
+    detail: &mut Option<String>,
 ) -> &'static str {
     let refspec = "+refs/heads/main:refs/remotes/origin/main";
     let fetch = ["fetch", "--quiet", "--no-tags", "origin", refspec];
@@ -5003,10 +5026,40 @@ fn steps(
     {
         return "diverged";
     }
+    let merge_tip = if let Some((repo, landed)) = other {
+        let Some(chain) = first_parent_chain(s, path, true, &head, &tip) else {
+            return "git_failed";
+        };
+        let accepted: HashSet<&str> = landed
+            .iter()
+            .filter(|m| {
+                field(m, "status") == "closed"
+                    && field(m, "outcome") == "landed"
+                    && field(m, "repository")
+                        .as_str()
+                        .is_some_and(|r| crate::policy::same_repository(r, repo))
+                    && complete_id(&m["id"])
+            })
+            .filter_map(|m| field(m, "merged_commit").as_str().filter(|h| hex40(h)))
+            .collect();
+        let (best, rejected) = accepted_target(&chain, &accepted);
+        *detail = rejected;
+        let Some(best) = best else {
+            return "not_accepted";
+        };
+        best.to_owned()
+    } else {
+        tip
+    };
     // The read after the merge decides, whatever the merge's exit.
-    let _ = at(s, path, &["merge", "--ff-only", "--quiet", &tip], 600_000);
+    let _ = at(
+        s,
+        path,
+        &["merge", "--ff-only", "--quiet", &merge_tip],
+        600_000,
+    );
     *to = commit_at(s, path, "HEAD^{commit}");
-    if to.as_deref() == Some(tip.as_str()) {
+    if to.as_deref() == Some(merge_tip.as_str()) {
         "forwarded"
     } else {
         "git_failed"
@@ -5020,8 +5073,9 @@ fn forward(
     delivered_url: &str,
     delivered_clone: Option<&str>,
     delivered_tip: Option<&str>,
+    landed: &[Value],
 ) -> Value {
-    let (mut from, mut to) = (None, None);
+    let (mut from, mut to, mut detail) = (None, None, None);
     let result = if let Some(stop) = checkout_ready(s, path) {
         stop
     } else {
@@ -5032,18 +5086,30 @@ fn forward(
             || url
                 .as_deref()
                 .is_some_and(|u| checkout_matches_delivered(u, delivered_repo, delivered_url));
-        if url.is_none() && !is_delivered {
-            "git_failed"
-        } else if is_delivered {
+        if is_delivered {
             match delivered_tip.filter(|t| hex40(t)) {
-                Some(tip) => steps(s, path, Some(tip), &mut from, &mut to),
+                Some(tip) => steps(s, path, Some(tip), None, &mut from, &mut to, &mut detail),
                 None => "git_failed",
             }
+        } else if let Some(repo) = url.as_deref().and_then(repo_from_url) {
+            steps(
+                s,
+                path,
+                None,
+                Some((&repo, landed)),
+                &mut from,
+                &mut to,
+                &mut detail,
+            )
         } else {
-            steps(s, path, None, &mut from, &mut to)
+            "git_failed"
         }
     };
-    json!({"path": path, "from": from, "to": to, "result": result})
+    let mut row = json!({"path": path, "from": from, "to": to, "result": result});
+    if let Some(d) = detail {
+        row["detail"] = json!(d);
+    }
+    row
 }
 /// The configuration files (`specs/ap/deliver.md` R53 to R57, R71 to R74): E is the tip T of this
 /// call, F the last `etc.tip` recorded (`<state>/etc.tip`), using the repository's own clone with
@@ -6587,15 +6653,24 @@ fn first_parent_chain(
         git_at(s, dir, &words)?
     };
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.last()?.split(' ').nth(1) != Some(from) {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut prev: Option<&str> = None;
+    for l in &lines {
+        let mut parts = l.split(' ');
+        let h = parts.next().filter(|h| hex40(h))?;
+        let p1 = parts.next();
+        if let Some(expected) = prev
+            && h != expected
+        {
+            return None;
+        }
+        prev = p1;
+        out.push(h.to_owned());
+    }
+    if out.first().map(String::as_str) != Some(to) || prev != Some(from) {
         return None;
     }
-    Some(
-        lines
-            .iter()
-            .filter_map(|l| l.split(' ').next().filter(|h| hex40(h)).map(str::to_owned))
-            .collect(),
-    )
+    Some(out)
 }
 /// Marks landed merges held by the installed chain or a checkout's present commit (`specs/ap/deliver.md` R76).
 /// Uses the module's existing `apply` path and never changes `end`, `outcome`, `code`, `detail`, or exit.
@@ -7382,7 +7457,7 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
                     member: checkout_member_name(path),
                     member_result: mr,
                     reason_code: res.to_owned(),
-                    detail: String::new(),
+                    detail: row["detail"].as_str().unwrap_or("").to_owned(),
                 });
             }
         } else {
@@ -7679,47 +7754,40 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         ont_pg_corpus(s, &mut c, &tip);
     }
     if let (true, None, Some(list)) = (ended, r.get("rollback"), r["checkouts"].as_array()) {
-        let store_ok = search(
-            s,
-            &c,
-            "install",
-            &[
-                ("target", id("installed_artifact", TARGET)),
-                ("status", json!("running")),
-            ],
-        )
-        .is_ok();
-        let rows: Vec<Value> = if !store_ok {
-            list.iter()
+        let rows: Vec<Value> = match search(s, &c, "merge", &[("outcome", json!("landed"))]) {
+            Err(_) => list
+                .iter()
                 .filter_map(Value::as_str)
                 .map(|p| json!({"path": p, "from": null, "to": null, "result": "store_unreadable"}))
-                .collect()
-        } else {
-            let delivered_repo = c.r["repository"].as_str().unwrap_or_default();
-            let delivered_url = c.r["url"].as_str().unwrap_or_default();
-            let delivered_tip = c.rec["tip"].as_str().filter(|t| hex40(t));
-            let policy = policy_of(s);
-            let delivered_clone = policy["repositories"].as_object().and_then(|repos| {
-                repos.iter().find_map(|(name, cfg)| {
-                    crate::policy::current_name(name)
-                        .eq_ignore_ascii_case(crate::policy::current_name(delivered_repo))
-                        .then(|| cfg["clone"].as_str().map(str::to_owned))
-                        .flatten()
-                })
-            });
-            list.iter()
-                .filter_map(Value::as_str)
-                .map(|p| {
-                    forward(
-                        s,
-                        p,
-                        delivered_repo,
-                        delivered_url,
-                        delivered_clone.as_deref(),
-                        delivered_tip,
-                    )
-                })
-                .collect()
+                .collect(),
+            Ok((landed, _)) => {
+                let delivered_repo = c.r["repository"].as_str().unwrap_or_default();
+                let delivered_url = c.r["url"].as_str().unwrap_or_default();
+                let delivered_tip = c.rec["tip"].as_str().filter(|t| hex40(t));
+                let policy = policy_of(s);
+                let delivered_clone = policy["repositories"].as_object().and_then(|repos| {
+                    repos.iter().find_map(|(name, cfg)| {
+                        crate::policy::current_name(name)
+                            .eq_ignore_ascii_case(crate::policy::current_name(delivered_repo))
+                            .then(|| cfg["clone"].as_str().map(str::to_owned))
+                            .flatten()
+                    })
+                });
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(|p| {
+                        forward(
+                            s,
+                            p,
+                            delivered_repo,
+                            delivered_url,
+                            delivered_clone.as_deref(),
+                            delivered_tip,
+                            &landed,
+                        )
+                    })
+                    .collect()
+            }
         };
         c.rec["checkouts"] = json!(rows);
     }

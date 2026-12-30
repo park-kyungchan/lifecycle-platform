@@ -6108,6 +6108,9 @@ fn fetch_words() -> String {
 fn ancestor_words(co: &Co) -> String {
     format!("merge-base --is-ancestor {} {}", co.head, co.tip)
 }
+fn rev_list_words(co: &Co) -> String {
+    format!("rev-list --first-parent --parents {}..{}", co.head, co.tip)
+}
 fn merge_words(co: &Co) -> String {
     format!("merge --ff-only --quiet {}", co.tip)
 }
@@ -6166,6 +6169,10 @@ impl W {
             TIP => ("tip", format!("{}\n", co.tip)),
             _ if joined == fetch_words() => ("fetch", String::new()),
             _ if joined == ancestor_words(co) => ("merge-base", String::new()),
+            _ if joined == rev_list_words(co) => ("rev-list", format!("{} {}\n", co.tip, co.head)),
+            _ if joined.starts_with("rev-list --first-parent --parents ") => {
+                ("rev-list", String::new())
+            }
             _ if joined == merge_words(co) => {
                 co.merged = true;
                 ("merge", String::new())
@@ -6183,6 +6190,26 @@ impl W {
         git.map(|(_, a, _)| (a[2].clone(), a[9..].join(" ")))
             .collect()
     }
+    /// The commands run by the `checkouts` step only (before `mark_merges`), in order.
+    fn at_checkout_step(&self) -> Vec<(String, String)> {
+        let last_merge_search = self.calls.iter().rposition(|(p, a, b)| {
+            p == "ont"
+                && a.first().map(String::as_str) == Some("search")
+                && b["object_type"] == "merge"
+                && b["where"]["all"]
+                    .as_array()
+                    .is_some_and(|all| all.len() == 1 && all[0]["eq"][0] == "outcome")
+        });
+        let slice = match last_merge_search {
+            Some(i) => &self.calls[..i],
+            None => &self.calls[..],
+        };
+        slice
+            .iter()
+            .filter(|(p, a, _)| p == "git" && a[0] == "--no-optional-locks")
+            .map(|(_, a, _)| (a[2].clone(), a[9..].join(" ")))
+            .collect()
+    }
     fn co_path(&self, name: &str) -> String {
         self.p(&format!("co/{name}"))
     }
@@ -6190,6 +6217,16 @@ impl W {
     fn with_checkouts(&mut self, cos: Vec<Co>) -> Value {
         let mut r = self.request();
         r["checkouts"] = json!(cos.iter().map(|co| co.path.clone()).collect::<Vec<_>>());
+        for co in &cos {
+            if co.head != co.tip
+                && !self
+                    .merges
+                    .iter()
+                    .any(|m| m["repository"] == "o/other" && m["merged_commit"] == co.tip)
+            {
+                self.merge_row("closed", "landed", &co.tip, "success", "o/other");
+            }
+        }
         self.cos = cos;
         r
     }
@@ -6205,6 +6242,7 @@ fn steps_of(co: &Co, upto: usize) -> Vec<(String, String)> {
         HEAD.to_owned(),
         TIP.to_owned(),
         ancestor_words(co),
+        rev_list_words(co),
         merge_words(co),
         HEAD.to_owned(),
     ];
@@ -6274,7 +6312,7 @@ fn co_a_current_call_runs_the_steps() {
     let (v, exit) = w.run_with(&r);
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
     assert_eq!(v["checkouts"][0]["result"], "forwarded");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 10));
+    assert_eq!(w.at_checkout_step(), steps_of(&co, 11));
 }
 
 #[test]
@@ -6324,6 +6362,7 @@ fn co_a_rollback_call_carrying_checkouts_moves_none() {
     installed_by_a(&mut w);
     let mut r = w.rollback();
     r["checkouts"] = json!([w.co_path("a")]);
+    w.merge_row("closed", "landed", &c(11), "success", "o/other");
     w.cos = vec![Co::new(w.co_path("a"))];
     let (v, exit) = w.run_with(&r);
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
@@ -6337,14 +6376,14 @@ fn co_forwarded() {
     // spec: specs/ap/deliver.md#R3
     let (w, co, row) = one(Co::new);
     row_is(&row, &co, Some(&c(10)), Some(&c(11)), "forwarded");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 10));
+    assert_eq!(w.at_checkout_step(), steps_of(&co, 11));
 }
 
 #[test]
 fn co_the_merge_is_given_the_tip_digits() {
     // spec: specs/ap/deliver.md#R3
     let (w, co, _) = one(Co::new);
-    let merge = &w.at_checkouts()[8].1;
+    let merge = &w.at_checkouts()[9].1;
     assert_eq!(*merge, format!("merge --ff-only --quiet {}", co.tip));
     assert!(merge.rsplit(' ').next().unwrap().len() == 40);
 }
@@ -6372,7 +6411,7 @@ fn co_the_read_after_the_merge_decides() {
     // A failed read after the merge.
     let (w, co, row) = one(|p| Co::new(p).failing("after"));
     row_is(&row, &co, Some(&c(10)), None, "git_failed");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 10));
+    assert_eq!(w.at_checkout_step(), steps_of(&co, 11));
 }
 
 #[test]
@@ -6452,7 +6491,7 @@ fn co_diverged() {
     // spec: specs/ap/deliver.md#R4
     let (w, co, row) = one(|p| Co::new(p).failing("merge-base"));
     row_is(&row, &co, Some(&c(10)), None, "diverged");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 8));
+    assert_eq!(w.at_checkout_step(), steps_of(&co, 8));
 }
 
 #[test]
@@ -6463,7 +6502,7 @@ fn co_a_failed_read_of_step_five_is_git_failed() {
     assert_eq!(w.at_checkouts(), steps_of(&co, 6));
     let (w, co, row) = one(|p| Co::new(p).failing("tip"));
     row_is(&row, &co, Some(&c(10)), None, "git_failed");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 7));
+    assert_eq!(w.at_checkout_step(), steps_of(&co, 7));
     // A read that prints no commit.
     let (_, co, row) = one(|p| {
         let mut co = Co::new(p);
@@ -6486,8 +6525,8 @@ fn co_the_next_checkout_is_taken_after_a_result_that_stops_one() {
     let rows = v["checkouts"].as_array().unwrap();
     row_is(&rows[0], &first, None, None, "dirty");
     row_is(&rows[1], &second, Some(&c(10)), Some(&c(11)), "forwarded");
-    let want: Vec<_> = [steps_of(&first, 3), steps_of(&second, 10)].concat();
-    assert_eq!(w.at_checkouts(), want);
+    let want: Vec<_> = [steps_of(&first, 3), steps_of(&second, 11)].concat();
+    assert_eq!(w.at_checkout_step(), want);
 }
 
 #[test]
@@ -6548,6 +6587,7 @@ fn co_checkouts_are_valid_or_refused() {
     let mut w = W::new();
     let mut r = w.timer();
     r["checkouts"] = json!([w.co_path("a")]);
+    w.merge_row("closed", "landed", &c(11), "success", "o/other");
     w.cos = vec![Co::new(w.co_path("a"))];
     let (v, exit) = w.run_with(&r);
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
@@ -6619,6 +6659,14 @@ fn advance(s: &Scratch) {
 }
 fn real_call(w: &mut W, s: &Scratch) -> Value {
     w.real_git = true;
+    let tip = rev(&s.origin, "refs/heads/main");
+    let parts: Vec<&str> = s.origin.split('/').filter(|p| !p.is_empty()).collect();
+    let repo = format!(
+        "{}/{}",
+        parts[parts.len() - 2],
+        parts[parts.len() - 1].trim_end_matches(".git")
+    );
+    w.merge_row("closed", "landed", &tip, "success", &repo);
     let mut r = w.request();
     r["checkouts"] = json!([s.clone]);
     let (v, exit) = w.run_with(&r);
@@ -10745,17 +10793,20 @@ fn r76_marks_checkout_repository_merges_without_install_object() {
     r75_git_ok(&w.p(""), &["clone", "-q", &remote, &co_dir]);
     assert_eq!(r75_git_ok(&co_dir, &["rev-parse", "HEAD"]), b0);
 
-    // Advance remote with b1 (unrecorded) and b2 (landed merge).
+    // Advance remote with b1 (already-marked landed merge) and b2 (unmarked landed merge).
     std::fs::write(format!("{work}/f.txt"), "1\n").unwrap();
     r75_git_ok(&work, &["add", "-A"]);
     r75_git_ok(&work, &["commit", "-q", "-m", "b1"]);
+    let b1 = r75_git_ok(&work, &["rev-parse", "HEAD"]);
     std::fs::write(format!("{work}/f.txt"), "2\n").unwrap();
     r75_git_ok(&work, &["add", "-A"]);
     r75_git_ok(&work, &["commit", "-q", "-m", "b2"]);
     let b2 = r75_git_ok(&work, &["rev-parse", "HEAD"]);
     r75_git_ok(&work, &["push", "-q", "origin", "main"]);
 
-    // Register unmarked landed merge for `o/other` at b2.
+    // Register already-marked landed merge at b1 (so R93 lets the checkout advance) and unmarked at b2.
+    w.merge_row("closed", "landed", &b1, "success", "o/other");
+    w.merges.last_mut().unwrap()["installed_at"] = json!("2026-11-14T12:06:00Z");
     let m_other = w.merge_row("closed", "landed", &b2, "success", "o/other");
     w.merges.last_mut().unwrap()["closed_at"] = json!("2026-11-14T12:07:00Z"); // 180s ago
 
@@ -10766,7 +10817,7 @@ fn r76_marks_checkout_repository_merges_without_install_object() {
     assert_eq!(v["checkouts"][0]["result"], "forwarded", "{v}");
     assert_eq!(
         v["merges"],
-        json!({"marked": 1, "already": 0, "unrecorded": 1, "failed": 0, "error": null}),
+        json!({"marked": 1, "already": 0, "unrecorded": 0, "failed": 0, "error": null}),
         "{v}"
     );
     let marks = w.applies("mark_merge_installed");
@@ -13761,6 +13812,8 @@ struct R93Sys {
     before_co_fetch: Option<Box<dyn FnOnce()>>,
     /// Once `fail_search_after` reaches 0, every subsequent `ont search` fails.
     fail_search_after: Option<usize>,
+    /// Always return a non-null continuation for `merge` searches (truncation).
+    truncate_merge_search: bool,
     /// Override stdout for checkout `config --get remote.origin.url`.
     remote_url_override: Option<Result<String, ()>>,
 }
@@ -13771,6 +13824,7 @@ impl R93Sys {
             w,
             before_co_fetch: None,
             fail_search_after: None,
+            truncate_merge_search: false,
             remote_url_override: None,
         }
     }
@@ -13778,18 +13832,29 @@ impl R93Sys {
 
 impl System for R93Sys {
     fn call(&mut self, program: &str, a: &[String], body: &Value, ms: u64) -> Answer {
-        if program == "ont"
-            && a.first().map(String::as_str) == Some("search")
-            && let Some(left) = self.fail_search_after.as_mut()
-        {
-            if *left == 0 {
-                return Err(Failure {
-                    code: "process_failed",
-                    field: "ont".into(),
-                    detail: Value::Null,
-                });
+        if program == "ont" && a.first().map(String::as_str) == Some("search") {
+            if let Some(left) = self.fail_search_after.as_mut() {
+                if *left == 0 {
+                    return Err(Failure {
+                        code: "process_failed",
+                        field: "ont".into(),
+                        detail: Value::Null,
+                    });
+                }
+                *left -= 1;
             }
-            *left -= 1;
+            if self.truncate_merge_search && body["object_type"] == "merge" {
+                return W::ok(json!({
+                    "status": "ok",
+                    "result": {
+                        "basis": {"qualified": true, "unresolved_excluded": 0},
+                        "objects": [],
+                        "continuation": "more",
+                        "kind": "object_set"
+                    },
+                    "schema": 1
+                }));
+            }
         }
         if program == "git" && a.first().map(String::as_str) == Some("--no-optional-locks") {
             let words = &a[9..];
@@ -14047,4 +14112,130 @@ fn r93_unreadable_remote_url_fails_closed() {
         "{v}"
     );
     assert_eq!(rev(&s.clone, "HEAD"), c1);
+}
+
+fn r93_other_repo(w: &W) -> (String, String, String, String) {
+    let remote = w.p("remotes/o/other.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    r75_git_ok(&remote, &["init", "-q", "--bare", "-b", "main"]);
+    let work = w.p("work-other");
+    std::fs::create_dir_all(&work).unwrap();
+    r75_git_ok(&work, &["init", "-q", "-b", "main"]);
+    r75_git_ok(&work, &["remote", "add", "origin", &remote]);
+    std::fs::write(format!("{work}/f.txt"), "0\n").unwrap();
+    r75_git_ok(&work, &["add", "-A"]);
+    r75_git_ok(&work, &["commit", "--quiet", "-m", "b0"]);
+    let b0 = r75_git_ok(&work, &["rev-parse", "HEAD"]);
+    r75_git_ok(&work, &["push", "-q", "origin", "main"]);
+    let co_dir = w.p("checkouts/other");
+    r75_git_ok(&w.p(""), &["clone", "-q", &remote, &co_dir]);
+    (work, co_dir, remote, b0)
+}
+
+fn r93_commit(work: &str, name: &str) -> String {
+    std::fs::write(format!("{work}/{name}"), format!("{name}\n")).unwrap();
+    r75_git_ok(work, &["add", name]);
+    r75_git_ok(work, &["commit", "--quiet", "-m", name]);
+    let sha = r75_git_ok(work, &["rev-parse", "HEAD"]);
+    r75_git_ok(work, &["push", "-q", "origin", "main"]);
+    sha
+}
+
+#[test]
+fn r93_other_repo_accepted_commit_lands() {
+    // spec: specs/ap/deliver.md#R93
+    let mut w = W::new();
+    w.real_git = true;
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let (work, co_dir, _, b0) = r93_other_repo(&w);
+    let b1 = r93_commit(&work, "one.txt");
+    w.merge_row("closed", "landed", &b1, "success", "o/other");
+    let mut req = w.request();
+    req["checkouts"] = json!([co_dir]);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": co_dir, "from": b0, "to": b1, "result": "forwarded"}),
+        "{v}"
+    );
+    assert_eq!(rev(&co_dir, "HEAD"), b1);
+}
+
+#[test]
+fn r93_other_repo_unaccepted_commit_stays_and_names_short_id() {
+    // spec: specs/ap/deliver.md#R93
+    let mut w = W::new();
+    w.real_git = true;
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let (work, co_dir, _, b0) = r93_other_repo(&w);
+    let b1 = r93_commit(&work, "unaccepted.txt");
+    let mut req = w.request();
+    req["checkouts"] = json!([co_dir]);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({
+            "path": co_dir,
+            "from": b0,
+            "to": Value::Null,
+            "result": "not_accepted",
+            "detail": &b1[..7]
+        }),
+        "{v}"
+    );
+    assert_eq!(rev(&co_dir, "HEAD"), b0);
+}
+
+#[test]
+fn r93_other_repo_accepted_below_unaccepted_tip_lands() {
+    // spec: specs/ap/deliver.md#R93
+    let mut w = W::new();
+    w.real_git = true;
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let (work, co_dir, _, b0) = r93_other_repo(&w);
+    let b1 = r93_commit(&work, "accepted.txt");
+    let b2 = r93_commit(&work, "unaccepted.txt");
+    w.merge_row("closed", "landed", &b1, "success", "o/other");
+    let mut req = w.request();
+    req["checkouts"] = json!([co_dir]);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({
+            "path": co_dir,
+            "from": b0,
+            "to": b1,
+            "result": "forwarded",
+            "detail": &b2[..7]
+        }),
+        "{v}"
+    );
+    assert_eq!(rev(&co_dir, "HEAD"), b1);
+    assert!(std::fs::metadata(format!("{co_dir}/unaccepted.txt")).is_err());
+}
+
+#[test]
+fn r93_other_repo_truncated_merge_search_is_store_unreadable() {
+    // spec: specs/ap/deliver.md#R93
+    let mut w = W::new();
+    w.real_git = true;
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let (work, co_dir, _, b0) = r93_other_repo(&w);
+    let _b1 = r93_commit(&work, "one.txt");
+    let mut req = w.request();
+    req["checkouts"] = json!([co_dir]);
+    let mut sys = R93Sys::new(w);
+    sys.truncate_merge_search = true;
+    let (v, exit) = execute(&mut sys, &req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": co_dir, "from": Value::Null, "to": Value::Null, "result": "store_unreadable"}),
+        "{v}"
+    );
+    assert!(sys.w.at_checkouts().is_empty());
+    assert_eq!(rev(&co_dir, "HEAD"), b0);
 }
