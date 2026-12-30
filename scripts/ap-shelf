@@ -1,0 +1,2156 @@
+#!/usr/bin/env python3
+"""ap-shelf: read-only planner deciding whether host data units may leave for Drive (specs/ap/shelf.md).
+
+Usage:
+  ap-shelf plan [--row NAME] [--json]
+
+Environment:
+  AP_SHELF_ROOT  Prefix prepended to absolute roots and host config paths (tests).
+
+First part only: plan (never writes, moves, hashes, uploads, or deletes).
+"""
+import datetime
+import errno
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+import urllib.parse
+
+TABLE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ap-shelf.json")
+DAY_NS = 86400 * 1_000_000_000
+
+DEFAULT_AGY_ACCOUNTS = "/root/.agy-accounts"
+DEFAULT_AGY_GEMINI = "/root/.gemini/antigravity-cli"
+DEFAULT_CLAUDE_PROJECTS = "/root/.claude/projects"
+DEFAULT_CODEX_SESSIONS = "/root/.codex/sessions"
+DEFAULT_EVALS_INTAKE = "/var/lib/agent-platform/evals/intake"
+DEFAULT_UNITS = "/var/lib/agent-platform/units"
+DEFAULT_REVIEWS = "/var/lib/agent-platform/reviews"
+DEFAULT_CORPUS_RELEASES = "/var/lib/agent-platform/corpus-releases"
+DEFAULT_WORK = "/root/workspace/work"
+DEFAULT_ARCHIVE_ROOT = "/root/workspace/archive"
+DEFAULT_PG_DUMPS = "/var/lib/agent-platform/pg/dumps"
+DEFAULT_PRIVATE = "/root/workspace/private"
+DEFAULT_HELD_PATHS = "/var/lib/agent-platform/archive/held-paths.json"
+DEFAULT_PROTECTED_WORKTREES = "/etc/agent-platform/protected-worktrees.json"
+DEFAULT_CLAUDE_SETTINGS = "/root/.claude/settings.json"
+DEFAULT_SYSTEMD_DIRS = ("/etc/systemd/system", "/lib/systemd/system", "/usr/lib/systemd/system", "/root/.config/systemd/user")
+DEFAULT_CRON_FILES = ("/etc/crontab",)
+DEFAULT_CRON_DIRS = ("/etc/cron.d", "/etc/cron.daily", "/etc/cron.hourly", "/etc/cron.weekly", "/etc/cron.monthly", "/var/spool/cron/crontabs")
+DEFAULT_BIN_DIRS = ("/usr/local/bin", "/root/.local/bin")
+DEFAULT_PROC = "/proc"
+
+VALID_KINDS = frozenset({"helium", "claude", "runs", "work", "dumps"})
+CLOSED_UNIT_STATES = frozenset({"done", "merged", "dropped"})
+DUMP_DAILY_LOCK = ".dump-daily.lock"
+PG_DUMPS_KEEP_NEWEST = 3
+PG_DUMP_RE = re.compile(r"^ap-pg-(\d{8}T\d{6}Z)\.dump$")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+
+PROTECTED_WORDS = frozenset({"edu", "phone", "acad", "academy", "education", "studio", "music", "private"})
+_PROTECTED_RE = re.compile(
+    r"(?<![A-Za-z])(?:edu|phone|acad|academy|education|studio|music|private)(?![A-Za-z])",
+    re.I,
+)
+_WORD_RE = re.compile(r"[A-Za-z]+")
+_ABS_PATH_RE = re.compile(r"/[A-Za-z0-9_.@:+~-]+(?:/[A-Za-z0-9_.@:+~-]+)*")
+
+FILE_URI_PREFIX = b"file://"
+FILE_URI_BAD_BYTE_RE = re.compile(rb"[\x00-\x20\x7f\"'<>\\|]")
+BAD_PCT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+CWD_KEY_RE = re.compile(rb'"cwd"\s*:\s*')
+JSON_STR_RE = re.compile(rb'"(?:[^"\\\r\n]|\\[^\r\n])*"')
+JSON_NUM_RE = re.compile(rb"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+JSON_DELIM_BYTES = frozenset(b",}] \t\r\n")
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+HELD_PATHS_MAX_BYTES = 65536
+HELD_PATHS_MAX_ENTRIES = 200
+
+
+# ---- path prefixing & table loading ----
+
+def _root_prefix():
+    raw = os.environ.get("AP_SHELF_ROOT", "")
+    return os.path.abspath(raw) if raw else ""
+
+
+def _prefixed(abs_path):
+    prefix = _root_prefix()
+    if not prefix:
+        return abs_path
+    return os.path.join(prefix, abs_path.lstrip("/"))
+
+
+def _logical_path(abs_path):
+    """Strip AP_SHELF_ROOT prefix so rules match logical paths as well as prefixed test paths."""
+    prefix = _root_prefix()
+    if not prefix:
+        return abs_path
+    norm = os.path.normpath(abs_path)
+    pnorm = os.path.normpath(prefix)
+    if norm == pnorm:
+        return "/"
+    if norm.startswith(pnorm + "/"):
+        return norm[len(pnorm):]
+    return norm
+
+
+def _path_variants(abs_path):
+    """Normalized path, its logical unprefixed path (if AP_SHELF_ROOT is set), and realpath."""
+    out = []
+    seen = set()
+    for p in (os.path.normpath(abs_path), _logical_path(abs_path)):
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    try:
+        rp = os.path.realpath(abs_path)
+    except OSError:
+        rp = None
+    if rp:
+        for p in (rp, _logical_path(rp)):
+            if p not in seen:
+                seen.add(p)
+                out.append(p)
+    return out
+
+
+def _no_dup_object_pairs(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError(f"duplicate key: {k}")
+        d[k] = v
+    return d
+
+
+def _reject_json_constant(token):
+    raise ValueError(f"non-JSON constant: {token}")
+
+
+def load_table(path=TABLE_PATH):
+    with open(path, "rb") as f:
+        data = json.loads(f.read().decode("utf-8"), object_pairs_hook=_no_dup_object_pairs,
+                          parse_constant=_reject_json_constant)
+    if not isinstance(data, dict) or set(data.keys()) != {"rows"} or not isinstance(data["rows"], list):
+        raise ValueError("invalid table")
+    rows = []
+    seen = set()
+    for r in data["rows"]:
+        if not isinstance(r, dict) or set(r.keys()) != {"name", "units", "idle_days"}:
+            raise ValueError("invalid table row")
+        name, units, idle_days = r["name"], r["units"], r["idle_days"]
+        if not isinstance(name, str) or not name or name in seen:
+            raise ValueError("invalid row name")
+        if units not in VALID_KINDS:
+            raise ValueError(f"invalid units kind: {units}")
+        if type(idle_days) is not int or idle_days < 0:
+            raise ValueError(f"invalid idle_days: {idle_days}")
+        seen.add(name)
+        rows.append({"name": name, "units": units, "idle_days": idle_days})
+    return rows
+
+
+# ---- generic fs helpers ----
+
+def dumps(obj):
+    return json.dumps(obj, separators=(",", ":"))
+
+
+# From scripts/ap-archive:252-259
+def lsdir(path):
+    """The entries of a directory that is no link, sorted by name; None when it cannot be listed."""
+    try:
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            return None
+        with os.scandir(path) as it:
+            return sorted(it, key=lambda e: e.name)
+    except OSError:
+        return None
+
+
+# From scripts/ap-archive:2745-2748
+def unsafe_name(name):
+    """True for an absolute path or a component `.`, `..`, or empty."""
+    parts = name.split("/")
+    return name.startswith("/") or any(c in ("", ".", "..") for c in parts)
+
+
+# From scripts/ap-archive:363-379
+def _open_abs_nofollow(path, flags=os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK):
+    """Open an absolute regular file walking every component with `O_NOFOLLOW`; returns `(fd, parent_fd)` or raises OSError."""
+    if not path.startswith("/"):
+        raise OSError(errno.EINVAL, "path not absolute")
+    parts = [p for p in path.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise OSError(errno.EINVAL, "unsafe path")
+    pfd = os.open("/", DIR_FLAGS)
+    try:
+        for comp in parts[:-1]:
+            nfd = os.open(comp, DIR_FLAGS, dir_fd=pfd)
+            os.close(pfd)
+            pfd = nfd
+        fd = os.open(parts[-1], flags | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=pfd)
+        return fd, pfd
+    except BaseException:
+        os.close(pfd)
+        raise
+
+
+# From scripts/ap-archive:3175-3189 (adapted to take absolute paths safely)
+def _open_dir_nofollow_abs(abs_dir):
+    """Open absolute directory `abs_dir` from `/` with `O_DIRECTORY | O_NOFOLLOW`.
+    Returns `("absent", None)`, `("error", None)`, or `("ok", dir_fd)`."""
+    if not abs_dir.startswith("/"):
+        return "error", None
+    parts = [p for p in abs_dir.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        return "error", None
+    try:
+        fd = os.open("/", DIR_FLAGS)
+    except OSError:
+        return "error", None
+    for comp in parts:
+        try:
+            nfd = os.open(comp, DIR_FLAGS, dir_fd=fd)
+        except FileNotFoundError:
+            os.close(fd)
+            return "absent", None
+        except OSError:
+            os.close(fd)
+            return "error", None
+        os.close(fd)
+        fd = nfd
+    return "ok", fd
+
+
+# From scripts/ap-archive:1845-1853
+def _read_fd_all(fd):
+    """Read an entire open regular file descriptor without mmap (avoids SIGBUS on concurrent truncation)."""
+    chunks = []
+    while True:
+        b = os.read(fd, 16 << 20)
+        if not b:
+            break
+        chunks.append(b)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+# From scripts/ap-archive:1856-1881 (adapted for absolute paths)
+def _open_regular_nofollow_abs(abs_path):
+    """Open absolute `abs_path` without following symlinks and verify regular file.
+    Returns `("absent", None)`, `("error", None)`, or `("ok", (fd, size))`."""
+    try:
+        fd, pfd = _open_abs_nofollow(abs_path)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "error", None
+    os.close(pfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return "error", None
+        return "ok", (fd, st.st_size)
+    except OSError:
+        os.close(fd)
+        return "error", None
+
+
+# ---- protection rules: names & repositories (scripts/ap-archive:3424-3636, 3660-3708, 4584-4605) ----
+
+# From scripts/ap-archive:3425-3426 (compiled regex equivalent; adds "private" from design part B)
+def _has_protected_word(text):
+    return _PROTECTED_RE.search(text) is not None
+
+
+# From scripts/ap-archive:3429-3430
+def _rstrip_one_nl(text):
+    return text[:-1] if text.endswith("\n") else text
+
+
+# From scripts/ap-archive:3433-3437
+def _git_env():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k not in ("LANGUAGE", "LANG")}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["LC_ALL"] = "C"
+    return env
+
+
+# From scripts/ap-archive:3440-3460 (strips AP_SHELF_ROOT prefix before word check)
+def name_protected(path):
+    """Rule N: True when any component holds a protected ASCII word or path is at/below /root/workspace/private."""
+    if not isinstance(path, str) or not path:
+        return True
+    abs_p = path if path.startswith("/") else "/" + path
+    try:
+        real_p = os.path.realpath(abs_p)
+        priv_root = _prefixed(DEFAULT_PRIVATE)
+        checked = [DEFAULT_PRIVATE, priv_root, os.path.realpath(priv_root)]
+    except (OSError, ValueError, UnicodeError):
+        return True
+    for cand in (_logical_path(abs_p), _logical_path(real_p)):
+        if any(_has_protected_word(c) for c in cand.split("/")):
+            return True
+    for p in checked:
+        pnorm = os.path.normpath(p)
+        prefix = pnorm if pnorm.endswith("/") else pnorm + "/"
+        for cand in (os.path.normpath(abs_p), _logical_path(abs_p), real_p, _logical_path(real_p)):
+            if cand == pnorm or cand.startswith(prefix):
+                return True
+    return False
+
+
+# From scripts/ap-archive:4584-4605 (stops at AP_SHELF_ROOT when set)
+def has_ancestor_git(dir_path):
+    """True when `dir_path` or any parent up to `/` (or AP_SHELF_ROOT) holds a `.git` entry (or cannot be stat'd)."""
+    stop = _root_prefix()
+    try:
+        starts = (os.path.normpath(dir_path), os.path.realpath(dir_path))
+    except OSError:
+        return True
+    for cur in starts:
+        while True:
+            try:
+                os.lstat(os.path.join(cur, ".git"))
+                return True
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            except OSError:
+                return True
+            if stop and os.path.normpath(cur) == stop:
+                break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    return False
+
+
+# From scripts/ap-archive:2059-2076
+def _decode_file_uri(raw_uri):
+    """Percent-decode a `file://` URI into an absolute path string, or None if malformed/non-local/undecodable."""
+    if "#" in raw_uri or "?" in raw_uri:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(raw_uri)
+    except ValueError:
+        return None
+    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
+        return None
+    if BAD_PCT_RE.search(parsed.path):
+        return None
+    try:
+        decoded = urllib.parse.unquote(parsed.path, encoding="utf-8", errors="strict")
+    except (UnicodeError, ValueError):
+        return None
+    if not decoded or "\x00" in decoded or not os.path.isabs(decoded):
+        return None
+    return decoded
+
+
+# From scripts/ap-archive:3489-3497
+def _config_val_protected(val):
+    if _has_protected_word(val):
+        return True
+    if val.startswith("/"):
+        return name_protected(val)
+    if val.lower().startswith("file://"):
+        p = _decode_file_uri(val)
+        return p is None or name_protected(p)
+    return False
+
+
+# From scripts/ap-archive:3500-3517
+def _config_protected(raw):
+    """Rule P: True when any location-bearing entry of `git config --list -z` holds a protected word or path."""
+    for entry in raw.decode("utf-8", "surrogateescape").split("\x00"):
+        if not entry:
+            continue
+        key, _, val = entry.partition("\n")
+        low = key.lower()
+        for suf in (".insteadof", ".pushinsteadof"):
+            if low.startswith("url.") and low.endswith(suf) and len(low) > 4 + len(suf):
+                if _config_val_protected(key[4:-len(suf)]) or _config_val_protected(val):
+                    return True
+                break
+        else:
+            if any(low.startswith(pre) and low.endswith(suf) and len(low) > len(pre) + len(suf)
+                   for pre, suf in (("remote.", ".url"), ("remote.", ".pushurl"),
+                                    ("submodule.", ".url"), ("includeif.", ".path"))) \
+                    or low in ("core.worktree", "include.path"):
+                if _config_val_protected(val):
+                    return True
+    return False
+
+
+# From scripts/ap-archive:3520-3566
+def _single_repo_protected(path, git_env, commons=None):
+    """Rule P for one directory: True when its Git repo has a protected common dir or protected config entry,
+    or on any failure except a confirmed non-repository with no `.git` entry up to `/`."""
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", path, "-c", "core.fsmonitor=false", *args],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=git_env, timeout=30,
+        )
+
+    top = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if top.returncode != 0:
+        if b"not a git repository" in (top.stderr or b"").lower() and not has_ancestor_git(path):
+            return False
+        return True
+    common = _rstrip_one_nl(top.stdout.decode("utf-8", "surrogateescape"))
+    if not common or not os.path.isabs(common) or name_protected(common):
+        return True
+    if commons is not None:
+        commons.append(common)
+    cfg = git("config", "--list", "--local", "--includes", "-z")
+    if cfg.returncode != 0 or _config_protected(cfg.stdout):
+        return True
+    wt_flag = git("config", "--local", "--no-includes", "--type=bool", "--get", "extensions.worktreeConfig")
+    if wt_flag.returncode == 1 and not wt_flag.stdout and not wt_flag.stderr:
+        return False
+    if wt_flag.returncode != 0:
+        return True
+    wt_val = _rstrip_one_nl(wt_flag.stdout.decode("utf-8", "surrogateescape"))
+    if wt_val == "false":
+        return False
+    if wt_val != "true":
+        return True
+    gdir_p = git("rev-parse", "--path-format=absolute", "--git-dir")
+    if gdir_p.returncode != 0:
+        return True
+    gdir = _rstrip_one_nl(gdir_p.stdout.decode("utf-8", "surrogateescape"))
+    if not gdir or not os.path.isabs(gdir) or name_protected(gdir):
+        return True
+    try:
+        os.lstat(os.path.join(gdir, "config.worktree"))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    wt_cfg = git("config", "--list", "--worktree", "--includes", "-z")
+    if wt_cfg.returncode != 0 or _config_protected(wt_cfg.stdout):
+        return True
+    return False
+
+
+# From scripts/ap-archive:3569-3625 (adds stop at AP_SHELF_ROOT when set)
+def repo_protected(path, cache=None):
+    """Rule P: judge path, realpath, and each repo's common dir up to `/` (or AP_SHELF_ROOT)."""
+    if not isinstance(path, str) or "\x00" in path or not os.path.isabs(path) or not os.path.isdir(path):
+        return True
+    norm_key = os.path.normpath(path)
+    if cache is not None:
+        rcache = cache.setdefault("repos", {})
+        if norm_key in rcache:
+            return rcache[norm_key]
+    stop = _root_prefix()
+    git_env = _git_env()
+    try:
+        written = norm_key
+        real = os.path.realpath(path)
+        commons = []
+        if _single_repo_protected(real, git_env, commons):
+            res = True
+        else:
+            seen = set()
+            queue = [written, real] + commons
+            qi = 0
+            res = False
+            while qi < len(queue) and not res:
+                start = queue[qi]
+                qi += 1
+                for s in (os.path.normpath(start), os.path.realpath(start)):
+                    cur = os.path.dirname(s)
+                    while cur not in seen:
+                        if stop and os.path.normpath(cur) == stop:
+                            break
+                        seen.add(cur)
+                        try:
+                            is_repo = False
+                            try:
+                                os.lstat(os.path.join(cur, ".git"))
+                                is_repo = True
+                            except (FileNotFoundError, NotADirectoryError):
+                                pass
+                            if not is_repo:
+                                found = 0
+                                for name in ("HEAD", "objects", "refs"):
+                                    try:
+                                        os.lstat(os.path.join(cur, name))
+                                        found += 1
+                                    except (FileNotFoundError, NotADirectoryError):
+                                        break
+                                is_repo = found == 3
+                            if is_repo:
+                                found_commons = []
+                                if _single_repo_protected(cur, git_env, found_commons):
+                                    res = True
+                                    break
+                                queue.extend(found_commons)
+                        except OSError:
+                            res = True
+                            break
+                        parent = os.path.dirname(cur)
+                        if parent == cur:
+                            break
+                        cur = parent
+                    if res:
+                        break
+    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
+        res = True
+    if cache is not None:
+        cache.setdefault("repos", {})[norm_key] = res
+    return res
+
+
+# From scripts/ap-archive:3660-3701 (resolves under AP_SHELF_ROOT when set)
+def _cwd_protected(v, cache=None):
+    """True when a session/conversation cwd fails N/P."""
+    if not isinstance(v, str) or "\x00" in v or not os.path.isabs(v):
+        return True
+    try:
+        v.encode("utf-8")
+        if name_protected(v):
+            return True
+        fs_v = _prefixed(v) if _root_prefix() and not v.startswith(_root_prefix() + "/") and v != _root_prefix() else v
+        try:
+            os.lstat(fs_v)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return True
+        else:
+            return (not os.path.isdir(fs_v)) or repo_protected(fs_v, cache=cache)
+        cur = os.path.normpath(fs_v)
+        stop = _root_prefix()
+        tail = []
+        while True:
+            if stop and cur == stop:
+                return False
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return False
+            tail.append(os.path.basename(cur))
+            cur = parent
+            try:
+                os.lstat(cur)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            if not os.path.isdir(cur):
+                return True
+            real_parent = os.path.realpath(cur)
+            if name_protected(real_parent) or name_protected(os.path.join(real_parent, *reversed(tail))):
+                return True
+            return repo_protected(real_parent, cache=cache)
+    except (OSError, ValueError, UnicodeError, RecursionError, subprocess.SubprocessError):
+        return True
+
+
+# From scripts/ap-archive:3704-3708
+def _cwd_protected_cached(path, cache):
+    cwds = cache.setdefault("cwds", {})
+    if path not in cwds:
+        cwds[path] = _cwd_protected(path, cache=cache)
+    return cwds[path]
+
+
+# ---- held-paths.json & protected-worktrees.json (scripts/ap-archive:1708-1768, 2164-2269) ----
+
+# From scripts/ap-archive:1708-1714
+def _valid_held_path(p):
+    if not isinstance(p, str) or "\x00" in p or not p.startswith("/") or p == "/":
+        return False
+    parts = p[1:].split("/")
+    if len(parts) < 2:
+        return False
+    return all(c and c not in (".", "..") for c in parts)
+
+
+# From scripts/ap-archive:1717-1739
+def _resolve_real_for_name(abs_p, cache):
+    if cache is None:
+        return os.path.realpath(abs_p)
+    parent, base = os.path.split(abs_p)
+    if not base or base in (".", "..") or "/./" in abs_p or "/../" in abs_p:
+        return os.path.realpath(abs_p)
+    try:
+        st = os.lstat(abs_p)
+    except FileNotFoundError:
+        is_link = False
+    except OSError:
+        return os.path.realpath(abs_p)
+    else:
+        is_link = stat.S_ISLNK(st.st_mode)
+    if is_link:
+        return os.path.realpath(abs_p)
+    parents = cache.setdefault("parents", {})
+    if parent in parents:
+        parent_real = parents[parent]
+    else:
+        parent_real = os.path.realpath(parent)
+        parents[parent] = parent_real
+    return os.path.join(parent_real, base)
+
+
+# From scripts/ap-archive:1742-1743
+def _claude_project_slug(path):
+    return re.sub(r"[^A-Za-z0-9]", "-", os.path.normpath(path))
+
+
+# From scripts/ap-archive:1746-1750
+def _path_at_or_below(p, target):
+    if not p or not target:
+        return False
+    prefix = target if target.endswith("/") else target + "/"
+    return p == target or p.startswith(prefix)
+
+
+# From scripts/ap-archive:1753-1765 (also compares logical unprefixed paths and optional ancestors)
+def _path_matches_held(path, held, cache, include_ancestors=False):
+    if not isinstance(path, str) or not path:
+        return False
+    abs_p = path if path.startswith("/") else "/" + path
+    cands = _path_variants(abs_p)
+    try:
+        real_p = _resolve_real_for_name(abs_p, cache)
+    except (OSError, ValueError, UnicodeError):
+        real_p = None
+    if real_p:
+        for v in (real_p, _logical_path(real_p)):
+            if v not in cands:
+                cands.append(v)
+    for h, h_real, _ in held:
+        for c in cands:
+            if _path_at_or_below(c, h) or _path_at_or_below(c, h_real):
+                return True
+            if include_ancestors and (_path_at_or_below(h, c) or _path_at_or_below(h_real, c)):
+                return True
+    return False
+
+
+# From scripts/ap-archive:2164-2228 (returns (tuple, ok) instead of raising Stop)
+def load_held_paths():
+    """Read and validate held-paths.json once. Returns `(entries, ok)`."""
+    path = _prefixed(DEFAULT_HELD_PATHS)
+    try:
+        fd, pfd = _open_abs_nofollow(path)
+    except OSError:
+        return (), False
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != os.geteuid()
+            or (stat.S_IMODE(st.st_mode) & 0o022) != 0
+            or st.st_size > HELD_PATHS_MAX_BYTES
+        ):
+            return (), False
+        chunks, total = [], 0
+        while True:
+            b = os.read(fd, HELD_PATHS_MAX_BYTES + 1 - total)
+            if not b:
+                break
+            chunks.append(b)
+            total += len(b)
+            if total > HELD_PATHS_MAX_BYTES:
+                return (), False
+        raw = b"".join(chunks)
+    except OSError:
+        return (), False
+    finally:
+        os.close(fd)
+        os.close(pfd)
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_object_pairs,
+                          parse_constant=_reject_json_constant)
+    except (ValueError, UnicodeError, RecursionError):
+        return (), False
+    if not isinstance(data, dict) or set(data.keys()) != {"schema_version", "held"}:
+        return (), False
+    sv, items = data["schema_version"], data["held"]
+    if type(sv) is not int or sv != 1 or not isinstance(items, list) or len(items) > HELD_PATHS_MAX_ENTRIES:
+        return (), False
+    out = []
+    cache = {"parents": {}}
+    for p in items:
+        if not _valid_held_path(p):
+            return (), False
+        try:
+            os.fsencode(p)
+        except (OSError, ValueError, UnicodeError):
+            return (), False
+        try:
+            real_p = _resolve_real_for_name(_prefixed(p) if _root_prefix() else p, cache)
+        except (OSError, ValueError, UnicodeError):
+            real_p = p
+        try:
+            os.fsencode(real_p)
+        except (OSError, ValueError, UnicodeError):
+            return (), False
+        s_raw = _claude_project_slug(p)
+        s_real = _claude_project_slug(_logical_path(real_p))
+        slugs = (s_raw,) if s_raw == s_real else (s_raw, s_real)
+        out.append((os.path.normpath(p), os.path.normpath(real_p), slugs))
+    return tuple(out), True
+
+
+def load_protected_worktrees():
+    """Read and validate /etc/agent-platform/protected-worktrees.json once. Returns `(paths_tuple, ok)`."""
+    path = _prefixed(DEFAULT_PROTECTED_WORKTREES)
+    try:
+        fd, pfd = _open_abs_nofollow(path)
+    except OSError:
+        return (), False
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != os.geteuid()
+            or (stat.S_IMODE(st.st_mode) & 0o022) != 0
+            or st.st_size > HELD_PATHS_MAX_BYTES
+        ):
+            return (), False
+        raw = _read_fd_all(fd)
+        if len(raw) > HELD_PATHS_MAX_BYTES:
+            return (), False
+    except OSError:
+        return (), False
+    finally:
+        os.close(fd)
+        os.close(pfd)
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_object_pairs,
+                          parse_constant=_reject_json_constant)
+    except (ValueError, UnicodeError, RecursionError):
+        return (), False
+    if not isinstance(data, dict) or not isinstance(data.get("paths"), list):
+        return (), False
+    out = []
+    for p in data["paths"]:
+        if not isinstance(p, str) or "\x00" in p or not os.path.isabs(p):
+            return (), False
+        norm = os.path.normpath(p)
+        out.append(norm)
+        log = _logical_path(norm)
+        if log != norm:
+            out.append(log)
+    return tuple(dict.fromkeys(out)), True
+
+
+def _path_matches_worktrees(path, protected_wts, include_ancestors=False):
+    if not protected_wts:
+        return False
+    cands = _path_variants(path)
+    for pw in protected_wts:
+        for c in cands:
+            if _path_at_or_below(c, pw) or (include_ancestors and _path_at_or_below(pw, c)):
+                return True
+    return False
+
+
+# ---- conversation & session workspace checks (scripts/ap-archive:1806-2160) ----
+
+# From scripts/ap-archive:1806-1842 (adapted to accept absolute paths directly)
+def _session_disk_jsonls(jsonl_path, session_dir):
+    """Absolute paths of all `.jsonl` files in the session (top file plus below `session_dir`); None if unreadable/unsafe."""
+    found = [jsonl_path]
+    seen = {jsonl_path}
+    if not session_dir:
+        return found
+    try:
+        st = os.lstat(session_dir)
+    except FileNotFoundError:
+        return found
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return found
+    stack = [session_dir]
+    while stack:
+        entries = lsdir(stack.pop())
+        if entries is None:
+            return None
+        for e in entries:
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                return None
+            if stat.S_ISDIR(est.st_mode):
+                stack.append(e.path)
+            elif e.name.endswith(".jsonl"):
+                if not stat.S_ISREG(est.st_mode):
+                    return None
+                if e.path not in seen:
+                    seen.add(e.path)
+                    found.append(e.path)
+    return found
+
+
+# From scripts/ap-archive:1918-1977 (also checks _cwd_protected_cached and protected_wts)
+def _scan_cwd_bytes(data, held, protected_wts, cache):
+    """Scan raw `.jsonl` bytes for unescaped `"cwd":` keys.
+    Returns `(protected_or_bad, found_cwd)`."""
+    found_cwd = False
+    seen_cwds = cache.setdefault("cwd_check", {})
+    data_len = len(data)
+    for m in CWD_KEY_RE.finditer(data):
+        bs = 0
+        j = m.start() - 1
+        while j >= 0 and data[j] == 0x5C:
+            bs += 1
+            j -= 1
+        if bs % 2 == 1:
+            continue
+        pos = m.end()
+        if pos >= data_len:
+            return True, found_cwd
+        b0 = data[pos]
+        if b0 == 0x22:  # '"'
+            sm = JSON_STR_RE.match(data, pos)
+            if sm is None:
+                return True, found_cwd
+            raw_val = sm.group(0)
+            cached = seen_cwds.get(raw_val)
+            if cached is None:
+                try:
+                    val = json.loads(raw_val)
+                except (ValueError, UnicodeError, RecursionError):
+                    return True, found_cwd
+                if not isinstance(val, str) or "\x00" in val:
+                    return True, found_cwd
+                try:
+                    os.fsencode(val)
+                except (OSError, ValueError, UnicodeError):
+                    return True, found_cwd
+                is_abs = os.path.isabs(val)
+                matched = is_abs and (
+                    _path_matches_held(val, held, cache)
+                    or _path_matches_worktrees(val, protected_wts)
+                    or _cwd_protected_cached(val, cache)
+                )
+                cached = (matched, is_abs)
+                seen_cwds[raw_val] = cached
+            matched, is_abs = cached
+            if matched:
+                return True, found_cwd
+            if is_abs:
+                found_cwd = True
+        elif b0 == 0x6E:  # 'n' -> null
+            end = pos + 4
+            if not data.startswith(b"null", pos) or (end < data_len and data[end] not in JSON_DELIM_BYTES):
+                return True, found_cwd
+        elif b0 == 0x7B or b0 == 0x5B:  # '{' or '['
+            continue
+        elif b0 == 0x2D or 0x30 <= b0 <= 0x39:  # '-' or '0'-'9' -> number
+            nm = JSON_NUM_RE.match(data, pos)
+            if nm is None:
+                return True, found_cwd
+            end = nm.end()
+            if end < data_len and data[end] not in JSON_DELIM_BYTES:
+                return True, found_cwd
+        else:
+            return True, found_cwd
+    return False, found_cwd
+
+
+# From scripts/ap-archive:1980-2019 (checks held, protected_wts, and _cwd_protected)
+def _session_cwds_protected(jsonl_path, session_dir, held, protected_wts, cache):
+    """True unless every `.jsonl` is a readable regular file, every unescaped `"cwd":` is valid,
+    at least one absolute string `cwd` is found, and none is held or protected."""
+    jsonl_paths = _session_disk_jsonls(jsonl_path, session_dir)
+    if jsonl_paths is None:
+        return True
+    found_cwd = False
+    for path in jsonl_paths:
+        state, info = _open_regular_nofollow_abs(path)
+        if state != "ok":
+            return True
+        fd, _ = info
+        try:
+            data = _read_fd_all(fd)
+        except OSError:
+            return True
+        finally:
+            os.close(fd)
+        bad_or_prot, file_found_cwd = _scan_cwd_bytes(data, held, protected_wts, cache)
+        if bad_or_prot:
+            return True
+        if file_found_cwd:
+            found_cwd = True
+    return not found_cwd
+
+
+# From scripts/ap-archive:2022-2056
+def _extract_proto_file_uris(raw):
+    """Extract length-prefixed `file://` byte strings from a protobuf blob."""
+    out = []
+    had_malformed = False
+    pos = raw.find(FILE_URI_PREFIX)
+    while pos != -1:
+        if pos < 1:
+            had_malformed = True
+            pos = raw.find(FILE_URI_PREFIX, pos + len(FILE_URI_PREFIX))
+            continue
+        last = raw[pos - 1]
+        if last >= 0x80:
+            had_malformed = True
+            pos = raw.find(FILE_URI_PREFIX, pos + len(FILE_URI_PREFIX))
+            continue
+        if pos >= 2 and raw[pos - 2] >= 0x80:
+            if pos >= 3 and raw[pos - 3] >= 0x80:
+                had_malformed = True
+                pos = raw.find(FILE_URI_PREFIX, pos + len(FILE_URI_PREFIX))
+                continue
+            length = (raw[pos - 2] & 0x7f) | (last << 7)
+        else:
+            length = last
+        if length < len(FILE_URI_PREFIX) or pos + length > len(raw):
+            had_malformed = True
+            pos = raw.find(FILE_URI_PREFIX, pos + len(FILE_URI_PREFIX))
+            continue
+        uri_bytes = raw[pos:pos + length]
+        if FILE_URI_BAD_BYTE_RE.search(uri_bytes):
+            had_malformed = True
+            pos = raw.find(FILE_URI_PREFIX, pos + len(FILE_URI_PREFIX))
+            continue
+        out.append(uri_bytes)
+        pos = raw.find(FILE_URI_PREFIX, pos + length)
+    return out, had_malformed
+
+
+# From scripts/ap-archive:2079-2108
+def _agy_db_uris(db_abs):
+    """Return `(paths, had_error)` for `file://` URIs in `trajectory_metadata_blob.data` (opened immutable=1)."""
+    uri = "file:" + urllib.parse.quote(db_abs, safe="/") + "?mode=ro&immutable=1"
+    conn = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+        rows = conn.execute("SELECT data FROM trajectory_metadata_blob").fetchall()
+    except (sqlite3.Error, OSError, ValueError):
+        return [], True
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+    paths = []
+    had_error = False
+    for (data,) in rows:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            return [], True
+        raw_bytes, malformed = _extract_proto_file_uris(bytes(data))
+        if malformed:
+            return [], True
+        for b in raw_bytes:
+            try:
+                u = b.decode("utf-8")
+            except UnicodeError:
+                return [], True
+            p = _decode_file_uri(u)
+            if p is None:
+                return [], True
+            paths.append(p)
+    return paths, had_error
+
+
+# From scripts/ap-archive:2111-2133 (distinguishes 'bad_path' symlink/non-regular vs 'bad_open' wal/stray/missing)
+def _agy_conv_check(cli_root, sid):
+    """Return 'ok', 'absent', 'bad_path', or 'bad_open' for `conversations/<sid>*`."""
+    if not cli_root or not UUID_RE.fullmatch(sid):
+        return "bad_path"
+    sid_low = sid.lower()
+    conv_abs = os.path.join(cli_root, "conversations")
+    db_base = f"{sid_low}.db"
+    allowed = {db_base, db_base + "-wal", db_base + "-shm"}
+    conv_state, conv_fd = _open_dir_nofollow_abs(conv_abs)
+    if conv_state != "ok":
+        return "absent" if conv_state == "absent" else "bad_path"
+    try:
+        try:
+            disk = [n for n in os.listdir(conv_fd) if n.split(".", 1)[0].lower() == sid_low]
+        except OSError:
+            return "bad_path"
+        if not disk:
+            return "absent"
+        if db_base not in disk:
+            return "bad_open"
+        if any(n not in allowed for n in disk):
+            return "bad_open"
+        for n in disk:
+            try:
+                est = os.lstat(n, dir_fd=conv_fd)
+            except OSError:
+                return "bad_path"
+            if not stat.S_ISREG(est.st_mode):
+                return "bad_path"
+            if n == db_base + "-wal" and est.st_size != 0:
+                return "bad_open"
+        try:
+            db_fd = os.open(db_base, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=conv_fd)
+        except OSError:
+            return "bad_path"
+        try:
+            return "ok" if stat.S_ISREG(os.fstat(db_fd).st_mode) else "bad_path"
+        finally:
+            os.close(db_fd)
+    finally:
+        os.close(conv_fd)
+
+
+# From scripts/ap-archive:2136-2160 (also checks _cwd_protected_cached and protected_wts)
+def _agy_session_protected(db_abs, held, protected_wts, cache):
+    """True unless the AGY `.db` yields valid `file://` URIs and none is held or protected."""
+    if not db_abs:
+        return True
+    paths, had_error = _agy_db_uris(db_abs)
+    if had_error or not paths:
+        return True
+    for p in paths:
+        if _path_matches_held(p, held, cache):
+            return True
+        if _path_matches_worktrees(p, protected_wts):
+            return True
+        if _cwd_protected_cached(p, cache):
+            return True
+    return False
+
+
+# ---- /proc scan: open files, mapped files, cwds, active AGY UUIDs (scripts/ap-archive:3146, 4414, 5237) ----
+
+def scan_proc():
+    """Read /proc once. Returns dict with ok, open_inos, cwds, map_paths, active_agy_ids."""
+    base = _prefixed(DEFAULT_PROC)
+    res = {"ok": False, "open_inos": set(), "cwds": set(), "map_paths": set(), "active_agy_ids": set()}
+    try:
+        pids = [n for n in os.listdir(base) if n.isdigit()]
+    except OSError:
+        return res
+    open_inos = res["open_inos"]
+    cwds = res["cwds"]
+    map_paths = res["map_paths"]
+    active_agy = res["active_agy_ids"]
+    for pid in pids:
+        pdir = os.path.join(base, pid)
+        # open_inodes (scripts/ap-archive:3146-3173)
+        try:
+            with os.scandir(os.path.join(pdir, "fd")) as it:
+                fds = list(it)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return res
+        for e in fds:
+            try:
+                st = os.stat(e.path)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                return res
+            open_inos.add((st.st_dev, st.st_ino))
+        # proc_cwds (scripts/ap-archive:4414-4430)
+        try:
+            target = os.readlink(os.path.join(pdir, "cwd"))
+            cwds.add(os.path.normpath(target))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return res
+        # mapped files via map_files (when present) and maps
+        try:
+            with os.scandir(os.path.join(pdir, "map_files")) as it:
+                mfs = list(it)
+        except (FileNotFoundError, ProcessLookupError):
+            mfs = []
+        except OSError:
+            return res
+        for e in mfs:
+            try:
+                st = os.stat(e.path)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                return res
+            open_inos.add((st.st_dev, st.st_ino))
+        try:
+            with open(os.path.join(pdir, "maps"), "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    parts = line.split(None, 5)
+                    if len(parts) == 6:
+                        mp = parts[5].strip()
+                        if mp.endswith(" (deleted)"):
+                            mp = mp[:-10]
+                        if mp.startswith("/"):
+                            map_paths.add(os.path.normpath(mp))
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        except OSError:
+            return res
+        # _active_agy_session_ids (scripts/ap-archive:5237-5272)
+        try:
+            with open(os.path.join(pdir, "cmdline"), "rb") as f:
+                cmd = f.read().decode("utf-8", "replace")
+            for m in UUID_RE.findall(cmd):
+                active_agy.add(m.lower())
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        except OSError:
+            return res
+        for e in fds:
+            try:
+                target = os.readlink(e.path)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                return res
+            if "/.gemini/antigravity-cli/" in target:
+                for m in UUID_RE.findall(target):
+                    active_agy.add(m.lower())
+    res["ok"] = True
+    return res
+
+
+def _any_under(unit_paths, targets):
+    """True when any path in `targets` equals or lies below any variant of `unit_paths`."""
+    if not targets:
+        return False
+    for up in unit_paths:
+        for v in _path_variants(up):
+            prefix = v if v.endswith("/") else v + "/"
+            for t in targets:
+                if t == v or t.startswith(prefix):
+                    return True
+    return False
+
+
+# ---- named references: systemd, cron, settings.json, bin symlinks ----
+
+def scan_named():
+    """Collect absolute path references and symlink targets once. Returns dict with ok, paths, bin_targets, text."""
+    res = {"ok": False, "paths": set(), "bin_targets": set(), "text": ""}
+    texts = []
+    paths = res["paths"]
+    bin_targets = res["bin_targets"]
+
+    def read_text_file(fpath):
+        try:
+            with open(fpath, "rb") as f:
+                data = f.read().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        texts.append(data)
+        for m in _ABS_PATH_RE.findall(data):
+            paths.add(os.path.normpath(m))
+        return True
+
+    def walk_text_dir(dpath):
+        full = _prefixed(dpath)
+        try:
+            os.lstat(full)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        stack = [full]
+        seen_dirs = set()
+        while stack:
+            cur = stack.pop()
+            try:
+                dst = os.stat(cur)
+                did = (dst.st_dev, dst.st_ino)
+                if did in seen_dirs:
+                    continue
+                seen_dirs.add(did)
+                with os.scandir(cur) as it:
+                    entries = list(it)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            for e in entries:
+                try:
+                    est = e.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return False
+                if stat.S_ISLNK(est.st_mode):
+                    try:
+                        tgt = os.readlink(e.path)
+                    except OSError:
+                        continue
+                    if tgt == "/dev/null":
+                        continue
+                    resolved = os.path.normpath(tgt if os.path.isabs(tgt) else os.path.join(cur, tgt))
+                    paths.add(resolved)
+                    continue
+                if stat.S_ISDIR(est.st_mode):
+                    stack.append(e.path)
+                elif stat.S_ISREG(est.st_mode):
+                    if not read_text_file(e.path):
+                        return False
+        return True
+
+    for d in DEFAULT_SYSTEMD_DIRS:
+        if not walk_text_dir(d):
+            return res
+    for f in DEFAULT_CRON_FILES:
+        if not read_text_file(_prefixed(f)):
+            return res
+    for d in DEFAULT_CRON_DIRS:
+        if not walk_text_dir(d):
+            return res
+    if not read_text_file(_prefixed(DEFAULT_CLAUDE_SETTINGS)):
+        return res
+    for d in DEFAULT_BIN_DIRS:
+        full = _prefixed(d)
+        try:
+            with os.scandir(full) as it:
+                entries = list(it)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return res
+        for e in entries:
+            try:
+                if e.is_symlink():
+                    tgt = os.readlink(e.path)
+                    if tgt == "/dev/null":
+                        continue
+                    resolved = os.path.normpath(tgt if os.path.isabs(tgt) else os.path.join(full, tgt))
+                    bin_targets.add(resolved)
+                    try:
+                        bin_targets.add(os.path.realpath(e.path))
+                    except OSError:
+                        pass
+            except OSError:
+                return res
+    res["text"] = "\n".join(texts)
+    res["ok"] = True
+    return res
+
+
+def is_named(unit_paths, named):
+    if not named["ok"]:
+        return True
+    ref_paths = named["paths"]
+    bin_targets = named["bin_targets"]
+    text = named["text"]
+    for up in unit_paths:
+        for v in _path_variants(up):
+            prefix = v if v.endswith("/") else v + "/"
+            for t in bin_targets:
+                if t == v or t.startswith(prefix):
+                    return True
+            for r in ref_paths:
+                if r == v or r.startswith(prefix):
+                    return True
+            if v in text:
+                pat = re.compile(re.escape(v) + r"(?=$|[/\s\"'`,;:\)])")
+                if pat.search(text):
+                    return True
+    return False
+
+
+# ---- store reads: holds, intents, units (scripts/ap-archive:2848-2956, 4305-4412) ----
+
+# From scripts/ap-archive:2848-2866
+def ont(args, body):
+    """One read-only call of `ont` with request on stdin."""
+    env = {k: v for k, v in os.environ.items() if k != "ONT_ROLE"}
+    try:
+        done = subprocess.run(["ont"] + args, input=dumps(body).encode(), stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, env=env, timeout=120)
+        v = json.loads(done.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "unreadable", None
+    if not isinstance(v, dict):
+        return "unreadable", None
+    if v.get("status") == "refused" and isinstance(v.get("code"), str):
+        return "refused", v["code"]
+    if v.get("status") != "ok" or not isinstance(v.get("result"), dict):
+        return "unreadable", None
+    return "ok", v["result"]
+
+
+# From scripts/ap-archive:4305-4316
+def head_field(obj, name):
+    head = obj.get("head")
+    if isinstance(head, dict):
+        fields = head.get("fields")
+    else:
+        obs = [ob for ob in obj.get("observations") or [] if isinstance(ob, dict) and ob.get("revision") == head]
+        fields = obs[0].get("fields") if obs else None
+    if not isinstance(fields, dict):
+        return None
+    v = fields.get(name)
+    return v.get("value") if isinstance(v, dict) and v.get("kind") == "value" else None
+
+
+# From scripts/ap-archive:4319-4337 (returns (list, ok) instead of raising Stop)
+def ont_search_all(object_type):
+    """Every page of `ont search` of `object_type` (limit 1000). Returns `(objects, ok)`."""
+    q, out = {"object_type": object_type, "limit": 1000}, []
+    while True:
+        kind, r = ont(["search"], q)
+        if kind != "ok":
+            return [], False
+        basis = r.get("basis")
+        if not isinstance(basis, dict) or basis.get("qualified") is not True:
+            return [], False
+        objs = r.get("objects")
+        if not isinstance(objs, list):
+            return [], False
+        out.extend(o for o in objs if isinstance(o, dict))
+        c = r.get("continuation")
+        if c is None:
+            break
+        if not isinstance(c, str) or c == q.get("continuation"):
+            return [], False
+        q = dict(q, continuation=c)
+    return out, True
+
+
+# From scripts/ap-archive:4340-4350
+def unit_intent_dir(unit_id, intent_dirs):
+    kind, got = ont(["get"], {"id": unit_id})
+    if kind != "ok":
+        return None
+    objs = got.get("objects")
+    if not isinstance(objs, list) or len(objs) != 1 or not isinstance(objs[0], dict):
+        return None
+    iref = head_field(objs[0], "intent")
+    if isinstance(iref, dict) and isinstance(iref.get("native_key"), str):
+        return intent_dirs.get(iref["native_key"])
+    return None
+
+
+# From scripts/ap-archive:4353-4395 (also collects open units and closed_unit_keys)
+def load_store_state():
+    """Load intents, holds, and units from the store once."""
+    empty = {
+        "ok": False, "excluded_dirs": set(), "effects": [],
+        "unresolved_holds": [], "closed_units": set(), "held_units": set(),
+    }
+    intents, ok = ont_search_all("intent")
+    if not ok:
+        return empty
+    holds, ok = ont_search_all("hold")
+    if not ok:
+        return empty
+    units, ok = ont_search_all("unit")
+    if not ok:
+        return empty
+    excluded_dirs, intent_dirs, effects, unresolved = set(), {}, [], []
+    closed_units, held_units, unit_intent_keys = set(), set(), {}
+    for o in intents:
+        oid = o.get("id")
+        key = oid.get("native_key") if isinstance(oid, dict) else None
+        status = head_field(o, "status")
+        d = head_field(o, "directory")
+        norm = os.path.normpath(d) if isinstance(d, str) and d.strip() else None
+        if isinstance(key, str) and norm:
+            intent_dirs[key] = norm
+            log = _logical_path(norm)
+            if log != norm:
+                excluded_dirs_add = (norm, log)
+            else:
+                excluded_dirs_add = (norm,)
+            if status not in ("met", "retired"):
+                excluded_dirs.update(excluded_dirs_add)
+    for o in units:
+        oid = o.get("id")
+        ukey = oid.get("native_key") if isinstance(oid, dict) else None
+        state = head_field(o, "state")
+        iref = head_field(o, "intent")
+        if isinstance(ukey, str):
+            if state in CLOSED_UNIT_STATES:
+                closed_units.add(ukey)
+            if isinstance(iref, dict) and isinstance(iref.get("native_key"), str):
+                unit_intent_keys[ukey] = iref["native_key"]
+                if state not in CLOSED_UNIT_STATES:
+                    d = intent_dirs.get(iref["native_key"])
+                    if d:
+                        excluded_dirs.add(d)
+                        excluded_dirs.add(_logical_path(d))
+    for o in holds:
+        if head_field(o, "status") != "active":
+            continue
+        oid = o.get("id")
+        hkey = oid.get("native_key") if isinstance(oid, dict) and isinstance(oid.get("native_key"), str) else "unknown"
+        eff = head_field(o, "effect")
+        has_effect = isinstance(eff, str) and bool(eff.strip())
+        if has_effect:
+            effects.append(eff)
+        subj = head_field(o, "subject")
+        if isinstance(subj, dict) and subj.get("object_type") == "intent":
+            d = intent_dirs.get(subj.get("native_key"))
+            if d:
+                excluded_dirs.add(d)
+                excluded_dirs.add(_logical_path(d))
+            else:
+                unresolved.append(hkey)
+        elif isinstance(subj, dict) and subj.get("object_type") == "unit":
+            uk = subj.get("native_key")
+            if isinstance(uk, str):
+                held_units.add(uk)
+            d = intent_dirs.get(unit_intent_keys.get(uk)) if isinstance(uk, str) else None
+            if not d:
+                d = unit_intent_dir(subj, intent_dirs)
+            if d:
+                excluded_dirs.add(d)
+                excluded_dirs.add(_logical_path(d))
+            else:
+                unresolved.append(hkey)
+        elif subj is None or (isinstance(subj, dict) and subj.get("object_type") == "host"):
+            if not has_effect:
+                unresolved.append(hkey)
+        else:
+            unresolved.append(hkey)
+    return {
+        "ok": True, "excluded_dirs": excluded_dirs, "effects": effects,
+        "unresolved_holds": sorted(unresolved), "closed_units": closed_units, "held_units": held_units,
+    }
+
+
+# From scripts/ap-archive:4398-4404
+def dir_conflicts(path, excluded_dirs):
+    """True when `path` equals, is above, or is below any directory in `excluded_dirs`."""
+    for p in _path_variants(path):
+        for e in excluded_dirs:
+            if p == e or p.startswith(e + "/") or e.startswith(p + "/"):
+                return True
+    return False
+
+
+# From scripts/ap-archive:4407-4411
+def effect_matches(name, path, effects):
+    """True when an active hold's effect text names this unit."""
+    pat = re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(name) + r"(?![A-Za-z0-9_.-])")
+    variants = _path_variants(path)
+    return any(any(v in eff for v in variants) or pat.search(eff) for eff in effects)
+
+
+def store_blocks(unit, store):
+    if not store["ok"]:
+        return True
+    if store["unresolved_holds"]:
+        return True
+    if unit.get("unit_key") and unit["unit_key"] in store["held_units"]:
+        return True
+    for p in unit["paths"]:
+        if dir_conflicts(p, store["excluded_dirs"]):
+            return True
+        name = os.path.basename(os.path.normpath(p))
+        if name and effect_matches(name, p, store["effects"]):
+            return True
+    return False
+
+
+# ---- git safety (gate 7, extended from scripts/ap-archive:4433-4469) ----
+
+def git_repo_safe(repo_dir, git_env):
+    """True when repo is clean, non-detached, no stash, all commits on a remote, and no linked worktree."""
+    git_entry = os.path.join(repo_dir, ".git")
+    is_bare = False
+    try:
+        gst = os.lstat(git_entry)
+    except FileNotFoundError:
+        is_bare = True
+    except OSError:
+        return False
+    else:
+        if stat.S_ISLNK(gst.st_mode) or stat.S_ISREG(gst.st_mode):
+            return False
+        if not stat.S_ISDIR(gst.st_mode):
+            return False
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", repo_dir, "-c", "core.fsmonitor=false", *args],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=git_env, timeout=30,
+        )
+
+    try:
+        if is_bare:
+            bp = git("rev-parse", "--is-bare-repository")
+            if bp.returncode != 0 or bp.stdout.strip() != b"true":
+                return False
+            wl = git("worktree", "list", "--porcelain")
+            if wl.returncode != 0:
+                return False
+            wt_count = sum(1 for ln in wl.stdout.splitlines() if ln.startswith(b"worktree "))
+            if wt_count > 1:
+                return False
+        else:
+            gd = git("rev-parse", "--path-format=absolute", "--git-dir")
+            cd = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+            if gd.returncode != 0 or cd.returncode != 0:
+                return False
+            gdir = _rstrip_one_nl(gd.stdout.decode("utf-8", "surrogateescape"))
+            cdir = _rstrip_one_nl(cd.stdout.decode("utf-8", "surrogateescape"))
+            if not gdir or not cdir or os.path.realpath(gdir) != os.path.realpath(cdir):
+                return False
+            wl = git("worktree", "list", "--porcelain")
+            if wl.returncode != 0:
+                return False
+            wt_count = sum(1 for ln in wl.stdout.splitlines() if ln.startswith(b"worktree "))
+            if wt_count != 1:
+                return False
+            st = git("status", "--porcelain", "--untracked-files=normal")
+            if st.returncode != 0 or st.stdout.strip():
+                return False
+            br = git("symbolic-ref", "-q", "HEAD")
+            if br.returncode != 0 or not br.stdout.strip():
+                return False
+        sh = git("stash", "list")
+        if sh.returncode != 0 or sh.stdout.strip():
+            return False
+        un = git("rev-list", "--count", "--all", "--not", "--remotes")
+        if un.returncode != 0 or un.stdout.strip() != b"0":
+            return False
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+# ---- keyfile check (gate 8) ----
+
+def is_keyfile(name):
+    low = name.lower()
+    if low == ".env" or low.startswith(".env."):
+        return True
+    if low.endswith((".pem", ".key", ".p12", ".secret")):
+        return True
+    if low in ("id_rsa", "id_ed25519", "token.json", "rclone.conf"):
+        return True
+    return low.startswith("credentials")
+
+
+# ---- lock helpers (scripts/ap-archive:4709-4726, 4786-4817) ----
+
+# From scripts/ap-archive:4709-4726
+def _lock_file_busy(lock_path):
+    if not os.path.exists(lock_path) or os.path.islink(lock_path):
+        return False
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+# From scripts/ap-archive:4786-4817
+def _lock_file_busy_readonly(lock_path, fail_on_nonregular=False):
+    try:
+        lst = os.lstat(lock_path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        return fail_on_nonregular
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return fail_on_nonregular
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+# ---- unit discovery ----
+
+def _has_homes_component(path):
+    return "homes" in _logical_path(path).split("/")
+
+
+def discover_helium():
+    """AGY conversations under /root/.agy-accounts/<a>/.gemini/antigravity-cli and /root/.gemini/antigravity-cli."""
+    # Adapted from scripts/ap-archive:5275-5321 (adds /root/.gemini/antigravity-cli; keeps all UUIDs for gate reporting)
+    cli_roots = []
+    accts_root = _prefixed(DEFAULT_AGY_ACCOUNTS)
+    for acct in lsdir(accts_root) or []:
+        if acct.is_dir(follow_symlinks=False):
+            cli_roots.append(os.path.join(acct.path, ".gemini", "antigravity-cli"))
+    cli_roots.append(_prefixed(DEFAULT_AGY_GEMINI))
+    units = []
+    for cli_root in cli_roots:
+        groups = {}
+        for sub in ("brain", "conversations"):
+            sub_dir = os.path.join(cli_root, sub)
+            for e in lsdir(sub_dir) or []:
+                sid = e.name.split(".", 1)[0]
+                if not UUID_RE.fullmatch(sid):
+                    continue
+                groups.setdefault(sid.lower(), []).append(e.path)
+        for sid_low, paths in sorted(groups.items()):
+            db_cand = os.path.join(cli_root, "conversations", f"{sid_low}.db")
+            db_abs = db_cand if any(p == db_cand for p in paths) else None
+            units.append({
+                "kind": "helium",
+                "root": cli_root,
+                "paths": sorted(paths),
+                "cli_root": cli_root,
+                "sid": sid_low,
+                "db_abs": db_abs,
+            })
+    return units
+
+
+def discover_claude():
+    """Claude sessions under /root/.claude/projects and Codex sessions under /root/.codex/sessions (never homes)."""
+    units = []
+    proj_root = _prefixed(DEFAULT_CLAUDE_PROJECTS)
+    for proj in lsdir(proj_root) or []:
+        if proj.name == "homes":
+            continue
+        if not proj.is_dir(follow_symlinks=False):
+            continue
+        for e in lsdir(proj.path) or []:
+            if e.name == "homes" or not e.name.endswith(".jsonl") or len(e.name) <= len(".jsonl"):
+                continue
+            if _has_homes_component(e.path):
+                continue
+            base = e.name[:-len(".jsonl")]
+            dir_path = os.path.join(proj.path, base)
+            paths = [e.path]
+            try:
+                os.lstat(dir_path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                paths.append(dir_path)
+            else:
+                paths.append(dir_path)
+            units.append({
+                "kind": "claude",
+                "root": proj_root,
+                "paths": sorted(paths),
+                "jsonl_path": e.path,
+                "session_dir": dir_path if len(paths) == 2 else None,
+            })
+    codex_root = _prefixed(DEFAULT_CODEX_SESSIONS)
+    if lsdir(codex_root) is not None:
+        stack = [codex_root]
+        while stack:
+            cur = stack.pop()
+            for e in lsdir(cur) or []:
+                if e.name == "homes":
+                    continue
+                if _has_homes_component(e.path):
+                    continue
+                try:
+                    est = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(est.st_mode):
+                    stack.append(e.path)
+                elif (stat.S_ISREG(est.st_mode) or stat.S_ISLNK(est.st_mode)) and e.name.endswith(".jsonl"):
+                    units.append({
+                        "kind": "claude",
+                        "root": codex_root,
+                        "paths": [e.path],
+                        "jsonl_path": e.path,
+                        "session_dir": None,
+                    })
+    units.sort(key=lambda u: u["paths"][0])
+    return units
+
+
+def _runs_excluded(name):
+    return name == "cases" or name == "host-cases.json" or "gate-mol" in name
+
+
+def discover_runs(store):
+    """evals/intake/*, closed units/* (never _base), reviews/* (never kept), corpus-releases/* (never current/previous)."""
+    units = []
+    # evals/intake
+    intake = _prefixed(DEFAULT_EVALS_INTAKE)
+    for e in lsdir(intake) or []:
+        if _runs_excluded(e.name):
+            continue
+        try:
+            est = e.stat(follow_symlinks=False)
+        except OSError:
+            est = None
+        if est is not None and (stat.S_ISDIR(est.st_mode) or stat.S_ISLNK(est.st_mode)):
+            units.append({"kind": "runs", "root": intake, "paths": [e.path]})
+    # units (from scripts/ap-archive:4682-4706)
+    units_root = _prefixed(DEFAULT_UNITS)
+    for e in lsdir(units_root) or []:
+        if e.name == "_base" or _runs_excluded(e.name):
+            continue
+        if store["ok"] and e.name not in store["closed_units"]:
+            continue
+        try:
+            est = e.stat(follow_symlinks=False)
+        except OSError:
+            est = None
+        if est is not None and (stat.S_ISDIR(est.st_mode) or stat.S_ISLNK(est.st_mode)):
+            units.append({"kind": "runs", "root": units_root, "paths": [e.path], "unit_key": e.name})
+    # reviews
+    reviews = _prefixed(DEFAULT_REVIEWS)
+    for e in lsdir(reviews) or []:
+        if e.name == "kept" or _runs_excluded(e.name):
+            continue
+        try:
+            est = e.stat(follow_symlinks=False)
+        except OSError:
+            est = None
+        if est is not None and (stat.S_ISDIR(est.st_mode) or stat.S_ISLNK(est.st_mode)):
+            units.append({"kind": "runs", "root": reviews, "paths": [e.path]})
+    # corpus-releases (from scripts/ap-archive:4729-4765)
+    corpus = _prefixed(DEFAULT_CORPUS_RELEASES)
+    if lsdir(corpus) is not None:
+        busy = any(_lock_file_busy(os.path.join(corpus, n)) for n in (".build.lock", ".current.lock"))
+        keep, current_ok = set(), False
+        try:
+            with open(os.path.join(corpus, "current.json"), "rb") as f:
+                cur = json.loads(f.read().decode("utf-8"))
+            if isinstance(cur, dict) and isinstance(cur.get("release_id"), str) and cur["release_id"].strip():
+                keep.add(cur["release_id"].strip())
+                prev = cur.get("previous")
+                if isinstance(prev, str) and prev.strip():
+                    keep.add(prev.strip())
+                current_ok = True
+        except (OSError, ValueError):
+            current_ok = False
+        for e in lsdir(corpus) or []:
+            if e.name.startswith(".") or e.name in keep or _runs_excluded(e.name):
+                continue
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                est = None
+            if est is not None and (stat.S_ISDIR(est.st_mode) or stat.S_ISLNK(est.st_mode)):
+                u = {"kind": "runs", "root": corpus, "paths": [e.path]}
+                if busy:
+                    u["force_open"] = True
+                if not current_ok:
+                    u["force_protected"] = True
+                units.append(u)
+    units.sort(key=lambda u: u["paths"][0])
+    return units
+
+
+def discover_work():
+    """Each directory under /root/workspace/work and /root/workspace/archive."""
+    units = []
+    for raw_root in (DEFAULT_WORK, DEFAULT_ARCHIVE_ROOT):
+        root = _prefixed(raw_root)
+        for e in lsdir(root) or []:
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                est = None
+            if est is not None and (stat.S_ISDIR(est.st_mode) or stat.S_ISLNK(est.st_mode)):
+                units.append({"kind": "work", "root": root, "paths": [e.path]})
+    units.sort(key=lambda u: u["paths"][0])
+    return units
+
+
+def discover_dumps(now_ns):
+    """ap-pg-YYYYMMDDTHHMMSSZ.dump excluding the newest three and those of the last day."""
+    # Adapted from scripts/ap-archive:4830-4853 (keeps newest 3 instead of 2; excludes last 1 day)
+    root = _prefixed(DEFAULT_PG_DUMPS)
+    entries = lsdir(root)
+    if entries is None:
+        return []
+    busy = _lock_file_busy_readonly(os.path.join(root, DUMP_DAILY_LOCK), fail_on_nonregular=True)
+    last_day_ns = now_ns - DAY_NS
+    candidates = []
+    for e in entries:
+        if not PG_DUMP_RE.match(e.name):
+            continue
+        try:
+            est = e.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(est.st_mode) or stat.S_ISLNK(est.st_mode):
+            candidates.append((est.st_mtime_ns, e.name, e.path))
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    units = []
+    for mtime_ns, _, path in candidates[PG_DUMPS_KEEP_NEWEST:]:
+        if mtime_ns >= last_day_ns:
+            continue
+        u = {"kind": "dumps", "root": root, "paths": [path]}
+        if busy:
+            u["force_open"] = True
+        units.append(u)
+    units.sort(key=lambda u: u["paths"][0])
+    return units
+
+
+def discover_row(kind, store, now_ns):
+    if kind == "helium":
+        return discover_helium()
+    if kind == "claude":
+        return discover_claude()
+    if kind == "runs":
+        return discover_runs(store)
+    if kind == "work":
+        return discover_work()
+    if kind == "dumps":
+        return discover_dumps(now_ns)
+    return []
+
+
+# ---- single-pass walk & gate ----
+
+def _part_strictly_below_root(part_path, root_path):
+    """True when part_path has no symlink parent below root, is not a symlink, and realpath is strictly below real root."""
+    try:
+        root_real = os.path.realpath(root_path)
+        root_norm = os.path.normpath(root_path)
+        part_norm = os.path.normpath(part_path)
+        if not part_norm.startswith(root_norm + "/"):
+            return False
+        rel = os.path.relpath(part_norm, root_norm)
+        parts = rel.split("/")
+        if any(c in ("", ".", "..") for c in parts):
+            return False
+        cur = root_norm
+        for c in parts:
+            cur = os.path.join(cur, c)
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode):
+                return False
+        part_real = os.path.realpath(part_path)
+        return part_real.startswith(root_real + "/")
+    except OSError:
+        return False
+
+
+def _inspect_unit(unit, open_inos):
+    """Single walk over all parts of a unit: stats, timestamps, open inodes, protected names, repos, keyfiles."""
+    info = {
+        "bytes": 0,
+        "files": 0,
+        "newest_ns": None,
+        "path_bad": False,
+        "is_open": False,
+        "name_prot": False,
+        "has_keyfile": False,
+        "repos": [],
+    }
+    root = unit["root"]
+    try:
+        root_dev = os.lstat(root).st_dev
+    except OSError:
+        info["path_bad"] = True
+        return info
+
+    def note_ts(st):
+        ts = st.st_mtime_ns if st.st_mtime_ns >= st.st_ctime_ns else st.st_ctime_ns
+        if info["newest_ns"] is None or ts > info["newest_ns"]:
+            info["newest_ns"] = ts
+
+    def note_name(p):
+        if not info["name_prot"] and _PROTECTED_RE.search(_logical_path(p)):
+            info["name_prot"] = True
+
+    def check_private(p):
+        if info["name_prot"]:
+            return
+        priv = _prefixed(DEFAULT_PRIVATE)
+        pn = os.path.normpath(priv)
+        for cand in (os.path.normpath(p), _logical_path(p)):
+            for target in (pn, DEFAULT_PRIVATE):
+                if cand == target or cand.startswith(target + "/"):
+                    info["name_prot"] = True
+                    return
+
+    for part in unit["paths"]:
+        if not _part_strictly_below_root(part, root):
+            info["path_bad"] = True
+        note_name(part)
+        check_private(part)
+        try:
+            pst = os.lstat(part)
+        except OSError:
+            info["path_bad"] = True
+            continue
+        note_ts(pst)
+        if pst.st_dev != root_dev:
+            info["path_bad"] = True
+        if (pst.st_dev, pst.st_ino) in open_inos:
+            info["is_open"] = True
+        if stat.S_ISLNK(pst.st_mode):
+            info["path_bad"] = True
+            continue
+        if stat.S_ISREG(pst.st_mode):
+            info["files"] += 1
+            info["bytes"] += pst.st_size
+            if is_keyfile(os.path.basename(part)):
+                info["has_keyfile"] = True
+            continue
+        if not stat.S_ISDIR(pst.st_mode):
+            info["path_bad"] = True
+            continue
+        stack = [(part, False)]
+        while stack:
+            cur, in_git = stack.pop()
+            entries = lsdir(cur)
+            if entries is None:
+                info["path_bad"] = True
+                continue
+            names = None if in_git else set()
+            for e in entries:
+                if names is not None:
+                    names.add(e.name)
+                note_name(e.path)
+                try:
+                    est = e.stat(follow_symlinks=False)
+                except OSError:
+                    info["path_bad"] = True
+                    continue
+                note_ts(est)
+                if est.st_dev != root_dev:
+                    info["path_bad"] = True
+                if (est.st_dev, est.st_ino) in open_inos:
+                    info["is_open"] = True
+                if stat.S_ISLNK(est.st_mode):
+                    if is_keyfile(e.name):
+                        info["has_keyfile"] = True
+                    continue
+                if stat.S_ISDIR(est.st_mode):
+                    stack.append((e.path, in_git or e.name == ".git"))
+                elif stat.S_ISREG(est.st_mode):
+                    info["files"] += 1
+                    info["bytes"] += est.st_size
+                    if is_keyfile(e.name):
+                        info["has_keyfile"] = True
+                else:
+                    info["path_bad"] = True
+            if names is not None and (".git" in names or {"HEAD", "objects", "refs"}.issubset(names)):
+                info["repos"].append(cur)
+    return info
+
+
+def evaluate_unit(row, unit, ctx, now_ns):
+    """Apply the 8 gate rules in order; returns the JSONL output dict for this unit."""
+    proc = ctx["proc"]
+    info = _inspect_unit(unit, proc["open_inos"] if proc["ok"] else set())
+    cutoff_ns = now_ns - row["idle_days"] * DAY_NS
+    newest_ns = info["newest_ns"]
+    newest_str = (
+        datetime.datetime.fromtimestamp(newest_ns / 1e9, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if newest_ns is not None else None
+    )
+
+    conv_state = None
+    if unit["kind"] == "helium":
+        conv_state = _agy_conv_check(unit["cli_root"], unit["sid"])
+
+    def verdict(reason):
+        return {
+            "row": row["name"],
+            "paths": unit["paths"],
+            "bytes": info["bytes"],
+            "files": info["files"],
+            "newest": newest_str,
+            "go": reason == "ok",
+            "reason": reason,
+        }
+
+    # 1. path
+    if info["path_bad"] or conv_state == "bad_path":
+        return verdict("path")
+    # 2. used
+    if newest_ns is None or newest_ns >= cutoff_ns:
+        return verdict("used")
+    # 3. open / proc
+    if not proc["ok"]:
+        return verdict("proc")
+    if (
+        info["is_open"]
+        or unit.get("force_open")
+        or conv_state == "bad_open"
+        or _any_under(unit["paths"], proc["cwds"])
+        or _any_under(unit["paths"], proc["map_paths"])
+        or (unit["kind"] == "helium" and unit["sid"] in proc["active_agy_ids"])
+    ):
+        return verdict("open")
+    # 4. named
+    if is_named(unit["paths"], ctx["named"]):
+        return verdict("named")
+    # 5. protected
+    if (
+        unit.get("force_protected")
+        or info["name_prot"]
+        or not ctx["held_ok"]
+        or not ctx["wt_ok"]
+        or any(name_protected(p) for p in unit["paths"])
+    ):
+        return verdict("protected")
+    cache = ctx["cache"]
+    held = ctx["held"]
+    pwts = ctx["protected_wts"]
+    for p in unit["paths"]:
+        if _path_matches_held(p, held, cache, include_ancestors=True):
+            return verdict("protected")
+        if _path_matches_worktrees(p, pwts, include_ancestors=True):
+            return verdict("protected")
+    if unit["kind"] == "claude":
+        proj = os.path.basename(os.path.dirname(unit["jsonl_path"]))
+        if proj and os.path.dirname(unit["jsonl_path"]).endswith("/projects/" + proj):
+            for _, _, slugs in held:
+                if any(proj == slug or proj.startswith(slug + "-") for slug in slugs):
+                    return verdict("protected")
+        if _session_cwds_protected(unit["jsonl_path"], unit["session_dir"], held, pwts, cache):
+            return verdict("protected")
+    elif unit["kind"] == "helium":
+        if conv_state != "ok" or _agy_session_protected(unit["db_abs"], held, pwts, cache):
+            return verdict("protected")
+    for repo_dir in info["repos"]:
+        if repo_protected(repo_dir, cache=cache):
+            return verdict("protected")
+    # 6. store
+    if store_blocks(unit, ctx["store"]):
+        return verdict("store")
+    # 7. git
+    git_env = _git_env()
+    for repo_dir in info["repos"]:
+        if not git_repo_safe(repo_dir, git_env):
+            return verdict("git")
+    # 8. keyfile
+    if info["has_keyfile"]:
+        return verdict("keyfile")
+    return verdict("ok")
+
+
+def run_plan(rows, row_filter=None, now_ns=None):
+    if now_ns is None:
+        now_ns = time.time_ns()
+    if row_filter is not None:
+        selected = [r for r in rows if r["name"] == row_filter]
+        if not selected:
+            raise ValueError(f"unknown row: {row_filter}")
+    else:
+        selected = list(rows)
+    held, held_ok = load_held_paths()
+    pwts, wt_ok = load_protected_worktrees()
+    ctx = {
+        "proc": scan_proc(),
+        "named": scan_named(),
+        "held": held,
+        "held_ok": held_ok,
+        "protected_wts": pwts,
+        "wt_ok": wt_ok,
+        "store": load_store_state(),
+        "cache": {"parents": {}, "cwds": {}, "repos": {}, "cwd_check": {}},
+    }
+    results = []
+    for row in selected:
+        units = discover_row(row["units"], ctx["store"], now_ns)
+        for u in units:
+            results.append(evaluate_unit(row, u, ctx, now_ns))
+    return selected, results
+
+
+def format_text(selected_rows, results):
+    lines = []
+    by_row = {r["name"]: [] for r in selected_rows}
+    for item in results:
+        by_row[item["row"]].append(item)
+    for row in selected_rows:
+        items = by_row[row["name"]]
+        gos = [x for x in items if x["go"]]
+        stays = [x for x in items if not x["go"]]
+        go_bytes = sum(x["bytes"] for x in gos)
+        stay_bytes = sum(x["bytes"] for x in stays)
+        lines.append(
+            f"{row['name']}: go {len(gos)} units ({go_bytes} bytes), stay {len(stays)} units ({stay_bytes} bytes)"
+        )
+        for label, group in (("go", gos), ("stay", stays)):
+            top = sorted(group, key=lambda x: (-x["bytes"], x["paths"][0]))[:10]
+            if top:
+                lines.append(f"  {label} (top {len(top)}):")
+                for x in top:
+                    extra = f" (+{len(x['paths']) - 1})" if len(x["paths"]) > 1 else ""
+                    newest = x["newest"] or "-"
+                    lines.append(f"    {x['bytes']}B {x['files']}f {newest} {x['reason']} {x['paths'][0]}{extra}")
+    return "\n".join(lines)
+
+
+def parse_args(argv):
+    if not argv or argv[0] != "plan":
+        return None
+    row_filter = None
+    as_json = False
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--json" and not as_json:
+            as_json = True
+            i += 1
+        elif a == "--row" and row_filter is None and i + 1 < len(argv):
+            row_filter = argv[i + 1]
+            i += 2
+        else:
+            return None
+    return row_filter, as_json
+
+
+def main(argv=None):
+    parsed = parse_args(sys.argv[1:] if argv is None else argv)
+    if parsed is None:
+        sys.stderr.write("usage: ap-shelf plan [--row NAME] [--json]\n")
+        return 2
+    row_filter, as_json = parsed
+    try:
+        rows = load_table()
+        selected_rows, results = run_plan(rows, row_filter=row_filter)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"ap-shelf: {exc}\n")
+        return 2
+    if as_json:
+        for item in results:
+            sys.stdout.write(dumps(item) + "\n")
+    else:
+        text = format_text(selected_rows, results)
+        if text:
+            sys.stdout.write(text + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

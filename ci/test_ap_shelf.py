@@ -1,0 +1,497 @@
+"""Tests for scripts/ap-shelf (first part: plan).
+
+Synthetic filesystem tree only; no real session contents, names, or paths.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[1]
+SCRIPT = REPO / "scripts" / "ap-shelf"
+TABLE = REPO / "scripts" / "ap-shelf.json"
+
+DAY_S = 86400
+DAY_NS = DAY_S * 1_000_000_000
+
+
+def _load_shelf():
+    loader = importlib.machinery.SourceFileLoader("ap_shelf_mod", str(SCRIPT))
+    spec = importlib.util.spec_from_loader("ap_shelf_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _make_fake_ont(bin_dir, intents=None, holds=None, units=None, fail=False):
+    """Write a synthetic `ont` executable returning canned search/get JSON."""
+    payload = {
+        "intents": intents or [],
+        "holds": holds or [],
+        "units": units or [],
+        "fail": fail,
+    }
+    data_path = bin_dir / "ont-data.json"
+    data_path.write_text(json.dumps(payload), encoding="utf-8")
+    ont_path = bin_dir / "ont"
+    ont_path.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+data = json.load(open({str(data_path)!r}))
+if data["fail"]:
+    print(json.dumps({{"status": "refused", "code": "store_down"}}))
+    sys.exit(0)
+req = json.loads(sys.stdin.read() or "{{}}")
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "search":
+    ot = req.get("object_type")
+    key = {{"intent": "intents", "hold": "holds", "unit": "units"}}.get(ot)
+    objs = data.get(key, []) if key else []
+    print(json.dumps({{"status": "ok", "result": {{"basis": {{"qualified": True}}, "objects": objs, "continuation": None}}}}))
+elif cmd == "get":
+    uid = req.get("id", {{}}).get("native_key")
+    objs = [u for u in data.get("units", []) if u.get("id", {{}}).get("native_key") == uid]
+    print(json.dumps({{"status": "ok", "result": {{"objects": objs}}}}))
+else:
+    print(json.dumps({{"status": "refused", "code": "bad_cmd"}}))
+""",
+        encoding="utf-8",
+    )
+    os.chmod(ont_path, 0o755)
+
+
+def _obj(otype, key, fields):
+    return {
+        "id": {"object_type": otype, "native_key": key},
+        "head": {"fields": {k: {"kind": "value", "value": v} for k, v in fields.items()}},
+    }
+
+
+def _make_git_repo(repo_dir, remote_url="https://example.invalid/org/clean-repo.git",
+                   dirty=False, stash=False, unpushed=False, linked_wt=None, bare_parent=None):
+    """Create a synthetic git repository with an optional remote bare repo."""
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.update({
+        "GIT_AUTHOR_NAME": "Tester",
+        "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "Tester",
+        "GIT_COMMITTER_EMAIL": "t@example.invalid",
+        "LC_ALL": "C",
+    })
+    if bare_parent is None:
+        bare_dir = repo_dir.parent / (repo_dir.name + ".remote.git")
+    else:
+        bare_dir = bare_parent
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_dir)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    subprocess.run(["git", "init", "-b", "main", str(repo_dir)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    subprocess.run(["git", "-C", str(repo_dir), "remote", "add", "origin", str(bare_dir)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    (repo_dir / "README.txt").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo_dir), "add", "README.txt"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "init"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    subprocess.run(["git", "-C", str(repo_dir), "push", "-u", "origin", "main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    if remote_url != str(bare_dir):
+        subprocess.run(["git", "-C", str(repo_dir), "remote", "set-url", "origin", remote_url], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    if unpushed:
+        (repo_dir / "extra.txt").write_text("local only\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo_dir), "add", "extra.txt"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "unpushed"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    if stash:
+        (repo_dir / "README.txt").write_text("stashed change\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo_dir), "stash", "push", "-m", "wip"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    if dirty:
+        (repo_dir / "dirty.txt").write_text("untracked\n", encoding="utf-8")
+    if linked_wt is not None:
+        subprocess.run(["git", "-C", str(repo_dir), "worktree", "add", "-b", "wt-branch", str(linked_wt)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+
+
+def _make_agy_db(db_path, workspace_uri):
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    uri_bytes = workspace_uri.encode("utf-8")
+    blob = bytes([len(uri_bytes)]) + uri_bytes
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("CREATE TABLE trajectory_metadata_blob (data BLOB)")
+        conn.execute("INSERT INTO trajectory_metadata_blob (data) VALUES (?)", (blob,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _snapshot_tree(root):
+    snap = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        for name in [None] + sorted(dirnames) + sorted(filenames):
+            p = dirpath if name is None else os.path.join(dirpath, name)
+            st = os.lstat(p)
+            rel = os.path.relpath(p, root)
+            snap[rel] = (st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return snap
+
+
+class TestApShelfPlan(unittest.TestCase):
+    def setUp(self):
+        self.shelf = _load_shelf()
+        self.tmp = Path(tempfile.mkdtemp(prefix="ap-shelf-test-"))
+        self.root = self.tmp / "root"
+        self.bin_dir = self.tmp / "bin"
+        self.bin_dir.mkdir(parents=True)
+        # Standard host layout under AP_SHELF_ROOT
+        for rel in (
+            "proc",
+            "etc/systemd/system",
+            "etc/cron.d",
+            "etc/agent-platform",
+            "usr/local/bin",
+            "root/.local/bin",
+            "root/.claude/projects",
+            "root/.codex/sessions",
+            "root/.agy-accounts",
+            "root/.gemini/antigravity-cli",
+            "root/workspace/work",
+            "root/workspace/archive",
+            "var/lib/agent-platform/archive",
+            "var/lib/agent-platform/evals/intake",
+            "var/lib/agent-platform/units",
+            "var/lib/agent-platform/reviews",
+            "var/lib/agent-platform/corpus-releases",
+            "var/lib/agent-platform/pg/dumps",
+        ):
+            (self.root / rel).mkdir(parents=True, exist_ok=True)
+        held_file = self.root / "var/lib/agent-platform/archive/held-paths.json"
+        held_file.write_text(json.dumps({"schema_version": 1, "held": []}), encoding="utf-8")
+        os.chmod(held_file, 0o644)
+        wt_file = self.root / "etc/agent-platform/protected-worktrees.json"
+        wt_file.write_text(json.dumps({"paths": []}), encoding="utf-8")
+        os.chmod(wt_file, 0o644)
+        _make_fake_ont(self.bin_dir)
+        self.old_env = os.environ.copy()
+        os.environ["AP_SHELF_ROOT"] = str(self.root)
+        os.environ["PATH"] = f"{self.bin_dir}:{self.old_env.get('PATH', '')}"
+        # Advance synthetic clock 30 days past creation so fresh synthetic dirs count as old
+        self.future_now_ns = time.time_ns() + 30 * DAY_NS
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.old_env)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _plan(self, row=None, now_ns=None):
+        rows = self.shelf.load_table(str(TABLE))
+        _, results = self.shelf.run_plan(rows, row_filter=row, now_ns=self.future_now_ns if now_ns is None else now_ns)
+        return results
+
+    def _by_name(self, results, name):
+        matches = [r for r in results if any(os.path.basename(p) == name for p in r["paths"])]
+        self.assertEqual(len(matches), 1, f"expected 1 match for {name}, got {matches}")
+        return matches[0]
+
+    def _make_work(self, name):
+        d = self.root / "root/workspace/work" / name
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / "notes.txt"
+        f.write_text("clean data\n", encoding="utf-8")
+        return d, f
+
+    # spec: specs/ap/shelf.md#R1
+    def test_table_shape(self):
+        rows = self.shelf.load_table(str(TABLE))
+        self.assertEqual(
+            [(r["name"], r["units"], r["idle_days"]) for r in rows],
+            [("helium", "helium", 1), ("claude", "claude", 3), ("runs", "runs", 7), ("work", "work", 7), ("dumps", "dumps", 2)],
+        )
+
+    # spec: specs/ap/shelf.md#R3
+    def test_gate1_path_symlink_and_clean(self):
+        real_d, _ = self._make_work("real-dir")
+        link_d = self.root / "root/workspace/work/link-dir"
+        os.symlink(str(real_d), str(link_d))
+        res = self._plan(row="work")
+        self.assertFalse(self._by_name(res, "link-dir")["go"])
+        self.assertEqual(self._by_name(res, "link-dir")["reason"], "path")
+        # Remove the symlink; the clean real directory goes.
+        link_d.unlink()
+        res = self._plan(row="work")
+        self.assertTrue(self._by_name(res, "real-dir")["go"])
+        self.assertEqual(self._by_name(res, "real-dir")["reason"], "ok")
+
+    # spec: specs/ap/shelf.md#R4
+    def test_gate2_used_recent_and_old(self):
+        d, f = self._make_work("fresh-unit")
+        # With real current time, both mtime and ctime are fresh -> "used".
+        res_now = self._plan(row="work", now_ns=time.time_ns())
+        self.assertEqual(self._by_name(res_now, "fresh-unit")["reason"], "used")
+        # With future clock (+30d), the same unit goes.
+        res_old = self._plan(row="work", now_ns=self.future_now_ns)
+        self.assertTrue(self._by_name(res_old, "fresh-unit")["go"])
+        self.assertEqual(self._by_name(res_old, "fresh-unit")["reason"], "ok")
+        self.assertTrue(f.exists() and d.exists())
+
+    # spec: specs/ap/shelf.md#R4
+    def test_gate2_used_dir_new_ctime_old_files(self):
+        d, f = self._make_work("ctime-dir")
+        old_s = time.time() - 20 * DAY_S
+        os.utime(f, (old_s, old_s))
+        os.utime(d, (old_s, old_s))
+        new_ctime_ns = self.future_now_ns - 1 * DAY_NS
+        real_lstat = os.lstat
+
+        class FakeStat:
+            def __init__(self, st, ctime_ns):
+                self.st_mode = st.st_mode
+                self.st_dev = st.st_dev
+                self.st_ino = st.st_ino
+                self.st_size = st.st_size
+                self.st_mtime_ns = st.st_mtime_ns
+                self.st_ctime_ns = ctime_ns
+
+        def wrapped_lstat(path, *args, **kwargs):
+            st = real_lstat(path, *args, **kwargs)
+            if os.path.normpath(str(path)) == os.path.normpath(str(d)):
+                return FakeStat(st, new_ctime_ns)
+            return st
+
+        with mock.patch("os.lstat", side_effect=wrapped_lstat):
+            res = self._plan(row="work")
+        self.assertFalse(self._by_name(res, "ctime-dir")["go"])
+        self.assertEqual(self._by_name(res, "ctime-dir")["reason"], "used")
+        # Same unit without the new ctime goes.
+        res2 = self._plan(row="work")
+        self.assertTrue(self._by_name(res2, "ctime-dir")["go"])
+
+    # spec: specs/ap/shelf.md#R5
+    def test_gate3_open_and_proc_unreadable(self):
+        d, f = self._make_work("open-unit")
+        pid_dir = self.root / "proc/4242"
+        (pid_dir / "fd").mkdir(parents=True)
+        os.symlink(str(f), str(pid_dir / "fd/3"))
+        os.symlink(str(self.tmp), str(pid_dir / "cwd"))
+        res = self._plan(row="work")
+        self.assertFalse(self._by_name(res, "open-unit")["go"])
+        self.assertEqual(self._by_name(res, "open-unit")["reason"], "open")
+        # Mapped file via maps
+        (pid_dir / "fd/3").unlink()
+        (pid_dir / "maps").write_text(f"7f00-7f01 r--p 0 0:0 0 {f}\n", encoding="utf-8")
+        res_map = self._plan(row="work")
+        self.assertEqual(self._by_name(res_map, "open-unit")["reason"], "open")
+        # Remove proc entry; unit goes.
+        shutil.rmtree(pid_dir)
+        res_ok = self._plan(row="work")
+        self.assertTrue(self._by_name(res_ok, "open-unit")["go"])
+        # Unreadable /proc -> "proc"
+        proc_dir = self.root / "proc"
+        with mock.patch("os.listdir", side_effect=PermissionError("denied")):
+            res_unr = self._plan(row="work")
+        self.assertTrue(proc_dir.exists())
+        self.assertEqual(self._by_name(res_unr, "open-unit")["reason"], "proc")
+
+    # spec: specs/ap/shelf.md#R6
+    def test_gate4_named_sources_and_clean(self):
+        d, f = self._make_work("named-unit")
+        unit_file = self.root / "etc/systemd/system/job.service"
+        unit_file.write_text(f"[Service]\nExecStart=/root/workspace/work/named-unit/notes.txt\n", encoding="utf-8")
+        self.assertEqual(self._by_name(self._plan(row="work"), "named-unit")["reason"], "named")
+        unit_file.unlink()
+        cron_file = self.root / "etc/cron.d/job"
+        cron_file.write_text("0 * * * * root /root/workspace/work/named-unit/notes.txt\n", encoding="utf-8")
+        self.assertEqual(self._by_name(self._plan(row="work"), "named-unit")["reason"], "named")
+        cron_file.unlink()
+        settings = self.root / "root/.claude/settings.json"
+        settings.write_text(json.dumps({"hook": "/root/workspace/work/named-unit"}), encoding="utf-8")
+        self.assertEqual(self._by_name(self._plan(row="work"), "named-unit")["reason"], "named")
+        settings.unlink()
+        bin_link = self.root / "usr/local/bin/mytool"
+        os.symlink(str(f), str(bin_link))
+        self.assertEqual(self._by_name(self._plan(row="work"), "named-unit")["reason"], "named")
+        bin_link.unlink()
+        # Same unit with no reference goes.
+        item = self._by_name(self._plan(row="work"), "named-unit")
+        self.assertTrue(item["go"])
+        self.assertEqual(item["reason"], "ok")
+
+    # spec: specs/ap/shelf.md#R7
+    def test_gate5_protected_word_remote_held_and_worktrees(self):
+        # Protected word in path
+        self._make_work("my-edu-notes")
+        self.assertEqual(self._by_name(self._plan(row="work"), "my-edu-notes")["reason"], "protected")
+        # Harmless dir whose repo remote contains "education-something.git"
+        d_rem = self.root / "root/workspace/work/harmless-proj"
+        bare_dir = self.tmp / "harmless.bare.git"
+        _make_git_repo(d_rem / "repo", remote_url="https://example.invalid/org/education-something.git", bare_parent=bare_dir)
+        self.assertEqual(self._by_name(self._plan(row="work"), "harmless-proj")["reason"], "protected")
+        # Change remote to clean URL -> goes.
+        subprocess.run(["git", "-C", str(d_rem / "repo"), "remote", "set-url", "origin", "https://example.invalid/org/plain.git"], check=True)
+        self.assertTrue(self._by_name(self._plan(row="work"), "harmless-proj")["go"])
+        # held-paths.json (holds a subdirectory inside the unit)
+        self._make_work("held-unit")
+        held_file = self.root / "var/lib/agent-platform/archive/held-paths.json"
+        held_file.write_text(json.dumps({"schema_version": 1, "held": ["/root/workspace/work/held-unit/sub"]}), encoding="utf-8")
+        self.assertEqual(self._by_name(self._plan(row="work"), "held-unit")["reason"], "protected")
+        held_file.write_text(json.dumps({"schema_version": 1, "held": []}), encoding="utf-8")
+        self.assertTrue(self._by_name(self._plan(row="work"), "held-unit")["go"])
+        # protected-worktrees.json
+        self._make_work("pwt-unit")
+        wt_file = self.root / "etc/agent-platform/protected-worktrees.json"
+        wt_file.write_text(json.dumps({"paths": ["/root/workspace/work/pwt-unit"]}), encoding="utf-8")
+        self.assertEqual(self._by_name(self._plan(row="work"), "pwt-unit")["reason"], "protected")
+        wt_file.write_text(json.dumps({"paths": []}), encoding="utf-8")
+        self.assertTrue(self._by_name(self._plan(row="work"), "pwt-unit")["go"])
+
+    # spec: specs/ap/shelf.md#R8
+    def test_gate6_store_intent_hold_and_unreadable(self):
+        self._make_work("store-unit")
+        # Open intent
+        _make_fake_ont(self.bin_dir, intents=[_obj("intent", "i1", {"status": "draft", "directory": "/root/workspace/work/store-unit"})])
+        self.assertEqual(self._by_name(self._plan(row="work"), "store-unit")["reason"], "store")
+        # Active hold on met intent
+        _make_fake_ont(
+            self.bin_dir,
+            intents=[_obj("intent", "i1", {"status": "met", "directory": "/root/workspace/work/store-unit"})],
+            holds=[_obj("hold", "h1", {"status": "active", "subject": {"object_type": "intent", "native_key": "i1"}, "effect": "pause"})],
+        )
+        self.assertEqual(self._by_name(self._plan(row="work"), "store-unit")["reason"], "store")
+        # Store unreadable
+        _make_fake_ont(self.bin_dir, fail=True)
+        self.assertEqual(self._by_name(self._plan(row="work"), "store-unit")["reason"], "store")
+        # Met intent, no hold -> goes.
+        _make_fake_ont(self.bin_dir, intents=[_obj("intent", "i1", {"status": "met", "directory": "/root/workspace/work/store-unit"})])
+        self.assertTrue(self._by_name(self._plan(row="work"), "store-unit")["go"])
+
+    # spec: specs/ap/shelf.md#R9
+    def test_gate7_git_dirty_stash_unpushed_linked_and_clean(self):
+        base = self.root / "root/workspace/work"
+        _make_git_repo(base / "git-dirty/repo", dirty=True, bare_parent=self.tmp / "b1.git")
+        _make_git_repo(base / "git-stash/repo", stash=True, bare_parent=self.tmp / "b2.git")
+        _make_git_repo(base / "git-unpushed/repo", unpushed=True, bare_parent=self.tmp / "b3.git")
+        _make_git_repo(base / "git-main-with-wt/repo", linked_wt=base / "git-linked-wt", bare_parent=self.tmp / "b4.git")
+        _make_git_repo(base / "git-clean/repo", bare_parent=self.tmp / "b5.git")
+        # Keep bare repos outside AP_SHELF_ROOT so they aren't units.
+        res = self._plan(row="work")
+        self.assertEqual(self._by_name(res, "git-dirty")["reason"], "git")
+        self.assertEqual(self._by_name(res, "git-stash")["reason"], "git")
+        self.assertEqual(self._by_name(res, "git-unpushed")["reason"], "git")
+        self.assertEqual(self._by_name(res, "git-main-with-wt")["reason"], "git")
+        self.assertEqual(self._by_name(res, "git-linked-wt")["reason"], "git")
+        self.assertTrue(self._by_name(res, "git-clean")["go"])
+
+    # spec: specs/ap/shelf.md#R10
+    def test_gate8_keyfile_and_clean(self):
+        d, _ = self._make_work("key-unit")
+        for fname in (".env", ".env.local", "cert.pem", "priv.key", "store.p12", "app.secret", "id_rsa", "id_ed25519", "credentials.json", "token.json", "rclone.conf"):
+            kf = d / fname
+            kf.write_text("dummy\n", encoding="utf-8")
+            item = self._by_name(self._plan(row="work"), "key-unit")
+            self.assertFalse(item["go"], f"{fname} should stay")
+            self.assertEqual(item["reason"], "keyfile", f"{fname} should be keyfile")
+            kf.unlink()
+        item = self._by_name(self._plan(row="work"), "key-unit")
+        self.assertTrue(item["go"])
+        self.assertEqual(item["reason"], "ok")
+
+    # spec: specs/ap/shelf.md#R2
+    def test_all_row_kinds_and_exclusions(self):
+        # helium
+        sid_ok = "11111111-1111-1111-1111-111111111111"
+        sid_wal = "22222222-2222-2222-2222-222222222222"
+        cli_root = self.root / "root/.agy-accounts/acct-a/.gemini/antigravity-cli"
+        _make_agy_db(cli_root / "conversations" / f"{sid_ok}.db", "file:///root/workspace/work/safe-proj")
+        (cli_root / "brain" / sid_ok).mkdir(parents=True)
+        (cli_root / "brain" / sid_ok / "note.txt").write_text("ok", encoding="utf-8")
+        _make_agy_db(cli_root / "conversations" / f"{sid_wal}.db", "file:///root/workspace/work/safe-proj")
+        (cli_root / "conversations" / f"{sid_wal}.db-wal").write_bytes(b"pending")
+        hres = self._plan(row="helium")
+        self.assertTrue(self._by_name(hres, sid_ok)["go"])
+        wal_item = self._by_name(hres, f"{sid_wal}.db")
+        self.assertEqual(wal_item["reason"], "open")
+        self.assertEqual(len(wal_item["paths"]), 2)
+
+        # claude (plus homes exclusion + codex)
+        proj = self.root / "root/.claude/projects/-root-workspace-work-safe-proj"
+        proj.mkdir(parents=True)
+        (proj / "sess-ok.jsonl").write_text(json.dumps({"cwd": "/root/workspace/work/safe-proj"}) + "\n", encoding="utf-8")
+        (proj / "sess-ok").mkdir()
+        (proj / "sess-ok/log.txt").write_text("x", encoding="utf-8")
+        (proj / "sess-prot.jsonl").write_text(json.dumps({"cwd": "/root/workspace/work/edu-proj"}) + "\n", encoding="utf-8")
+        homes_proj = self.root / "root/.claude/projects/homes"
+        homes_proj.mkdir(parents=True)
+        (homes_proj / "skip-me.jsonl").write_text(json.dumps({"cwd": "/root/workspace/work/safe-proj"}) + "\n", encoding="utf-8")
+        codex_d = self.root / "root/.codex/sessions/2026/01"
+        codex_d.mkdir(parents=True)
+        (codex_d / "codex-ok.jsonl").write_text(json.dumps({"cwd": "/root/workspace/work/safe-proj"}) + "\n", encoding="utf-8")
+        codex_homes = self.root / "root/.codex/sessions/2026/homes"
+        codex_homes.mkdir(parents=True)
+        (codex_homes / "skip-codex.jsonl").write_text(json.dumps({"cwd": "/root/workspace/work/safe-proj"}) + "\n", encoding="utf-8")
+        cres = self._plan(row="claude")
+        self.assertEqual(len(cres), 3)
+        self.assertTrue(self._by_name(cres, "sess-ok")["go"])
+        self.assertEqual(self._by_name(cres, "sess-prot.jsonl")["reason"], "protected")
+        self.assertTrue(self._by_name(cres, "codex-ok.jsonl")["go"])
+
+        # runs (exclusions: _base, reviews/kept, cases, host-cases.json, gate-mol*, current/previous)
+        (self.root / "var/lib/agent-platform/evals/intake/old-eval").mkdir()
+        (self.root / "var/lib/agent-platform/evals/intake/cases").mkdir()
+        (self.root / "var/lib/agent-platform/evals/intake/host-cases.json").write_text("{}", encoding="utf-8")
+        (self.root / "var/lib/agent-platform/evals/intake/gate-mol-base").mkdir()
+        (self.root / "var/lib/agent-platform/reviews/kept").mkdir()
+        (self.root / "var/lib/agent-platform/reviews/rev-old").mkdir()
+        (self.root / "var/lib/agent-platform/units/_base").mkdir()
+        (self.root / "var/lib/agent-platform/units/u-closed").mkdir()
+        (self.root / "var/lib/agent-platform/units/u-open").mkdir()
+        corpus = self.root / "var/lib/agent-platform/corpus-releases"
+        (corpus / "r-cur").mkdir()
+        (corpus / "r-prev").mkdir()
+        (corpus / "r-old").mkdir()
+        (corpus / "current.json").write_text(json.dumps({"release_id": "r-cur", "previous": "r-prev"}), encoding="utf-8")
+        _make_fake_ont(self.bin_dir, units=[
+            _obj("unit", "u-closed", {"state": "done"}),
+            _obj("unit", "u-open", {"state": "draft"}),
+        ])
+        rres = self._plan(row="runs")
+        names = {os.path.basename(r["paths"][0]) for r in rres}
+        self.assertEqual(names, {"old-eval", "rev-old", "u-closed", "r-old"})
+        self.assertTrue(all(r["go"] for r in rres))
+
+        # dumps (keeps newest 3 and last day)
+        dumps_dir = self.root / "var/lib/agent-platform/pg/dumps"
+        base_s = self.future_now_ns / 1e9
+        for idx, age_days in enumerate((0.5, 1.5, 2.5, 3.5, 5.0)):
+            p = dumps_dir / f"ap-pg-2026120{idx}T000000Z.dump"
+            p.write_bytes(b"dump")
+            ts = base_s - age_days * DAY_S
+            os.utime(p, (ts, ts))
+        dres = self._plan(row="dumps")
+        dnames = {os.path.basename(r["paths"][0]) for r in dres}
+        self.assertEqual(dnames, {"ap-pg-20261203T000000Z.dump", "ap-pg-20261204T000000Z.dump"})
+        self.assertTrue(all(r["go"] for r in dres))
+
+    # spec: specs/ap/shelf.md#R11
+    def test_cli_readonly_and_formats(self):
+        self._make_work("cli-unit")
+        before = _snapshot_tree(self.root)
+        env = dict(os.environ)
+        env["AP_SHELF_ROOT"] = str(self.root)
+        env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '')}"
+        p_json = subprocess.run([str(SCRIPT), "plan", "--row", "work", "--json"], capture_output=True, text=True, env=env, check=True)
+        objs = [json.loads(line) for line in p_json.stdout.strip().splitlines()]
+        self.assertEqual(len(objs), 1)
+        self.assertEqual(set(objs[0].keys()), {"row", "paths", "bytes", "files", "newest", "go", "reason"})
+        self.assertEqual(objs[0]["reason"], "used")
+        p_txt = subprocess.run([str(SCRIPT), "plan", "--row", "work"], capture_output=True, text=True, env=env, check=True)
+        self.assertIn("work: go 0 units (0 bytes), stay 1 units", p_txt.stdout)
+        self.assertIn("stay (top 1):", p_txt.stdout)
+        after = _snapshot_tree(self.root)
+        self.assertEqual(before, after)
+
+
+if __name__ == "__main__":
+    unittest.main()
