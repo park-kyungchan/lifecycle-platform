@@ -29,12 +29,12 @@ TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+")
 PHONE_RUN_RE = re.compile(r"\+?[0-9][0-9 \-().]{5,}[0-9]")
 PASTED_RE = re.compile(r"<pasted_content\b[^>]*>.*?</pasted_content>", re.S | re.I)
 CONNECTOR_RES = (
-    ("mail", re.compile(r"(?:gmail|mail|email).*(?:send|reply|forward)", re.I)),
+    ("mail", re.compile(r"(?:gmail|mail|email).*(?:send|reply|forward)|(?:send|reply|forward)_(?:e?mail)", re.I)),
     ("slack", re.compile(r"slack.*(?:send|post|reply|schedule)", re.I)),
     ("share", re.compile(r"(?:drive|docs|sheets|slides).*(?:share|permission)", re.I)),
     ("calendar", re.compile(r"(?:calendar|gcal).*(?:create|insert|update|invite|add_event)", re.I)),
 )
-READ_VERB_RE = re.compile(r"(?:^|_)(?:get|list|search|read|find|fetch|view|draft)(?:_|$)", re.I)
+READ_VERB_RE = re.compile(r"(?:^|_)(?:get|list|search|read|find|fetch|view)(?:_|$)|(?:^|_)(?<!send_)draft(?:_|$)", re.I)
 RCV_KEYS = ("to", "cc", "bcc", "recipient", "recipients", "email", "emails", "emailAddress",
             "channel", "channel_id", "attendees", "share_with", "user_email", "target")
 TXT_KEYS = ("subject", "body", "text", "message", "summary", "title")
@@ -43,9 +43,8 @@ CODE_KEYS = ("code", "script", "source", "js", "javascript", "expression", "prog
 REPL_TOOL_RE = re.compile(r"(?:^|[^a-z])(?:repl|js|javascript|eval|exec|execute|run|code)(?:[^a-z]|$)", re.I)
 SCRIPT_CALL_RE = re.compile(r"\btools(?:\s*\?\.\s*|\s*\.\s*)(mcp__[A-Za-z0-9_.-]+)\s*(?:\?\.\s*)?\(|\btools\s*(?:\?\.\s*)?\[\s*([\"'`])(mcp__[A-Za-z0-9_.-]+)\2\s*\]\s*(?:\?\.\s*)?\(", re.I)
 PRESCAN_BLOCK = 1024 * 1024
-TS_RAW_RE = re.compile(rb'"(?:timestamp|created_at)"\s*:\s*"([^"]+)"')
 CANNOT_SEE = (
-    "cannot see: sessions on the PC and in the phone's Claude app",
+    "cannot see: sessions on the PC and in the phone's Claude, SMS, and Kakao apps",
     "cannot see: scripts whose output names no id, and deleted records",
     "cannot see: dynamic or aliased calls in scripts; line-ctl send and phone-approve only via ledgers",
     "cannot see: root could change every record on this host",
@@ -122,19 +121,27 @@ def _check_budget(deadline):
 
 
 def _open_ro(path, mode="r"):
-    if not stat.S_ISREG(os.stat(path).st_mode):
-        raise OSError("not_regular_file")
-    return open(path, mode, **({} if "b" in mode else {"encoding": "utf-8", "errors": "replace"}))
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not_regular_file")
+        return os.fdopen(fd, mode, **({} if "b" in mode else {"encoding": "utf-8", "errors": "replace"}))
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _read_jsonl(path, label=None, unavailable=None):
-    rows = []
+    rows, bad = [], 0
     try:
         with _open_ro(path) as fh:
             for raw in fh:
+                if not raw.strip():
+                    continue
                 try:
                     v = json.loads(raw)
                 except ValueError:
+                    bad += 1
                     continue
                 if isinstance(v, dict):
                     rows.append(v)
@@ -146,6 +153,8 @@ def _read_jsonl(path, label=None, unavailable=None):
         if unavailable is not None:
             unavailable.append(f"{label}: unreadable ({type(exc).__name__})")
         return None
+    if bad and unavailable is not None:
+        unavailable.append(f"{label}: {bad} malformed JSON line(s) skipped")
     return rows
 
 
@@ -205,8 +214,8 @@ def _headless(v):
     return (isinstance(ep, str) and ep != "cli") or v.get("promptSource") == "sdk"
 
 
-def _load_agy_history(path):
-    rows = _read_jsonl(path)
+def _load_agy_history(path, unavailable=None):
+    rows = _read_jsonl(path, "agy-history", unavailable)
     if rows is None:
         return None
     out = {}
@@ -239,6 +248,8 @@ def read_phone(journal_path, proposals_path, since, key, unavailable):
             data = json.load(fh)
         if isinstance(data, dict):
             proposals = data
+        else:
+            unavailable.append("phone-proposals: expected JSON object")
     except FileNotFoundError:
         unavailable.append("phone-proposals: absent")
     except (OSError, ValueError) as exc:
@@ -312,16 +323,21 @@ def read_line(db_path, since, key, unavailable):
             unavailable.append("line-db: outbound_messages table missing")
             return []
         s_id = "send_id" if "send_id" in cols else "NULL"
-        s_st = "state" if "state" in cols else "'sent'"
+        if "state" not in cols:
+            unavailable.append("line-db: state column missing; outcomes unknown")
+        s_st = "state" if "state" in cols else "'unknown'"
         s_tx = "text_preview" if "text_preview" in cols else "''"
         sql = f"SELECT {s_id}, source_id, {s_tx}, sent_at, {s_st} FROM outbound_messages WHERE sent_at >= ?"
-        out = []
+        out, bad_ts = [], 0
         for send_id, source_id, text_preview, sent_at, state in conn.execute(sql, (int(since * 1000),)):
-            if not isinstance(sent_at, (int, float)):
+            if not isinstance(sent_at, (int, float)) or isinstance(sent_at, bool):
+                bad_ts += 1
                 continue
             s = str(state or "")
             end, rs = ("sent", "sent") if s == "sent" else ("not_sent", "refused") if s == "refused" else ("unknown", "sending" if s == "sending" else "unknown")
             out.append(_mk(sent_at / 1000.0, "line", str(send_id) if send_id else None, "line_db", end, rs, source_id, text_preview, key))
+        if bad_ts:
+            unavailable.append(f"line-db: {bad_ts} row(s) with non-numeric sent_at skipped")
         return out
     except sqlite3.Error as exc:
         unavailable.append(f"line-db: unreadable ({type(exc).__name__})")
@@ -343,13 +359,15 @@ def read_edu(path, since, key, unavailable):
         ch = "alimtalk" if "alimtalk" in tool else "print" if "print" in tool else "lms"
         if state == "persisted":
             end, rs = "sent", "confirmed"
-        elif state != "open":
+        elif state == "absent":
             sb = a.get("settledBy")
             end, rs = ("unknown", "abandoned") if sb == "teacher" else ("not_sent", "not_found" if sb == "readback" else "not_sent")
-        elif step == "before_write" or (step == "write_dispatched" and a.get("examStep") == "A"):
+        elif state == "open" and (step == "before_write" or (step == "write_dispatched" and a.get("examStep") == "A")):
             end, rs = "not_sent", "not_sent"
-        else:
+        elif state == "open":
             end, rs = "unknown", "uncertain"
+        else:
+            end, rs = "unknown", "unknown_state"
         tg = a.get("targets")
         rcv = a.get("studentKey") or (",".join(map(str, tg)) if isinstance(tg, list) and tg else None)
         out.append(_mk(ts, ch, aid, "edu_attempts", end, rs, rcv, None, key))
@@ -399,30 +417,31 @@ def _entry_span(path, mt):
             head = fh.read(SPAN_BYTES)
             tail = head if size <= SPAN_BYTES else (fh.seek(max(0, size - SPAN_BYTES)), fh.read(SPAN_BYTES))[1]
     except OSError:
-        return None, mt
+        return None, None
     first = next((t for ln in head.splitlines() if (t := lts(ln)) is not None), None)
-    if first is None and (m := TS_RAW_RE.search(head)):
-        first = _parse_utc(m.group(1).decode("utf-8", "ignore"))
     tlines = tail.splitlines() if size <= SPAN_BYTES else tail.splitlines()[1:]
     last = next((t for ln in reversed(tlines) if (t := lts(ln)) is not None), None)
-    if last is None and (ms := TS_RAW_RE.findall(tail)):
-        last = _parse_utc(ms[-1].decode("utf-8", "ignore"))
-    return first, (last if last is not None else mt)
+    return first, last
 
 
 def _claude_key(first, last, mt, call_ts):
     if first is None: return (2, 0.0, -mt)
-    if hits := [t for t in call_ts if first <= t <= last]:
-        return (0, min(abs(last - t) for t in hits), -mt)
-    return (1, min((first - t if t < first else t - last) for t in call_ts), -mt)
+    hi = last if last is not None else mt
+    if hits := [t for t in call_ts if first <= t <= hi]:
+        return (0, min(abs(hi - t) for t in hits), -mt)
+    return (1, min((first - t if t < first else t - hi) for t in call_ts), -mt)
 
 
 def _hit_key(call_ts, eff_ts):
     return (call_ts <= eff_ts, -abs(eff_ts - call_ts))
 
 
-def _covers(first, last, eff_ts):
-    return eff_ts is not None and (first is None or first <= eff_ts + CALL_GRACE) and (last is None or last >= eff_ts)
+def _can_beat(first, last, eff):
+    ets, best = eff["ts"], eff["call_ts"]
+    if ets is None or best is None: return True
+    if best <= ets:
+        return (first is None or first <= ets) and (last is None or last > best)
+    return (first is None or first <= ets + CALL_GRACE) and (last is None or last >= ets - DAY_S)
 
 
 def _id_pattern(ids):
@@ -431,7 +450,7 @@ def _id_pattern(ids):
     return re.compile(b"|".join(re.escape(b) for b in bs)), max(len(b) for b in bs) + 256
 
 
-def _prescan(path, id_re, overlap, deadline, check_trunc, on_bytes=None):
+def _prescan(path, id_re, overlap, deadline, check_trunc, on_bytes=None, unavailable=None):
     has_conn = saw_trunc = False
     tail = b""
     with _open_ro(path, "rb") as fh:
@@ -450,10 +469,11 @@ def _prescan(path, id_re, overlap, deadline, check_trunc, on_bytes=None):
             tail = buf[-overlap:] if overlap else b""
     if check_trunc and saw_trunc:
         try:
-            fid, fconn = _prescan(path.parent / "transcript_full.jsonl", id_re, overlap, deadline, False, on_bytes)
+            fid, fconn = _prescan(path.parent / "transcript_full.jsonl", id_re, overlap, deadline, False, on_bytes, unavailable)
             return fid, has_conn or fconn
-        except OSError:
-            pass
+        except OSError as exc:
+            if unavailable is not None:
+                unavailable.append(f"agy-full:{path.parts[-4]}: {'absent' if isinstance(exc, FileNotFoundError) else f'unreadable ({type(exc).__name__})'}")
     return False, has_conn
 
 
@@ -519,7 +539,7 @@ def _discover(claude_dir, agy_homes, since, call_ts=(), deadline=None):
         except OSError:
             return
         if mt >= since - MTIME_SKEW:
-            f, l = _entry_span(p, mt) if (call_ts and (deadline is None or time.monotonic() < deadline)) else (None, mt)
+            f, l = _entry_span(p, mt) if (call_ts and (deadline is None or time.monotonic() < deadline)) else (None, None)
             lst.append((mt, rt, p, sid, hist, f, l))
     cdir = Path(claude_dir)
     if cdir.is_dir():
@@ -537,15 +557,18 @@ def _discover(claude_dir, agy_homes, since, call_ts=(), deadline=None):
     return agy + claude
 
 
-def _scan_claude(path, sid, ledger_by_id, since, key, deadline):
-    owner, queued, uses, hits, conns, has_human = [], [], {}, [], [], False
+def _scan_claude(path, sid, ledger_by_id, since, key, deadline, unavailable=None):
+    owner, queued, uses, hits, conns, has_human, bad = [], [], {}, [], [], False, 0
     with _open_ro(path) as fh:
         for lno, raw in enumerate(fh, 1):
             if lno % 200 == 0:
                 _check_budget(deadline)
+            if not raw.strip():
+                continue
             try:
                 v = json.loads(raw)
             except ValueError:
+                bad += 1
                 continue
             if not isinstance(v, dict) or any(v.get(k) is True for k in ("isMeta", "isCompactSummary", "isSidechain")):
                 continue
@@ -595,29 +618,36 @@ def _scan_claude(path, sid, ledger_by_id, since, key, deadline):
     human_texts = {ln[2] for ln in owner}
     owner.extend((ql, qt, qw) for ql, qt, qw in queued if qw in human_texts and not any(ln[2] == qw and ln[1] == qt for ln in owner))
     owner.sort(key=lambda x: x[0])
+    if bad and unavailable is not None:
+        unavailable.append(f"claude:{sid}: {bad} malformed JSON line(s) skipped")
     return hits, conns, owner, has_human
 
 
-def _scan_agy(path, cid, hist_cache, hist_path, ledger_by_id, since, key, deadline):
+def _scan_agy(path, cid, hist_cache, hist_path, ledger_by_id, since, key, deadline, unavailable=None):
     if hist_path not in hist_cache:
-        hist_cache[hist_path] = _load_agy_history(hist_path)
-    hist, full, seen, owner, pending, hits, conns = hist_cache[hist_path], None, {}, [], [], [], []
+        hist_cache[hist_path] = _load_agy_history(hist_path, unavailable)
+    hist, full, seen, owner, pending, hits, conns, bad = hist_cache[hist_path], None, {}, [], [], [], [], 0
     with _open_ro(path) as fh:
         for lno, raw in enumerate(fh, 1):
             if lno % 200 == 0:
                 _check_budget(deadline)
+            if not raw.strip():
+                continue
             try:
                 v = json.loads(raw)
             except ValueError:
+                bad += 1
                 continue
-            if not isinstance(v, dict) or any(v.get(k) is True for k in ("isMeta", "isCompactSummary", "isSidechain")):
+            if not isinstance(v, dict):
                 continue
             if isinstance(v.get("truncated_fields"), list) and "content" in v["truncated_fields"]:
                 if full is None:
-                    full = {r["step_index"]: r for r in (_read_jsonl(path.parent / "transcript_full.jsonl") or [])
+                    full = {r["step_index"]: r for r in (_read_jsonl(path.parent / "transcript_full.jsonl", f"agy-full:{cid}", unavailable) or [])
                             if isinstance(r.get("step_index"), int)}
                 if (v := full.get(v.get("step_index"))) is None:
                     continue
+            if any(v.get(k) is True for k in ("isMeta", "isCompactSummary", "isSidechain")):
+                continue
             typ, ts = v.get("type"), _parse_utc(v.get("created_at"))
             if typ == "USER_INPUT" and isinstance(v.get("content"), str):
                 w = _user_said(v["content"], True, True)
@@ -629,24 +659,29 @@ def _scan_agy(path, cid, hist_cache, hist_path, ledger_by_id, since, key, deadli
                         owner.append((lno, ts, w))
                 continue
             for tc in (v.get("tool_calls") if isinstance(v.get("tool_calls"), list) else ()):
-                if isinstance(tc, dict) and (ch := _conn_channel(tc.get("name"))):
-                    pending.append((ts, ch, tc.get("args"), lno))
+                if isinstance(tc, dict):
+                    pending.append((ts, _conn_channel(tc.get("name")), tc.get("args"), lno))
             if typ in ("GENERIC", "TOOL_OUTPUT", "TOOL_RESPONSE", "FUNCTION_RESPONSE"):
+                call = pending.pop(0) if pending else None
+                cts = (call[0] if call else None) or ts
                 out = v.get("content") if isinstance(v.get("content"), str) else ""
                 for tok in (set(TOKEN_RE.findall(out)) if (out and ledger_by_id) else ()):
                     if tok in ledger_by_id:
-                        hits.append((tok, "agy", cid, ts))
-                if pending:
-                    cts, ch, args, clno = pending.pop(0)
-                    if (cts or ts or 0) >= since:
-                        end, rs = _conn_end(False, out)
-                        conns.append(_mk(cts or ts, ch, f"L{clno}", "session_connector", end, rs,
-                                         _field(args, RCV_KEYS), _field(args, TXT_KEYS), key,
-                                         runtime="agy", session=cid, call_ts=cts or ts))
+                        hits.append((tok, "agy", cid, cts))
+                if call and call[1] and (cts or 0) >= since:
+                    _, ch, args, clno = call
+                    ec = v.get("exit_code")
+                    is_err = bool(v.get("is_error") or (isinstance(ec, int) and not isinstance(ec, bool) and ec != 0))
+                    end, rs = _conn_end(is_err, out)
+                    conns.append(_mk(cts, ch, f"L{clno}", "session_connector", end, rs,
+                                     _field(args, RCV_KEYS), _field(args, TXT_KEYS), key,
+                                     runtime="agy", session=cid, call_ts=cts))
     for cts, ch, args, clno in pending:
-        if (cts or 0) >= since:
+        if ch and (cts or 0) >= since:
             conns.append(_mk(cts, ch, f"L{clno}", "session_connector", "unknown", "no_answer",
                              _field(args, RCV_KEYS), _field(args, TXT_KEYS), key, runtime="agy", session=cid, call_ts=cts))
+    if bad and unavailable is not None:
+        unavailable.append(f"agy:{cid}: {bad} malformed JSON line(s) skipped")
     return hits, conns, owner, bool(owner)
 
 
@@ -701,10 +736,6 @@ def main(argv=None):
             ledger_by_id.setdefault(eff["id"], []).append(eff)
     call_ts_list = [e["ts"] for e in effects if e["ts"] is not None]
     files, hist_cache = _discover(args.claude_dir, args.agy_home, since, call_ts_list, deadline), {}
-    last_cover = {
-        lid: max((i for i, e in enumerate(files) for eff in effs if _covers(e[5], e[6], eff["ts"])), default=-1)
-        for lid, effs in ledger_by_id.items()
-    }
     remaining_ids = set(ledger_by_id)
     id_re, overlap = _id_pattern(remaining_ids)
     deferred, secondary, stopped, prescan_unread = [], [], None, 0
@@ -734,19 +765,22 @@ def main(argv=None):
 
     def prune_ids(idx):
         nonlocal id_re, overlap
-        if done := {lid for lid in remaining_ids if idx >= last_cover[lid] and all(e["session"] is not None for e in ledger_by_id[lid])}:
+        rem = files[idx + 1:]
+        if done := {lid for lid in remaining_ids
+                    if all(e["session"] is not None for e in ledger_by_id[lid])
+                    and not any(_can_beat(e[5], e[6], eff) for e in rem for eff in ledger_by_id[lid])}:
             remaining_ids.difference_update(done)
             id_re, overlap = _id_pattern(remaining_ids)
 
     def scan_one(entry, scan_deadline):
         want = {k: ledger_by_id[k] for k in remaining_ids} if remaining_ids else {}
-        return (_scan_claude(entry[2], entry[3], want, since, key, scan_deadline) if entry[1] == "claude"
-                else _scan_agy(entry[2], entry[3], hist_cache, entry[4], want, since, key, scan_deadline))
+        return (_scan_claude(entry[2], entry[3], want, since, key, scan_deadline, unavailable) if entry[1] == "claude"
+                else _scan_agy(entry[2], entry[3], hist_cache, entry[4], want, since, key, scan_deadline, unavailable))
 
     for idx, entry in enumerate(files):
         try:
             _check_budget(deadline)
-            has_id, has_conn = _prescan(entry[2], id_re, overlap, deadline, entry[1] == "agy", tick)
+            has_id, has_conn = _prescan(entry[2], id_re, overlap, deadline, entry[1] == "agy", tick, unavailable)
         except BudgetHit as exc:
             stopped, prescan_unread = str(exc), len(files) - idx
             break
@@ -791,6 +825,7 @@ def main(argv=None):
         want = _hmac_hex(key, args.to_filter)
         effects = [e for e in effects if want and e["to_hmac"] == want]
     effects.sort(key=lambda e: (e["ts"] or 0.0, e["id"] or ""), reverse=True)
+    unavailable = list(dict.fromkeys(unavailable))
     if args.json:
         keys = ("time", "channel", "id", "source", "end", "raw_state", "to_hmac", "runtime", "session", "headless", "owner_status", "receiver_named_by_owner")
         out_effs = [{**{k: e[k] for k in keys},

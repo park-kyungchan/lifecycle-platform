@@ -921,6 +921,184 @@ class EffectTraceTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(res.stdout)["effects"][0]["session"], "s-before")
 
+    # spec: specs/ap/effect-trace.md#R3
+    def test_early_exiting_sender_beats_covering_grace_reader_and_bad_raw_ts(self):
+        lid1 = "e0050001-1111-2222-3333-444444444444"
+        lid2 = "e0050002-1111-2222-3333-444444444444"
+        write_jsonl(self.phone_journal, [
+            {"t": "2026-12-28T09:17:05Z", "op": "result", "id": lid1, "kind": "sms", "ok": True, "sent": True},
+            {"t": "2026-12-28T09:17:05Z", "op": "result", "id": lid2, "kind": "sms", "ok": True, "sent": True},
+        ])
+        # Covering monitoring session reads both ids inside CALL_GRACE (09:17:08 > 09:17:05).
+        write_jsonl(self.claude_dir / "proj" / "s-monitor.jsonl", [
+            {"type": "user", "timestamp": "2026-12-28T09:16:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "watch"}},
+            {"type": "assistant", "timestamp": "2026-12-28T09:17:08Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "m1", "name": "Bash", "input": {"command": "tail"}}]}},
+            {"type": "user", "timestamp": "2026-12-28T09:17:09Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "m1", "content": f"{lid1} {lid2}"}]}},
+            {"type": "user", "timestamp": "2026-12-28T09:17:30Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "ok"}},
+        ])
+        # Real sender 1 exits at 09:16:51 before eff_ts (bucket 1, after s-monitor).
+        write_jsonl(self.claude_dir / "proj" / "s-early-exit.jsonl", [
+            {"type": "user", "timestamp": "2026-12-28T09:10:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "send"}},
+            {"type": "assistant", "timestamp": "2026-12-28T09:16:50Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "p1", "name": "Bash", "input": {"command": "propose"}}]}},
+            {"type": "user", "timestamp": "2026-12-28T09:16:51Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "p1", "content": lid1}]}},
+        ])
+        # Real sender 2 has a >64 KiB first line embedding a quoted future timestamp inside payload.
+        write_jsonl(self.claude_dir / "proj" / "s-quoted-ts.jsonl", [
+            {"type": "user", "message": {"role": "user", "content": '"timestamp":"2099-01-01T00:00:00Z" ' + ("x" * 70000)}},
+            {"type": "assistant", "timestamp": "2026-12-28T09:16:50Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "p2", "name": "Bash", "input": {"command": "propose"}}]}},
+            {"type": "user", "timestamp": "2026-12-28T09:16:51Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "p2", "content": lid2}]}},
+        ])
+        res = self._run("--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        by_id = {e["id"]: e for e in json.loads(res.stdout)["effects"]}
+        self.assertEqual(by_id[lid1]["session"], "s-early-exit")
+        self.assertEqual(by_id[lid2]["session"], "s-quoted-ts")
+
+    # spec: specs/ap/effect-trace.md#R3
+    # spec: specs/ap/effect-trace.md#R4
+    # spec: specs/ap/effect-trace.md#R5
+    def test_agy_call_timestamp_non_connector_fifo_and_connector_regex(self):
+        lid = "e0060001-1111-2222-3333-444444444444"
+        write_jsonl(self.phone_journal, [
+            {"t": "2026-12-28T10:00:08Z", "op": "result", "id": lid, "kind": "sms", "ok": True, "sent": True},
+        ])
+        # AGY call starts at 10:00:05Z (before eff_ts=10:00:08Z), response lands at 10:00:25Z (> CALL_GRACE).
+        # Owner sends a second message at 10:00:10Z (after call started, before response arrived).
+        hist_rows = [
+            {"conversationId": "agy-ts", "display": "first order", "timestamp": 1798452000000},
+            {"conversationId": "agy-ts", "display": "after call", "timestamp": 1798452010000},
+            {"conversationId": "agy-fifo", "display": "send mail", "timestamp": 1798452100000},
+        ]
+        log_dir1 = self.agy_home / ".gemini" / "antigravity-cli" / "brain" / "agy-ts" / ".system_generated" / "logs"
+        write_jsonl(log_dir1 / "transcript.jsonl", [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-28T10:00:00Z", "step_index": 0, "content": "first order"},
+            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T10:00:05Z", "step_index": 1, "tool_calls": [
+                {"name": "run_command", "args": {"cmd": "send"}},
+            ]},
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-28T10:00:10Z", "step_index": 2, "content": "after call"},
+            {"type": "GENERIC", "created_at": "2026-12-28T10:00:25Z", "step_index": 3, "content": f"id={lid}"},
+        ])
+        # Non-connector tool runs before sending connector; unrelated success must not mark send as sent.
+        log_dir2 = self.agy_home / ".gemini" / "antigravity-cli" / "brain" / "agy-fifo" / ".system_generated" / "logs"
+        write_jsonl(log_dir2 / "transcript.jsonl", [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-28T10:01:40Z", "step_index": 0, "content": "send mail"},
+            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T10:01:45Z", "step_index": 1, "tool_calls": [
+                {"name": "read_file", "args": {"path": "x"}},
+                {"name": "mcp__gmail__send_message", "args": {"to": INVENTED_EMAIL}},
+                {"name": "mcp__other__send_email", "args": {"to": INVENTED_EMAIL}},
+                {"name": "mcp__gmail__send_draft", "args": {"id": "d1"}},
+                {"name": "mcp__gmail__create_draft", "args": {"to": INVENTED_EMAIL}},
+            ]},
+            {"type": "GENERIC", "created_at": "2026-12-28T10:01:46Z", "step_index": 2, "content": json.dumps({"ok": True, "messageId": "unrelated"})},
+            {"type": "GENERIC", "created_at": "2026-12-28T10:01:47Z", "step_index": 3, "content": json.dumps({"ok": False, "error": "boom"})},
+            {"type": "GENERIC", "created_at": "2026-12-28T10:01:48Z", "step_index": 4, "is_error": True, "content": "sent"},
+            {"type": "GENERIC", "created_at": "2026-12-28T10:01:49Z", "step_index": 5, "content": json.dumps({"ok": True, "messageId": "m2"})},
+            {"type": "GENERIC", "created_at": "2026-12-28T10:01:50Z", "step_index": 6, "content": json.dumps({"ok": True, "messageId": "draft"})},
+        ])
+        # Truncated AGY USER_INPUT where transcript.jsonl has isMeta=True but transcript_full.jsonl has real user line.
+        log_dir3 = self.agy_home / ".gemini" / "antigravity-cli" / "brain" / "agy-meta" / ".system_generated" / "logs"
+        write_jsonl(log_dir3 / "transcript.jsonl", [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "isMeta": True, "created_at": "2026-12-28T10:02:00Z", "step_index": 0, "truncated_fields": ["content"], "content": "cut"},
+            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T10:02:05Z", "step_index": 1, "tool_calls": [
+                {"name": "mcp__gmail__send_message", "args": {"to": INVENTED_EMAIL}},
+            ]},
+            {"type": "GENERIC", "created_at": "2026-12-28T10:02:06Z", "step_index": 2, "content": json.dumps({"ok": True, "messageId": "m3"})},
+        ])
+        write_jsonl(log_dir3 / "transcript_full.jsonl", [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-28T10:02:00Z", "step_index": 0, "content": "resolved"},
+        ])
+        hist_rows.append({"conversationId": "agy-meta", "display": "resolved", "timestamp": 1798452120000})
+        write_jsonl(self.agy_home / ".gemini" / "antigravity-cli" / "history.jsonl", hist_rows)
+
+        res = self._run("--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        effs = json.loads(res.stdout)["effects"]
+        by_id = {(e["session"], e["id"]): e for e in effs}
+        self.assertEqual(by_id[("agy-ts", lid)]["runtime"], "agy")
+        self.assertEqual([x["line"] for x in by_id[("agy-ts", lid)]["owner_lines"]], [1])
+        # fifo session: 3 sending connectors (send_message, send_email, send_draft); create_draft excluded.
+        fifo_conns = [e for e in effs if e["session"] == "agy-fifo"]
+        self.assertEqual(len(fifo_conns), 3)
+        self.assertEqual(
+            sorted((e["end"], e["raw_state"]) for e in fifo_conns),
+            [("not_sent", "tool_err"), ("not_sent", "tool_err"), ("sent", "tool_ok")],
+        )
+        # agy-meta resolves USER_INPUT from transcript_full.jsonl before checking isMeta.
+        self.assertEqual(by_id[("agy-meta", "L2")]["owner_status"], "found")
+
+    # spec: specs/ap/effect-trace.md#R1
+    # spec: specs/ap/effect-trace.md#R2
+    # spec: specs/ap/effect-trace.md#R5
+    def test_schema_drift_corrupt_lines_missing_sidecars_and_symlink_reported(self):
+        # 1) LINE DB without state column + non-numeric sent_at.
+        conn = sqlite3.connect(str(self.line_db))
+        conn.execute("CREATE TABLE outbound_messages (send_id TEXT, source_id TEXT, text_preview TEXT, sent_at)")
+        conn.executemany(
+            "INSERT INTO outbound_messages VALUES (?, ?, ?, ?)",
+            [
+                ("line-no-state", INVENTED_LINE_ID, "hi", 1798449500000),
+                ("line-bad-ts", INVENTED_LINE_ID, "hi", "not-a-number"),
+            ],
+        )
+        conn.commit()
+        conn.close()
+        # 2) edu-attempts with unknown state must report unknown, never not_sent.
+        edu_id = "e0070001-1111-2222-3333-444444444444"
+        write_jsonl(self.edu_attempts, [
+            {"kind": "attempt", "attemptId": edu_id, "tool": "academy_alimtalk", "state": "mystery", "at": "2026-12-28T10:00:00Z"},
+        ])
+        # 3) phone-proposals is non-dict JSON; phone-journal is a symlink (rejected by O_NOFOLLOW).
+        self.phone_proposals.write_text("[]", encoding="utf-8")
+        real_j = self.root / "phone" / "real-log.jsonl"
+        write_jsonl(real_j, [{"t": "2026-12-28T10:00:00Z", "op": "result", "id": "sym1", "kind": "sms", "ok": True, "sent": True}])
+        self.phone_journal.symlink_to(real_j)
+        # 4) AGY session without history.jsonl + missing transcript_full.jsonl.
+        log_dir = self.agy_home / ".gemini" / "antigravity-cli" / "brain" / "agy-miss" / ".system_generated" / "logs"
+        write_jsonl(log_dir / "transcript.jsonl", [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-12-28T10:00:00Z", "step_index": 0, "truncated_fields": ["content"], "content": "cut"},
+            {"type": "PLANNER_RESPONSE", "created_at": "2026-12-28T10:00:05Z", "step_index": 1, "tool_calls": [
+                {"name": "mcp__gmail__send_message", "args": {"to": INVENTED_EMAIL}},
+            ]},
+            {"type": "GENERIC", "created_at": "2026-12-28T10:00:06Z", "step_index": 2, "content": json.dumps({"ok": True, "messageId": "m1"})},
+        ])
+        # 5) Claude session with a malformed JSON line.
+        cc_path = self.claude_dir / "proj" / "s-corrupt.jsonl"
+        cc_path.parent.mkdir(parents=True, exist_ok=True)
+        cc_path.write_text(
+            "{not json\n" + json.dumps({"type": "assistant", "timestamp": "2026-12-28T10:05:00Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "mcp__gmail__send_message", "input": {"to": INVENTED_EMAIL}}]}}) + "\n",
+            encoding="utf-8",
+        )
+
+        res = self._run("--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        by_id = {e["id"]: e for e in data["effects"]}
+        self.assertEqual(by_id["line-no-state"]["end"], "unknown")
+        self.assertNotIn("line-bad-ts", by_id)
+        self.assertEqual(by_id[edu_id]["end"], "unknown")
+        self.assertEqual(by_id[edu_id]["raw_state"], "unknown_state")
+        self.assertNotIn("sym1", by_id)
+        unavail = "\n".join(data["unavailable"])
+        self.assertIn("state column missing", unavail)
+        self.assertIn("non-numeric sent_at", unavail)
+        self.assertIn("phone-proposals: expected JSON object", unavail)
+        self.assertIn("phone-journal: unreadable", unavail)
+        self.assertIn("agy-history: absent", unavail)
+        self.assertIn("agy-full:agy-miss: absent", unavail)
+        self.assertIn("claude:s-corrupt: 1 malformed JSON line(s) skipped", unavail)
+
+    # spec: specs/ap/effect-trace.md#R2
+    def test_malformed_jsonl_line_in_phone_journal_reported(self):
+        self.phone_journal.write_text(
+            "{broken\n" + json.dumps({"t": "2026-12-28T10:00:00Z", "op": "result", "id": "ok1", "kind": "sms", "ok": True, "sent": True}) + "\n",
+            encoding="utf-8",
+        )
+        res = self._run("--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual([e["id"] for e in data["effects"]], ["ok1"])
+        self.assertTrue(any("phone-journal: 1 malformed JSON line(s) skipped" in u for u in data["unavailable"]))
+
 
 if __name__ == "__main__":
     unittest.main()
