@@ -10,6 +10,7 @@ KST = dt.timezone(dt.timedelta(hours=9))
 STATE = "/var/lib/agent-platform/morning"
 USAGE = "/var/lib/agent-platform/usage.json"
 COST = "/var/lib/agent-platform/cloud-cost/watch-state.json"
+WATCH = "/var/lib/agent-platform/watch/alerts.json"  # written by each whole pass of ap watch, every five minutes
 ROSTER = "/var/lib/agent-platform/private/pupil-terms/roster.json"
 COPIES = {"ont-backup": 3, "ont-backup-academy": 3, "ap-pg-dump": 27, "ap-live-copy": 27, "ap-private-copy": 27}  # hours
 FIRST_MORNINGS = 3  # mornings on which the mail asks whether it is read
@@ -84,15 +85,34 @@ def read_left(since):
             "oldest": {"key": dated[0][1], "since": dt.datetime.fromisoformat(dated[0][0]).astimezone(KST).date().isoformat()}
             if dated else None}
 
+def came_back(since):
+    """The keys of the findings reopened in the time: the row of a finding keeps no trace of it, the log does."""
+    out, more = set(), None
+    while True:
+        res = ont("log", {"action_type": "reopen_finding", "since": since, "limit": 1000, **({"continuation": more} if more else {})})
+        if res["withheld"]:
+            raise RuntimeError("log_withheld")
+        out |= {e["id"]["native_key"] for r in res["rows"] for e in r["edits"]}
+        if not (more := res.get("continuation")):
+            return out
+
 def read_trouble(since, guard):
-    bad = {"in": ["severity", ["act", "urgent"]]}
-    seen = [f for f in search("finding", {"ge": ["first_seen_at", since]}, bad) if f["state"] != "dismissed"]
-    live = [f["detector"] for f in seen if f["state"] != "closed"]
-    return {"new": len(seen), "fixed": len(seen) - len(live), "open": len(search("finding", {"in": ["state", ["open", "planned"]]}, bad)),
-            "kinds": [[d, live.count(d)] for d in sorted(set(live))], "told": read_told(since, guard, "owner:told")}
+    live = {"in": ["state", ["open", "planned"]]}
+    found = search("finding", {"in": ["severity", ["act", "urgent"]]}, {"any": [live, {"ge": ["first_seen_at", since]}, {"ge": ["ended_at", since]}]})
+    back, is_live = came_back(since), lambda f: f["state"] in live["in"][1]
+    new = [f for f in found if f["state"] != "dismissed" and (f["first_seen_at"] >= since or f["key"] in back)]
+    still, login = [f["detector"] for f in new if is_live(f)], [is_live(f) for f in found if f["detector"] == "watch:login"]
+    return {"new": len(new), "fixed": len(new) - len(still), "open": sum(map(is_live, found)), "kinds": [[d, still.count(d)] for d in sorted(set(still))],
+            "login": "live" if any(login) else "ended" if login else None, "told": read_told(since, guard, "owner:told")}
 
 def read_told(since, guard, detector):
-    return [own_words(f["summary"], guard) for f in search("finding", {"ge": ["first_seen_at", since]}, {"eq": ["detector", detector]})]
+    return [own_words(f["summary"], guard) for f in search("finding", {"ge": ["first_seen_at", since]}, {"eq": ["detector", detector]})
+            if f["state"] != "dismissed"]
+
+def read_watched(path, now):
+    if now - os.stat(path).st_mtime > 3600:
+        raise RuntimeError("watch_is_silent")
+    return True
 
 def read_cost(path, now):
     good = json.loads(Path(path).read_text())["last_good"]
@@ -149,7 +169,7 @@ def read_all(args, now, state):
         "day": day.isoformat(), "hours": round((now - begin) / 3600), "errors": errors,
         "ask": None if questions is None else part("ask", pick_ask, questions, known, guard, day, utc(now + 86400), first_day),
         "new": part("new", read_told, since, guard, "owner:new"), "landed": part("landed", read_landed, since),
-        "trouble": part("trouble", read_trouble, since, guard), "copies": part("copies", read_copies, now),
+        "trouble": part("trouble", read_trouble, since, guard), "watched": part("watched", read_watched, args.watch, now), "copies": part("copies", read_copies, now),
         "left": part("left", read_left, since), "usage": part("usage", read_usage, args.usage, now, state, day),
         "cost": part("cost", read_cost, args.cost, now),
         "always": None if questions is None else [
@@ -165,7 +185,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="ap-morning")
     mail = load("ap-login-alarm")
     for flag, value in (("--config", mail.DEF_CFG), ("--mcp-url", mail.DEF_MCP), ("--state-dir", STATE), ("--usage", USAGE),
-                        ("--cost", COST), ("--roster", ROSTER), ("--reading", None)):
+                        ("--cost", COST), ("--watch", WATCH), ("--roster", ROSTER), ("--reading", None)):
         ap.add_argument(flag, default=value)
     for flag in ("--text", "--send"):
         ap.add_argument(flag, action="store_true")

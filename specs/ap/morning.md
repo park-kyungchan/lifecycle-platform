@@ -16,16 +16,20 @@ Purpose: `scripts/ap-morning`, started once a day at 22:00 UTC (07:00 in Korea) 
   `ask` (`waiting`, and of one question `key`, `say`, `reply`);
   `new` and `trouble.told` (sentences of the rows of R3);
   `landed` (for each area the merges that landed, first those with an installation on record, then those without);
-  `trouble` (`new`: findings of severity `act` or `urgent` first seen in the time and not dismissed, `fixed`: those of them that are closed, `kinds`: the others by detector, `open`: every such finding in state `open` or `planned`);
+  `trouble` (`new`: findings of severity `act` or `urgent`, not dismissed, that were first seen or reopened in the time, each once, `fixed`: those of them that are closed, `kinds`: the others by detector, `open`: every such finding in state `open` or `planned`, `login`: `live` when one of `watch:login` is in those states, whenever it began, else `ended` when one was first seen or ended in the time, else `null`);
+  the row of a finding keeps no trace that it was reopened, so the reopenings come from the store's log, also of one that closed again;
+  nothing of this is kept in `state.json`, so the first mail and one after a lost state read the last 24 hours in the same way;
+  a finding whose severity only rose is not new;
+  `watched` (`true` when `ap watch` ended a whole pass in the last hour);
   `copies` (each unit of the nightly and hourly copies under `ok`, `bad` or `unknown` by the last end of its job in the journal, never `ok` without one);
   `left` (`total`: the intents in state `draft`, `assumed` or `confirmed`, by `areas`, the one whose first word of the owner is `oldest`, and how many were `done` (met) or `dropped` (retired) in the time);
   `usage` (per cent of the week's Claude limit used in the last 24 hours and in the 24 hours `before`, `null` also when the feed does not cover them, as on the morning after the week begins anew);
   `cost` (won paid `beyond` the Google Cloud credit, credit `left`, `until`), from a bill read in the last 26 hours;
   `always` (each open question to the user of class `reminder`).
-  The program calls only `ont search` and `ont around`, never a write, and never `sql_decisions_due`, which stops at 80 rows.
+  The program calls only `ont search`, `ont around` and `ont log`, never a write, and never `sql_decisions_due`, which stops at 80 rows.
 - R3: The owner's sentences are rows.
   An agent that brings something into use for the owner or his sister opens a finding of kind `note`, severity `info`, detector `owner:new`, whose summary is one Korean sentence that he reads as it stands;
-  detector `owner:told` is the same for a mistake that he must hear of.
+  detector `owner:told` is the same for a mistake that he must hear of; a dismissed one is not said.
   A question to the user carries its Korean sentence as `text` and the line that he types as `command`;
   a reminder that he ordered is a question of class `reminder`, and it returns each morning until it is answered or withdrawn.
   Such a sentence is said only when it has at most 90 characters, at least half of them Korean, and holds no name or number of the pupils' rosters, no address, link, long token, telephone number or sum of money, nor what looks like one (seven digits however parted, a number before `원`);
@@ -38,8 +42,8 @@ Purpose: `scripts/ap-morning`, started once a day at 22:00 UTC (07:00 in Korea) 
 - R5: The words.
   `scripts/ap_morning_words.py` holds every word of the mail, the plain names of works, and the Korean of rows that stand in English.
   The text has at most 600 characters: the least needed lines go first, and the mail says how many went.
-  The thing to do, a failed copy, a login path that changed or could not be read, the count of new problems, the count of what is left and each part that could not be read are never left out, but for `usage`, whose line is then missing.
-  Subject and text take what is new from one function: a failed copy or a told mistake makes the subject say `있음` (there is), and an unread or missing copy never lets it say `0`.
+  The thing to do, a failed copy, a missing record of a copy, a login path that is changed or not read, or was so in the time, the count of new problems, the count of what is left and each part that could not be read are never left out, but for `usage`, whose line is then missing.
+  Subject and text take what is new from one function: a failed copy or a told mistake makes the subject say `있음` (there is), and neither an unread or missing copy nor an `ap watch` that stands still lets it say `0`.
   A problem is named by the place where its detector looks, never by what happened there, and one of no known detector is called unknown.
   Nothing is called used, installed or copied without the row that shows it.
 - R6: Nothing private leaves.
@@ -48,7 +52,7 @@ Purpose: `scripts/ap-morning`, started once a day at 22:00 UTC (07:00 in Korea) 
 
 ## Interface
 
-`scripts/ap-morning [--text | --send] [--reading <file>] [--config <path>] [--mcp-url <url>] [--state-dir <dir>] [--usage <file>] [--cost <file>] [--roster <file>]`.
+`scripts/ap-morning [--text | --send] [--reading <file>] [--config <path>] [--mcp-url <url>] [--state-dir <dir>] [--usage <file>] [--cost <file>] [--watch <file>] [--roster <file>]`.
 `--reading` renders a stored reading and is refused with `--send`.
 The mail goes the way of `specs/ap/login-alarm.md` R3, with its code and its config.
 

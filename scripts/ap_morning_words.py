@@ -56,6 +56,7 @@ TROUBLES = {
     "watch:checks": "프로그램 검사", "watch:ci": "프로그램 검사", "watch:drift": "서버 설정", "watch:storage": "자료 보관",
     "watch:transcripts": "비밀번호 노출 점검", "watch:triage": "비밀번호 노출 점검", "watch:compliance": "AI 사용 규칙",
     "watch:holds": "오래 멈춰 둔 일", "watch:bypass-audit": "변경 검사 규칙",
+    "break_glass": "급하게 넣은 변경", "ap-check": "프로그램 검사", "ap-routing": "AI에게 일을 나누는 규칙",
 }
 UNKNOWN = "종류를 모르는 문제"
 
@@ -124,7 +125,7 @@ def _fresh(r):
     t, c = r.get("trouble"), r.get("copies")
     if (c and c["bad"]) or (t and t["told"]):
         return "있음"
-    if t is None or (not t["new"] and (c is None or c["unknown"])):
+    if t is None or (not t["new"] and (c is None or c["unknown"] or r.get("watched", True) is None)):
         return "못 읽음"
     return t["new"]
 
@@ -136,16 +137,20 @@ def _trouble(r, span):
     elif c["bad"]:
         out.append((0, f"자료 사본 뜨기가 실패했습니다: {_names(c['bad'])}."))
     if c and c["unknown"]:
-        out.append((1, f"사본을 떴다는 기록이 없는 것: {_names(c['unknown'])}."))
+        out.append((0, f"사본을 떴다는 기록이 없는 것: {_names(c['unknown'])}."))
     if t is None:
         out.append((0, "다른 문제가 있었는지는 읽지 못했습니다."))
     else:
         out += _told(t["told"])
+        if t.get("login"):
+            out.append((0, "서버 로그인 설정이 바뀌었거나, 그대로인지 확인하지 못했습니다." if t["login"] == "live" else
+                        "서버 로그인 설정이 한때 바뀌었거나 확인되지 않았습니다. 지금은 끝난 일로 적혀 있습니다."))
+        blind = r.get("watched", True) is None
+        if blind:
+            out.append((0, "문제를 살피는 프로그램이 멈춰 있어, 적히지 않은 문제가 있을 수 있습니다."))
         if t["new"]:
             fixed = f"{t['fixed']}건 고침" if t["fixed"] else "고친 것 없음"
             out.append((0, f"{span} 새 문제 {t['new']}건({fixed}), 못 고친 문제 모두 {t['open']}건."))
-            if any(d == "watch:login" for d, _ in t["kinds"]):
-                out.append((0, "서버 로그인 설정이 바뀌었거나, 그대로인지 확인하지 못했습니다."))
             sums = {}
             for detector, n in t["kinds"]:
                 sums[trouble_name(detector)] = sums.get(trouble_name(detector), 0) + n
@@ -153,8 +158,9 @@ def _trouble(r, span):
             if top:
                 out.append((3, "많은 것부터: " + ", ".join(f"{name} {n}건" for name, n in top) + "."))
         else:
-            rest = "그 밖에 " if _fresh(r) else ""
-            out.append((0, f"{rest}{span} 새로 생긴 문제는 없습니다." + (f" 전부터 못 고친 문제는 {t['open']}건입니다." if t["open"] else "")))
+            none = [] if blind else [f"{'그 밖에 ' if out else ''}{span} 새로 생긴 문제는 없습니다."]
+            if none or t["open"]:
+                out.append((0, " ".join(none + ([f"전부터 못 고친 문제는 {t['open']}건입니다."] if t["open"] else []))))
     if c and not c["bad"] and not c["unknown"]:
         out.append((1, "자료 사본은 모두 떠 두었습니다."))
     return out
@@ -190,7 +196,7 @@ def _always(r):
         (1, f"- 구글 클라우드: 크레딧 말고 더 낸 돈 {c['beyond']:,}원, 남은 크레딧 약 {c['left'] // 10000}만 원({_date(c['until'])}까지).")]
     if a is None:
         return out + [(0, "- 다른 알림은 오늘 읽지 못했습니다.")]
-    says = [QUESTIONS[x["key"]][0] if x["key"] in QUESTIONS else x.get("say") for x in a]
+    says = [" → ".join(filter(None, QUESTIONS[x["key"]])) if x["key"] in QUESTIONS else x.get("say") for x in a]
     plain, bare = [s for s in says if s], sum(not s for s in says)
     return out + [(1, f"- {s}") for s in plain] + ([(1, f"- 쉬운 말로 옮기지 못한 알림 {bare}가지")] if bare else [])
 

@@ -32,9 +32,14 @@ with open(os.environ["FAKE_DIR"] + "/calls", "a") as f: f.write(sys.argv[1] + "\
 if fx is None: sys.exit(1)
 def fits(row, w):
     op, a = next(iter(w.items()))
-    if op == "all": return all(fits(row, x) for x in a)
+    if op in ("all", "any"): return {"all": all, "any": any}[op](fits(row, x) for x in a)
     v = row.get(a[0]) or ""
     return {"eq": lambda: v == a[1], "in": lambda: v in a[1], "ge": lambda: v >= a[1], "prefix": lambda: v.startswith(a[1])}[op]()
+if sys.argv[1] == "log":
+    hits, at = [r for r in fx.get("log", []) if r["action_type"] == q["action_type"] and r["at"] >= q["since"]], int(q.get("continuation") or 0)
+    print(json.dumps({"status": "ok", "result": {"continuation": str(at + 1) if hits[at + 1:] else None, "withheld": fx.get("withheld", 0), "rows": [
+        {"action_type": r["action_type"], "edits": [{"id": {"native_key": r["key"]}}]} for r in hits[at:at + 1]]}}))
+    sys.exit(0)
 kind = "request" if sys.argv[1] == "around" else q["object_type"]
 hits = [r for r in fx.get(kind, []) if sys.argv[1] == "around" or fits(r, q["where"])]
 at = int(q.get("continuation") or 0)
@@ -75,6 +80,7 @@ class Morning(unittest.TestCase):
         now = int(time.time())
         self.put("usage.json", {"accounts": [{"runtime": "claude", "windows": [{"window": "seven_day", "samples": [
             [now - 86400, 90.0], [now - 50000, 96.0], [now - 40000, 1.0], [now - 60, 7.0]]}]}]})
+        self.put("alerts.json", {})
         self.put("cost.json", {"last_good": {"at_ts": now - 60, "net": -0.0002, "credits": {"trial": {"left": 109447.3, "expires_ts": 1804550400}}}})
         self.store = {
             "intent": [{"key": "edu-lesson-screen", "status": "confirmed", "origin": "r1"}, {"key": "host-user-cleanup", "status": "draft", "origin": "r2"},
@@ -115,7 +121,8 @@ class Morning(unittest.TestCase):
         env = {"PATH": f"{self.dir}:{os.environ['PATH']}", "FAKE_DIR": str(self.dir)}
         with mock.patch.dict(os.environ, env), mock.patch.object(os, "fstat", as_root), contextlib.redirect_stdout(out):
             argv = ["--config", str(self.dir / "config.json"), "--mcp-url", self.url, "--state-dir", str(self.dir / "state"),
-                    "--usage", str(self.dir / "usage.json"), "--cost", str(self.dir / "cost.json"), "--roster", str(self.dir / "roster.json"), *flags]
+                    "--usage", str(self.dir / "usage.json"), "--cost", str(self.dir / "cost.json"), "--roster", str(self.dir / "roster.json"),
+                    "--watch", str(self.dir / "alerts.json"), *flags]
             if runs == 1:
                 return load(SCRIPT).main(argv), out.getvalue()
             threads = [threading.Thread(target=lambda: codes.append(load(SCRIPT).main(argv))) for _ in range(runs)]
@@ -218,12 +225,68 @@ class Morning(unittest.TestCase):
         self.assertEqual(r["errors"], [])
         self.assertEqual(r["left"], {"total": 3, "done": 1, "dropped": 0, "areas": {"lesson": 1, "server": 1, "studio": 1},
                                      "oldest": {"key": "host-user-cleanup", "since": "2026-12-10"}})
-        self.assertEqual(r["trouble"], {"new": 2, "fixed": 1, "open": 3, "kinds": [["watch:services", 1]], "told": []})
+        self.assertEqual(r["trouble"], {"new": 2, "fixed": 1, "open": 3, "kinds": [["watch:services", 1]], "login": None, "told": []})
         self.assertEqual(r["landed"], {"lesson": [1, 0], "studio": [0, 1]})
         self.assertEqual(r["copies"], {"ok": ["ont-backup"], "bad": ["ap-live-copy"], "unknown": ["ont-backup-academy", "ap-pg-dump", "ap-private-copy"]})
         self.assertEqual(r["usage"], {"pct": 12, "before": None})
         self.assertEqual(r["cost"], {"beyond": 0, "left": 109447, "until": "2027-03-09"})
-        self.assertEqual(set((self.dir / "calls").read_text().split()), {"search", "around"})
+        self.assertEqual(set((self.dir / "calls").read_text().split()), {"search", "around", "log"})
+
+    def told(self, *findings, back=()):
+        """The trouble of the reading and the mail, for these findings and the times at which a finding came back."""
+        self.store["finding"] = list(findings)
+        self.store["log"] = [{"key": key, "action_type": "reopen_finding", "at": ago(hours)} for key, hours in back]
+        return self.reading()["trouble"], self.run_it("--text")[1]
+
+    # spec: specs/ap/morning.md#R2
+    def test_a_problem_that_came_back_is_new_again(self):
+        old = [self.finding("back", "watch:services", 900, "open"), {**self.finding("again", "watch:services", 900, "closed"), "ended_at": ago(1)},
+               self.finding("before", "watch:checks", 900, "open"), {**self.finding("ended", "watch:checks", 900, "closed"), "ended_at": ago(1)}]
+        trouble, text = self.told(*old, back=(("back", 2), ("again", 3), ("again", 2), ("before", 90)))
+        self.assertEqual((trouble["new"], trouble["fixed"], trouble["open"], trouble["kinds"]), (2, 1, 2, [["watch:services", 1]]))
+        self.assertIn("새 문제 2 ·", text)
+        self.store["withheld"] = 1  # a log that is not shown whole is not read
+        self.assertIsNone(self.reading()["trouble"])
+
+    # spec: specs/ap/morning.md#R5
+    def test_a_login_path_that_changed_a_second_time(self):
+        _, text = self.told(self.finding("l", "watch:login", 900, "open", severity="urgent"), back=(("l", 2),))
+        self.assertIn("새 문제 1 ·", text)
+        self.assertIn("서버 로그인 설정이 바뀌었거나", text)
+
+    # spec: specs/ap/morning.md#R5
+    def test_a_login_path_changed_and_put_back_within_the_day(self):
+        for hours in (3, 900):  # its first time, and one that came back
+            row = {**self.finding("l", "watch:login", hours, "closed", severity="urgent"), "ended_at": ago(1)}
+            _, text = self.told(row, back=(("l", 2),) if hours == 900 else ())
+            self.assertIn("새 문제 1건(1건 고침)", text)
+            self.assertIn("서버 로그인 설정이 한때 바뀌었거나", text)
+        self.assertNotIn("로그인 설정", self.told({**row, "ended_at": ago(300)})[1])
+
+    # spec: specs/ap/morning.md#R5
+    def test_a_login_path_still_changed_since_an_earlier_day(self):
+        _, text = self.told(self.finding("l", "watch:login", 60, "open", severity="urgent"))
+        self.assertIn("서버 로그인 설정이 바뀌었거나", text)
+        self.assertIn("\n그 밖에 지난 하루 새로 생긴 문제는 없습니다. 전부터 못 고친 문제는 1건입니다.", text)
+
+    # spec: specs/ap/morning.md#R2
+    # spec: specs/ap/morning.md#R5
+    def test_nothing_new_is_not_said_while_nobody_looks(self):
+        os.utime(self.dir / "alerts.json", (time.time() - 7200,) * 2)
+        _, text = self.told(self.finding("f", "watch:checks", 60, "open"))
+        self.assertIn("새 문제 못 읽음 ·", text)
+        self.assertIn("프로그램이 멈춰 있어", text)
+        self.assertNotIn("새로 생긴 문제는 없습니다", text)
+        self.assertEqual(self.run_it("--send")[0], 2)
+
+    # spec: specs/ap/morning.md#R3
+    def test_a_withdrawn_sentence_is_not_said_and_a_reminder_keeps_its_line(self):
+        said = "어제 저녁 수업 화면이 이십 분 동안 열리지 않았습니다."
+        trouble, _ = self.told(self.finding("t", "owner:told", 2, "dismissed", said, "info"))
+        self.assertEqual(trouble["told"], [])
+        words = load(WORDS)
+        for key, (say, reply) in words.QUESTIONS.items():
+            self.assertIn(f"- {say} → {reply}\n" if reply else f"- {say}\n", words.render({"hours": 24, "always": [{"key": key}]})[1] + "\n")
 
     # spec: specs/ap/morning.md#R1
     # spec: specs/ap/morning.md#R5
@@ -314,7 +377,7 @@ class Morning(unittest.TestCase):
         words, long = load(WORDS), "가나다라마바사아자차 " * 8
         kinds = [["lead", 9], ["watch:checks", 8], ["watch:drift", 7], ["watch:login", 1]]
         text = words.render({"hours": 24, "new": [long] * 5, "copies": None, "always": [{"key": str(i), "say": long} for i in range(5)],
-                             "trouble": {"new": 25, "fixed": 0, "open": 90, "kinds": kinds, "told": [long] * 3}})[1]
+                             "trouble": {"new": 25, "fixed": 0, "open": 90, "kinds": kinds, "login": "live", "told": [long] * 3}})[1]
         self.assertIn("줄을 뺐습니다", text)
         self.assertIn("서버 로그인 설정이 바뀌었거나", text)
 
