@@ -5,7 +5,7 @@ Joins phone broker, LINE gateway, and edu-ops ledgers with Claude Code and
 Antigravity session records by exact ledger ID only. Emits no names, numbers,
 or texts without --content on a terminal. Standard library only.
 """
-import argparse, datetime as dt, hashlib, hmac, json, os, re, resource, secrets
+import argparse, ctypes, datetime as dt, hashlib, hmac, json, math, os, re, resource, secrets
 import sqlite3, stat, sys, time, urllib.parse
 from pathlib import Path
 
@@ -15,7 +15,9 @@ DEF_LINE_DB = "/var/lib/line-gateway/queue.sqlite"
 DEF_EDU_ATTEMPTS = "/var/lib/academy-gated-writes/attempts.jsonl"
 DEF_CLAUDE_DIR, DEF_AGY_ROOT = "/root/.claude/projects", "/root"
 CHANNELS = ("sms", "kakao", "line", "mail", "slack", "share", "calendar", "lms", "alimtalk", "print")
-MAX_RSS_KIB, MAX_SECS, MTIME_SKEW, AGY_SKEW, DAY_S = 380 * 1024, 30.0, 60.0, 60, 86400
+MAX_RSS_KIB, MAX_SECS, MAX_SECS_LONG, LONG_SINCE_SECS = 380 * 1024, 30.0, 180.0, 48 * 3600
+PARSE_GRACE_SECS, PROGRESS_SECS, SPAN_BYTES = 10.0, 20.0, 65536
+MTIME_SKEW, AGY_SKEW, DAY_S = 60.0, 60, 86400
 
 # Mirrors crates/ap/src/request.rs (PEER, ENVELOPES, AGY_TRAILING_ENVELOPES).
 PEER = ("<cross-session-message", "[Cross-session delivery notice]")
@@ -41,6 +43,7 @@ CODE_KEYS = ("code", "script", "source", "js", "javascript", "expression", "prog
 REPL_TOOL_RE = re.compile(r"(?:^|[^a-z])(?:repl|js|javascript|eval|exec|execute|run|code)(?:[^a-z]|$)", re.I)
 SCRIPT_CALL_RE = re.compile(r"\btools(?:\s*\?\.\s*|\s*\.\s*)(mcp__[A-Za-z0-9_.-]+)\s*(?:\?\.\s*)?\(|\btools\s*(?:\?\.\s*)?\[\s*([\"'`])(mcp__[A-Za-z0-9_.-]+)\2\s*\]\s*(?:\?\.\s*)?\(", re.I)
 PRESCAN_BLOCK = 1024 * 1024
+TS_RAW_RE = re.compile(rb'"timestamp"\s*:\s*"([^"]+)"')
 CANNOT_SEE = (
     "cannot see: sessions on the PC and in the phone's Claude app",
     "cannot see: scripts whose output names no id, and deleted records",
@@ -371,24 +374,85 @@ def _script_calls(name, args):
             for m in SCRIPT_CALL_RE.finditer(v) if (ch := _conn_channel(m.group(1) or m.group(3)))]
 
 
-def _prescan(path, id_re, overlap, deadline, check_trunc):
+def _yield_priority():
+    try:
+        if (cur := os.nice(0)) < 10:
+            os.nice(10 - cur)
+    except OSError:
+        pass
+    try:
+        if (nr := {"x86_64": 251, "aarch64": 30}.get(os.uname().machine)) is not None:
+            ctypes.CDLL(None).syscall(ctypes.c_long(nr), ctypes.c_int(1), ctypes.c_int(0), ctypes.c_int((2 << 13) | 7))
+    except (OSError, AttributeError):
+        pass
+
+
+def _line_ts(raw):
+    try:
+        v = json.loads(raw)
+        if isinstance(v, dict):
+            return _parse_utc(v.get("timestamp"))
+    except ValueError:
+        pass
+    return None
+
+
+def _entry_span(path, mt):
+    try:
+        with _open_ro(path, "rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            head = fh.read(SPAN_BYTES)
+            tail = head if size <= SPAN_BYTES else (fh.seek(max(0, size - SPAN_BYTES)), fh.read(SPAN_BYTES))[1]
+    except OSError:
+        return None, mt
+    first = next((t for ln in head.splitlines() if (t := _line_ts(ln)) is not None), None)
+    if first is None and (m := TS_RAW_RE.search(head)):
+        first = _parse_utc(m.group(1).decode("utf-8", "ignore"))
+    tlines = tail.splitlines() if size <= SPAN_BYTES else tail.splitlines()[1:]
+    last = next((t for ln in reversed(tlines) if (t := _line_ts(ln)) is not None), None)
+    if last is None:
+        ms = TS_RAW_RE.findall(tail)
+        last = _parse_utc(ms[-1].decode("utf-8", "ignore")) if ms else None
+    return first, (last if last is not None else mt)
+
+
+def _claude_key(first, last, mt, call_ts):
+    if not call_ts:
+        return (0, 0.0, -mt)
+    if first is None:
+        return (2, 0.0, -mt)
+    if hits := [t for t in call_ts if first <= t <= last]:
+        return (0, min(abs(last - t) for t in hits), -mt)
+    return (1, min((first - t if t < first else t - last) for t in call_ts), -mt)
+
+
+def _id_pattern(ids):
+    if not ids:
+        return None, 0
+    bs = [k.encode("utf-8") for k in ids]
+    return re.compile(b"|".join(re.escape(b) for b in bs)), max(len(b) for b in bs) + 256
+
+
+def _prescan(path, id_re, overlap, deadline, check_trunc, on_bytes=None):
     has_conn = saw_trunc = False
     tail = b""
     with _open_ro(path, "rb") as fh:
         while chunk := fh.read(PRESCAN_BLOCK):
             _check_budget(deadline)
+            if on_bytes is not None:
+                on_bytes(len(chunk))
             buf = tail + chunk
             if id_re is not None and id_re.search(buf):
                 return True, has_conn
             if not has_conn and any(_conn_channel(m.group(0).decode("ascii", "ignore")) for m in CONN_RAW_RE.finditer(buf)):
                 has_conn = True
-                if id_re is None and not check_trunc:
+                if id_re is None:
                     return False, True
             saw_trunc = saw_trunc or (check_trunc and b"truncated_fields" in buf)
             tail = buf[-overlap:] if overlap else b""
     if check_trunc and saw_trunc:
         try:
-            fid, fconn = _prescan(path.parent / "transcript_full.jsonl", id_re, overlap, deadline, False)
+            fid, fconn = _prescan(path.parent / "transcript_full.jsonl", id_re, overlap, deadline, False, on_bytes)
             return fid, has_conn or fconn
         except OSError:
             pass
@@ -449,19 +513,19 @@ def _attach_owner(eff, owner_lines, has_human, call_ts, to_filter):
                receiver_named_by_owner="yes" if named else "no")
 
 
-def _discover(claude_dir, agy_homes, since):
-    files = []
-    def add(rt, p, sid, hist):
+def _discover(claude_dir, agy_homes, since, call_ts=(), deadline=None):
+    agy, claude = [], []
+    def add(lst, rt, p, sid, hist):
         try:
             mt = p.stat().st_mtime
         except OSError:
             return
         if mt >= since - MTIME_SKEW:
-            files.append((mt, rt, p, sid, hist))
+            lst.append((mt, rt, p, sid, hist))
     cdir = Path(claude_dir)
     if cdir.is_dir():
         for p in cdir.glob("*/*.jsonl"):
-            add("claude", p, p.stem, None)
+            add(claude, "claude", p, p.stem, None)
     homes = list(agy_homes)
     if not homes:
         root = Path(DEF_AGY_ROOT)
@@ -470,8 +534,17 @@ def _discover(claude_dir, agy_homes, since):
         brain = Path(home) / ".gemini" / "antigravity-cli" / "brain"
         if brain.is_dir():
             for p in brain.glob("*/.system_generated/logs/transcript.jsonl"):
-                add("agy", p, p.parts[-4], brain.parent / "history.jsonl")
-    return sorted(files, key=lambda x: x[0], reverse=True)
+                add(agy, "agy", p, p.parts[-4], brain.parent / "history.jsonl")
+    agy.sort(key=lambda x: x[0], reverse=True)
+    if call_ts:
+        claude_ranked = []
+        for entry in claude:
+            first, last = _entry_span(entry[2], entry[0]) if (deadline is None or time.monotonic() < deadline) else (None, entry[0])
+            claude_ranked.append((_claude_key(first, last, entry[0], call_ts), entry))
+        claude = [e for _, e in sorted(claude_ranked, key=lambda x: x[0])]
+    else:
+        claude.sort(key=lambda x: x[0], reverse=True)
+    return agy + claude
 
 
 def _scan_claude(path, sid, ledger_by_id, since, key, deadline):
@@ -587,10 +660,10 @@ def _scan_agy(path, cid, hist_cache, hist_path, ledger_by_id, since, key, deadli
     return hits, conns, owner, bool(owner)
 
 
-def _format_effect(eff, show):
+def _format_effect(eff, show, stopped=False):
     lbl = f"receiver named by the owner (number or address): {eff['receiver_named_by_owner']}"
     if eff["session"] is None:
-        w, d = "no session found", "no session found"
+        w = d = "session not searched to the end" if stopped else "no session found"
     elif eff["owner_status"] == "no_person":
         w, d = "no person in this session", f"{eff['runtime']} {eff['session']} (headless)"
     else:
@@ -608,6 +681,7 @@ def main(argv=None):
     ap.add_argument("--since", default="24h"); ap.add_argument("--channel", choices=CHANNELS)
     ap.add_argument("--to", dest="to_filter"); ap.add_argument("--session")
     ap.add_argument("--json", action="store_true"); ap.add_argument("--content", action="store_true")
+    ap.add_argument("--max-seconds", type=float)
     ap.add_argument("--phone-journal", default=DEF_PHONE_JOURNAL); ap.add_argument("--phone-proposals", default=DEF_PHONE_PROPOSALS)
     ap.add_argument("--line-db", default=DEF_LINE_DB); ap.add_argument("--edu-attempts", default=DEF_EDU_ATTEMPTS)
     ap.add_argument("--claude-dir", default=DEF_CLAUDE_DIR); ap.add_argument("--agy-home", action="append", default=[])
@@ -615,12 +689,19 @@ def main(argv=None):
     if args.content and not sys.stdout.isatty():
         print("ap-effect-trace: --content requires a terminal", file=sys.stderr)
         return 2
+    now = time.time()
     try:
-        since = _parse_since(args.since, time.time())
+        since = _parse_since(args.since, now)
     except ValueError:
         print("ap-effect-trace: invalid --since", file=sys.stderr)
         return 2
-    key, deadline, unavailable = secrets.token_bytes(32), time.monotonic() + MAX_SECS, []
+    if args.max_seconds is not None and (not math.isfinite(args.max_seconds) or args.max_seconds <= 0):
+        print("ap-effect-trace: invalid --max-seconds", file=sys.stderr)
+        return 2
+    _yield_priority()
+    max_secs = args.max_seconds if args.max_seconds is not None else (MAX_SECS if (now - since) <= LONG_SINCE_SECS else MAX_SECS_LONG)
+    started = time.monotonic()
+    key, deadline, unavailable = secrets.token_bytes(32), started + max_secs, []
     effects = (read_phone(args.phone_journal, args.phone_proposals, since, key, unavailable)
                + read_line(args.line_db, since, key, unavailable)
                + read_edu(args.edu_attempts, since, key, unavailable))
@@ -628,45 +709,91 @@ def main(argv=None):
     for eff in effects:
         if eff["id"]:
             ledger_by_id.setdefault(eff["id"], []).append(eff)
-    files, hist_cache, unread, stopped = _discover(args.claude_dir, args.agy_home, since), {}, 0, None
-    id_bytes = [k.encode("utf-8") for k in ledger_by_id]
-    id_re = re.compile(b"|".join(re.escape(b) for b in id_bytes)) if id_bytes else None
-    overlap, priority, secondary = max((len(b) for b in id_bytes), default=0) + 256, [], []
-    for idx, entry in enumerate(files):
-        try:
-            _check_budget(deadline)
-            has_id, has_conn = _prescan(entry[2], id_re, overlap, deadline, entry[1] == "agy")
-        except BudgetHit as exc:
-            stopped, unread = str(exc), len(files) - idx + len(priority) + len(secondary)
-            break
-        except OSError:
-            unavailable.append(f"session-record: unreadable ({entry[1]})")
-            continue
-        if has_id:
-            priority.append(entry)
-        elif has_conn:
-            secondary.append(entry)
-    ordered = [] if stopped else priority + secondary
-    for idx, (_mt, rt, path, sid, hist_path) in enumerate(ordered):
-        try:
-            _check_budget(deadline)
-            hits, conns, olines, has_human = (_scan_claude(path, sid, ledger_by_id, since, key, deadline) if rt == "claude"
-                                              else _scan_agy(path, sid, hist_cache, hist_path, ledger_by_id, since, key, deadline))
-        except BudgetHit as exc:
-            stopped, unread = str(exc), len(ordered) - idx
-            break
-        except OSError:
-            unavailable.append(f"session-record: unreadable ({rt})")
-            continue
+    call_ts_list = [e["ts"] for e in effects if e["ts"] is not None]
+    files, hist_cache = _discover(args.claude_dir, args.agy_home, since, call_ts_list, deadline), {}
+    remaining_ids = set(ledger_by_id)
+    id_re, overlap = _id_pattern(remaining_ids)
+    deferred, secondary, stopped, prescan_unread = [], [], None, 0
+    prog = [started, 0, len(files), 0]
+
+    def tick(nbytes=0):
+        prog[3] += nbytes
+        if not args.json and (now_m := time.monotonic()) - prog[0] >= PROGRESS_SECS:
+            prog[0] = now_m
+            print(f"ap-effect-trace: read {prog[1]}/{prog[2]} records ({prog[3] / 1048576:.1f} MiB, {now_m - started:.0f}s)", file=sys.stderr, flush=True)
+
+    def apply_scan(hits, conns, olines, has_human):
+        nonlocal id_re, overlap
+        changed = False
         for tok, hrt, hsid, call_ts in hits:
             for eff in ledger_by_id.get(tok, ()):
                 if eff["session"] is None or (call_ts is not None and (eff["call_ts"] is None or call_ts < eff["call_ts"]) and call_ts <= eff["ts"] + 10):
                     eff.update(runtime=hrt, session=hsid, call_ts=call_ts, headless=not has_human)
                     _attach_owner(eff, olines, has_human, call_ts, args.to_filter)
+            if tok in remaining_ids:
+                remaining_ids.discard(tok)
+                changed = True
         for eff in conns:
             eff["headless"] = not has_human
             _attach_owner(eff, olines, has_human, eff["call_ts"], args.to_filter)
             effects.append(eff)
+        if changed:
+            id_re, overlap = _id_pattern(remaining_ids)
+
+    def scan_one(rt, path, sid, hist_path, scan_deadline):
+        want = {k: ledger_by_id[k] for k in remaining_ids} if remaining_ids else {}
+        return (_scan_claude(path, sid, want, since, key, scan_deadline) if rt == "claude"
+                else _scan_agy(path, sid, hist_cache, hist_path, want, since, key, scan_deadline))
+
+    for idx, entry in enumerate(files):
+        try:
+            _check_budget(deadline)
+            has_id, has_conn = _prescan(entry[2], id_re, overlap, deadline, entry[1] == "agy", tick)
+        except BudgetHit as exc:
+            stopped, prescan_unread = str(exc), len(files) - idx
+            break
+        except OSError:
+            unavailable.append(f"session-record: unreadable ({entry[1]})")
+            prog[1] = idx + 1
+            continue
+        prog[1] = idx + 1
+        tick()
+        if has_id:
+            try:
+                _check_budget(deadline)
+                apply_scan(*scan_one(entry[1], entry[2], entry[3], entry[4], deadline))
+            except BudgetHit as exc:
+                stopped = str(exc)
+                if stopped == "time_limit":
+                    deferred.append(entry)
+                    prescan_unread = len(files) - (idx + 1)
+                else:
+                    prescan_unread = len(files) - idx
+                break
+            except OSError:
+                unavailable.append(f"session-record: unreadable ({entry[1]})")
+        elif has_conn:
+            secondary.append(entry)
+
+    ordered = [] if stopped == "memory_limit" else deferred + secondary
+    unread = prescan_unread + (len(secondary) if stopped == "memory_limit" else 0)
+    if ordered:
+        parse_deadline = max(deadline, time.monotonic() + PARSE_GRACE_SECS) if stopped == "time_limit" else deadline
+        for idx, (_mt, rt, path, sid, hist_path) in enumerate(ordered):
+            try:
+                _check_budget(parse_deadline)
+                apply_scan(*scan_one(rt, path, sid, hist_path, parse_deadline))
+            except BudgetHit as exc:
+                stopped, unread = str(exc), prescan_unread + (len(ordered) - idx)
+                break
+            except OSError:
+                unavailable.append(f"session-record: unreadable ({rt})")
+                continue
+            tick()
+    if stopped:
+        for e in effects:
+            if e["session"] is None:
+                e["owner_status"] = "session_not_searched_to_end"
     if args.channel:
         effects = [e for e in effects if e["channel"] == args.channel]
     if args.session:
@@ -683,7 +810,7 @@ def main(argv=None):
                    **({"stopped": {"reason": stopped, "unread_sessions": unread}} if stopped else {})}
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        print("\n".join([ln for e in effects for ln in _format_effect(e, args.content)] + [f"unavailable: {n}" for n in unavailable] + list(CANNOT_SEE)
+        print("\n".join([ln for e in effects for ln in _format_effect(e, args.content, bool(stopped))] + [f"unavailable: {n}" for n in unavailable] + list(CANNOT_SEE)
                         + ([f"stopped ({stopped}): {unread} session record(s) not read"] if stopped else [])))
     return 3 if stopped else 0
 

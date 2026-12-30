@@ -364,9 +364,11 @@ class EffectTraceTest(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         loader.exec_module(mod)
 
-        lid = "f1e2d3c4-1111-2222-3333-444444444444"
+        lid_claude = "f1e2d3c4-1111-2222-3333-444444444444"
+        lid_agy = "a1b2c3d4-5555-6666-7777-888888888888"
         write_jsonl(self.phone_journal, [
-            {"t": "2026-12-28T12:00:00Z", "op": "result", "id": lid, "kind": "sms", "ok": True, "sent": True},
+            {"t": "2026-12-28T12:00:00Z", "op": "result", "id": lid_claude, "kind": "sms", "ok": True, "sent": True},
+            {"t": "2026-12-28T12:00:02Z", "op": "result", "id": lid_agy, "kind": "sms", "ok": True, "sent": True},
         ])
         # Unrelated session + read-only connector session must be skipped.
         p_skip = self.claude_dir / "proj" / "skip.jsonl"
@@ -383,15 +385,15 @@ class EffectTraceTest(unittest.TestCase):
         p_bound = self.claude_dir / "proj" / "boundary-id.jsonl"
         row_tpl = {"type": "user", "timestamp": "2026-12-28T12:00:01Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": ""}]}}
         prefix_len = len(json.dumps(row_tpl).split('""', 1)[0]) + 1
-        row_tpl["message"]["content"][0]["content"] = "x" * (mod.PRESCAN_BLOCK - prefix_len - len(lid) // 2 - 1) + " " + lid
+        row_tpl["message"]["content"][0]["content"] = "x" * (mod.PRESCAN_BLOCK - prefix_len - len(lid_claude) // 2 - 1) + " " + lid_claude
         write_jsonl(p_bound, [row_tpl])
-        self.assertEqual(p_bound.read_bytes()[mod.PRESCAN_BLOCK - len(lid) // 2:mod.PRESCAN_BLOCK - len(lid) // 2 + len(lid)], lid.encode("utf-8"))
+        self.assertEqual(p_bound.read_bytes()[mod.PRESCAN_BLOCK - len(lid_claude) // 2:mod.PRESCAN_BLOCK - len(lid_claude) // 2 + len(lid_claude)], lid_claude.encode("utf-8"))
         # Truncated AGY transcript where ledger id lives only in transcript_full.jsonl.
         p_agy = self._make_agy(
             "agy-trunc-id",
             [{"type": "GENERIC", "created_at": "2026-12-28T12:00:02Z", "step_index": 0, "truncated_fields": ["content"], "content": "cut"}],
             [],
-            full_rows=[{"type": "GENERIC", "created_at": "2026-12-28T12:00:02Z", "step_index": 0, "content": f"id={lid}"}],
+            full_rows=[{"type": "GENERIC", "created_at": "2026-12-28T12:00:02Z", "step_index": 0, "content": f"id={lid_agy}"}],
         )
         os.utime(p_conn, (1798460000, 1798460000))
         os.utime(p_bound, (1798459500, 1798459500))
@@ -423,11 +425,12 @@ class EffectTraceTest(unittest.TestCase):
         finally:
             sys.stdout = old
         self.assertEqual(rc, 0)
-        self.assertEqual(order, ["boundary-id", "agy-trunc-id", "conn-newer"])
+        self.assertEqual(order, ["agy-trunc-id", "boundary-id", "conn-newer"])
         self.assertNotIn("skip", order)
         self.assertNotIn("read-only", order)
         by_id = {e["id"]: e for e in json.loads(buf.getvalue())["effects"]}
-        self.assertEqual(by_id[lid]["session"], "boundary-id")
+        self.assertEqual(by_id[lid_agy]["session"], "agy-trunc-id")
+        self.assertEqual(by_id[lid_claude]["session"], "boundary-id")
 
     # spec: specs/ap/effect-trace.md#R4
     # spec: specs/ap/effect-trace.md#R8
@@ -606,7 +609,7 @@ class EffectTraceTest(unittest.TestCase):
         write_jsonl(self.claude_dir / "proj" / "s1.jsonl", [
             {"type": "user", "timestamp": "2026-12-28T12:00:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "hi"}},
         ])
-        mod.MAX_SECS = -1.0
+        mod.MAX_SECS = mod.MAX_SECS_LONG = -1.0
         old_stdout = sys.stdout
         from io import StringIO
         buf = StringIO()
@@ -625,6 +628,152 @@ class EffectTraceTest(unittest.TestCase):
             sys.stdout = old_stdout
         self.assertEqual(rc, 3)
         self.assertIn("not read", buf.getvalue())
+
+    # spec: specs/ap/effect-trace.md#R3
+    # spec: specs/ap/effect-trace.md#R8
+    def test_timeout_during_prescan_parses_found_and_says_not_searched_to_end(self):
+        import time
+        from io import StringIO
+        loader = importlib.machinery.SourceFileLoader("ap_effect_trace_timeout", str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        id_found, id_miss = "cafe0001-1111-2222-3333-444444444444", "cafe0002-1111-2222-3333-444444444444"
+        write_jsonl(self.phone_journal, [
+            {"t": "2026-12-28T10:00:00Z", "op": "result", "id": id_found, "kind": "sms", "ok": True, "sent": True},
+            {"t": "2026-12-28T10:01:00Z", "op": "result", "id": id_miss, "kind": "sms", "ok": True, "sent": True},
+        ])
+        self._make_agy(
+            "agy-hit",
+            [{"type": "GENERIC", "created_at": "2026-12-28T10:00:01Z", "step_index": 0, "content": id_found}],
+            [],
+        )
+        p_slow = self.claude_dir / "proj" / "slow-later.jsonl"
+        write_jsonl(p_slow, [
+            {"type": "user", "timestamp": "2026-12-28T10:01:01Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": id_miss}]}},
+        ])
+        p_conn = self.claude_dir / "proj" / "conn-before-stop.jsonl"
+        write_jsonl(p_conn, [
+            {"type": "assistant", "timestamp": "2026-12-28T09:59:50Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "mcp__gmail__send_message", "input": {"to": INVENTED_EMAIL}}]}},
+            {"type": "user", "timestamp": "2026-12-28T10:00:06Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": json.dumps({"ok": True, "messageId": "m1"})}]}},
+        ])
+        os.utime(p_conn, (1798452006, 1798452006))
+        os.utime(p_slow, (1798452061, 1798452061))
+
+        orig_prescan = mod._prescan
+        def slow_prescan(path, *a, **kw):
+            if path.name == "slow-later.jsonl":
+                time.sleep(0.15)
+                raise mod.BudgetHit("time_limit")
+            return orig_prescan(path, *a, **kw)
+        mod._prescan = slow_prescan
+        mod.PROGRESS_SECS = 0.0
+
+        out, err = StringIO(), StringIO()
+        old_out, old_err = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = out, err
+        try:
+            rc = mod.main([
+                "--since", "2026-12-28T00:00:00Z", "--max-seconds", "0.1",
+                "--phone-journal", str(self.phone_journal), "--phone-proposals", str(self.phone_proposals),
+                "--line-db", str(self.line_db), "--edu-attempts", str(self.edu_attempts),
+                "--claude-dir", str(self.claude_dir), "--agy-home", str(self.agy_home),
+            ])
+        finally:
+            sys.stdout, sys.stderr = old_out, old_err
+        text = out.getvalue()
+        self.assertEqual(rc, 3)
+        self.assertIn("agy-hit", text)
+        self.assertIn("c1", text)
+        self.assertIn("session not searched to the end", text)
+        self.assertNotIn("no session found", text)
+        self.assertIn("MiB", err.getvalue())
+        self.assertEqual(self._run("--max-seconds", "0").returncode, 2)
+
+        # JSON output must not report owner_status=no_session when stopped.
+        out_j, err_j = StringIO(), StringIO()
+        sys.stdout, sys.stderr = out_j, err_j
+        try:
+            rc_j = mod.main([
+                "--since", "2026-12-28T00:00:00Z", "--max-seconds", "0.1", "--json",
+                "--phone-journal", str(self.phone_journal), "--phone-proposals", str(self.phone_proposals),
+                "--line-db", str(self.line_db), "--edu-attempts", str(self.edu_attempts),
+                "--claude-dir", str(self.claude_dir), "--agy-home", str(self.agy_home),
+            ])
+        finally:
+            sys.stdout, sys.stderr = old_out, old_err
+        self.assertEqual(rc_j, 3)
+        by_id = {e["id"]: e for e in json.loads(out_j.getvalue())["effects"]}
+        self.assertEqual(by_id[id_found]["session"], "agy-hit")
+        self.assertEqual(by_id[id_miss]["owner_status"], "session_not_searched_to_end")
+        self.assertIn("c1", by_id)
+        self.assertEqual(err_j.getvalue(), "")
+
+    # spec: specs/ap/effect-trace.md#R3
+    def test_order_agy_first_claude_covering_and_stop_id_search_when_all_found(self):
+        from io import StringIO
+        loader = importlib.machinery.SourceFileLoader("ap_effect_trace_order", str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        lid = "d00d0001-1111-2222-3333-444444444444"
+        write_jsonl(self.phone_journal, [
+            {"t": "2026-12-28T10:00:00Z", "op": "result", "id": lid, "kind": "sms", "ok": True, "sent": True},
+        ])
+        p_agy = self._make_agy(
+            "agy-small",
+            [{"type": "GENERIC", "created_at": "2026-12-28T08:00:00Z", "step_index": 0, "content": "nothing"}],
+            [],
+        )
+        p_fit = self.claude_dir / "proj" / "claude-fits.jsonl"
+        write_jsonl(p_fit, [
+            {"type": "user", "timestamp": "2026-12-28T09:50:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "start"}},
+            {"type": "user", "timestamp": "2026-12-28T10:10:00Z", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": lid}]}},
+        ])
+        p_after = self.claude_dir / "proj" / "claude-newer-after.jsonl"
+        write_jsonl(p_after, [
+            {"type": "user", "timestamp": "2026-12-28T10:05:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "later"}},
+            {"type": "assistant", "timestamp": "2026-12-28T10:20:00Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "c2", "name": "mcp__gmail__send_message", "input": {"to": INVENTED_EMAIL}}]}},
+        ])
+        p_before = self.claude_dir / "proj" / "claude-older-before.jsonl"
+        write_jsonl(p_before, [
+            {"type": "user", "timestamp": "2026-12-28T08:00:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "early"}},
+            {"type": "user", "timestamp": "2026-12-28T08:30:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "done"}},
+        ])
+        # AGY oldest mtime, claude-newer-after newest mtime, claude-older-before left at current mtime.
+        os.utime(p_agy, (1798440000, 1798440000))
+        os.utime(p_fit, (1798452600, 1798452600))
+        os.utime(p_after, (1798453200, 1798453200))
+
+        seen = []
+        orig_prescan = mod._prescan
+        def spy_prescan(path, id_re, *a, **kw):
+            seen.append((path.stem if path.name != "transcript.jsonl" else path.parts[-4], id_re is not None))
+            return orig_prescan(path, id_re, *a, **kw)
+        mod._prescan = spy_prescan
+
+        buf, old = StringIO(), sys.stdout
+        sys.stdout = buf
+        try:
+            rc = mod.main([
+                "--since", "2026-12-28T00:00:00Z", "--json",
+                "--phone-journal", str(self.phone_journal), "--phone-proposals", str(self.phone_proposals),
+                "--line-db", str(self.line_db), "--edu-attempts", str(self.edu_attempts),
+                "--claude-dir", str(self.claude_dir), "--agy-home", str(self.agy_home),
+            ])
+        finally:
+            sys.stdout = old
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, [
+            ("agy-small", True),
+            ("claude-fits", True),
+            ("claude-newer-after", False),
+            ("claude-older-before", False),
+        ])
+        by_id = {e["id"]: e for e in json.loads(buf.getvalue())["effects"]}
+        self.assertEqual(by_id[lid]["session"], "claude-fits")
 
 
 if __name__ == "__main__":
