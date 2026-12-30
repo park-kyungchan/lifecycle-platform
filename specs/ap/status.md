@@ -91,19 +91,21 @@ What a word, a rule or a refusal code means is answered by `ap explain` (`specs/
   without one it is the desk, with the newest three open intents where there is no table.
   A table that is there and has a malformed row counts as none, and a line says so.
   (b) The lines, in this order, a line without content left out: the program with its intent, status and Lead (`alive` when a file of `~/.claude/sessions` names the session and a process with its start time), and its repositories;
-  `half done`: plans that are out (a `ledger.jsonl` in `<home>/try/<outcome>/<plan>.d/` with a piece given and nothing back since the last check), units `stopped` or `accepted` of the intent, the worktrees in `<home>/wt` that hold a commit or a file that is not in `origin/main` (`?` when Git cannot say;
+  `waits for approval`: the number of `accepted` units of the intent of class `contract` or `effect` whose `approved_head` is not their `head`, each with its head (R26);
+  `half done`: plans that are out (a `ledger.jsonl` in `<home>/try/<outcome>/<plan>.d/` with a piece given and nothing back since the last check), the other units `stopped` or `accepted` of the intent, the worktrees in `<home>/wt` that hold a commit or a file that is not in `origin/main` (`?` when Git cannot say;
   no lock is taken and no hook runs;
   no look begins after two seconds, and what was not looked at is counted), and the number of worktrees in the homes of `also`;
   `next` (the line `next:` of `notes`, or the next line with words after a bare one, else the first line with words) and `due` (the line `due:`);
-  every active hold as `must not (until: <until>): <effect>`, or `must not: no hold is active`; the line `- Must not:` of the `AGENTS.md` of the home;
-  open `urgent` findings; the number of open questions to the user;
+  the active holds (R64) as `must not (until: <until>): <effect>`, or `must not: no hold is active`; the line `- Must not:` of the `AGENTS.md` of the home;
+  the newest two open `urgent` findings, the others counted with the member `findings` of `ap status --all`; the number of open questions to the user;
   the newest three of the owner's words of the last three days that are verified, not set aside, and were typed in a home of the program or routed to its intent; the number of unrouted requests typed there; at the desk also the directories of the work root that belong to no program;
   the call that prints the first rules; `more`.
   (c) A failed read of holds, intents, units, questions or findings is returned as its refusal with no brief, never as "no holds". The owner's words and the unrouted requests are asked once within four seconds, and a failure is a line.
+  In the brief of a hook (`specs/ap/request.md` R30) every list is asked so.
   (d) A call that Antigravity runs (it sets `ANTIGRAVITY_CONVERSATION_ID`) answers a model of Google: the owner's words stand in the brief only for a program whose `data` is `none`, as in the brief its hook gives (`specs/ap/request.md` R30).
 - R64: The whole brief of R63 is at most 1,500 bytes.
   When it is longer, lines give way in a fixed order, the words of others than the newest and the `AGENTS.md` first, cut with `...` to a least length or left out.
-  A hold is never silent: the newest six are shown, each with its end and at least 80 bytes, and a line counts the older ones and names the call that shows them.
+  A hold is never silent: the newest six are shown, each with its end and at least 80 bytes, and a line counts the older ones and names the call that shows every one: `ap status --all` without `--text`, whose list R17 cuts.
   `ap status --rules`, which takes no other argument, prints the current principles whose `order_key` begins with `00.`, ordered by it and then by key, each whole on one line under `first rules:`.
 - R65: Retired with the short brief that reads objects directly without sql_front_door.
 - R66: A store that does not answer. `ont` then prints `store_failure@<place>` in place of an answer. Every form of this verb, and every verb of `ap` that calls the store through `store.rs`, refuses with the code and the exit status of an unreadable answer (`store_answer_unreadable`), and `detail` is one sentence for the agent: holds are unknown, do reversible work in Git only, keep the owner's words in the task directory, and do not merge, deliver or delete. A call of `ont` that passes its time bound keeps `process_failed` and says the same in `detail.store`.

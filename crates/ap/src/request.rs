@@ -1471,7 +1471,7 @@ fn agy_brief(s: &mut impl System, store: Option<&str>, r: &Value, path: Option<&
     let Some(dir) = r["cwd"].as_str().or(first).filter(|_| !answered) else {
         return String::new();
     };
-    match crate::status::front::brief(s, store, Some(dir), true) {
+    match crate::status::front::brief(s, store, Some(dir), true, true) {
         Ok(lines) => format!("\n{}", lines.join("\n")),
         Err(_) => format!("\n{}", crate::host::STORE_DOWN),
     }
@@ -2604,7 +2604,14 @@ fn file_at_stop(s: &mut impl System, store: Option<&str>, r: &Value, claude: boo
         eq("status", "current"),
         eq("route", "unrouted"),
     ];
-    let select = ["session", "status", "route", "words_verified", "reading"];
+    let select = [
+        "session",
+        "status",
+        "route",
+        "words_verified",
+        "reading",
+        "topic",
+    ];
     let Ok((mut rows, _, _)) = store::one_page(s, store, "request", mine, &select, FILE_CALL_MS)
     else {
         return;
@@ -2628,6 +2635,12 @@ fn file_at_stop(s: &mut impl System, store: Option<&str>, r: &Value, claude: boo
     let Some(program) = programs::at_home(&programs, &dirs) else {
         return;
     };
+    // An Antigravity record names no directory and the hook only those of now: the topic says where each was typed.
+    let home = hook_topic(s, &json!({"cwd": program.directory}));
+    rows.retain(|(_, f)| claude || f["topic"] == home);
+    if rows.is_empty() {
+        return;
+    }
     // Only into a confirmed intent: an order routed to an open one could confirm it. A later amendment is newer than
     // these words, and the store refuses an older word (`by_older_than_amendment`).
     let confirmed = vec![eq("status", "confirmed")];

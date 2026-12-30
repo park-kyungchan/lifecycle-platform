@@ -102,7 +102,8 @@ struct Ask {
     select: &'static [&'static str],
     spare: bool,
 }
-struct Asks<'a>(Option<&'a str>, Vec<Ask>);
+/// The store, the lists, and whether a hook waits: then every list is asked once, within `SPARE_MS`.
+struct Asks<'a>(Option<&'a str>, Vec<Ask>, bool);
 /// The rows, and whether there are more.
 type Rows = Result<(Vec<Found>, bool), Failure>;
 impl Work for Asks<'_> {
@@ -110,9 +111,13 @@ impl Work for Asks<'_> {
     fn one(&self, s: &mut impl System, i: usize) -> Rows {
         let a = &self.1[i];
         let filter = a.filter.clone();
-        if a.spare {
-            return store::one_page(s, self.0, a.kind, filter, a.select, SPARE_MS)
-                .map(|(rows, _, more)| (rows, more));
+        if a.spare || self.2 {
+            let page = store::one_page(s, self.0, a.kind, filter, a.select, SPARE_MS);
+            let (rows, qualified, more) = at(page, a.name)?;
+            if !a.spare && (!qualified || more) {
+                return Err(error("store_answer_unqualified", a.name));
+            }
+            return Ok((rows, more));
         }
         let page = store::BULK_PAGE;
         let rows = store::search_selected(s, self.0, a.kind, filter, a.select, page);
@@ -155,7 +160,7 @@ fn asks(now: u64) -> Vec<Ask> {
             "unit",
             "units",
             vec![any("state", &["stopped", "accepted"])],
-            &["intent", "state"],
+            &["intent", "state", "class", "head", "approved_head"],
             false,
         ),
         ask(
@@ -429,12 +434,14 @@ fn place(
 
 /// The brief for `directory` (none: the working directory). `gemini`: it goes to a model of Google, which gets the
 /// owner's words only where the table says that no data of a person lies. A failed read of the first five lists is
-/// a refusal, never "no holds"; the words and what is unfiled are left out with a line that says so.
+/// a refusal, never "no holds"; the words and what is unfiled are left out with a line that says so. `hook`: a hook
+/// waits for it, so no list may take longer than those.
 pub(crate) fn brief(
     s: &mut impl System,
     store: Option<&str>,
     directory: Option<&str>,
     gemini: bool,
+    hook: bool,
 ) -> Result<Vec<String>, Failure> {
     let dir = match directory {
         Some(d) => d.to_owned(),
@@ -448,7 +455,7 @@ pub(crate) fn brief(
     let now = now.map_or(0, |d| d.as_secs());
     let host = || Host;
     let another = s.parallel_quota_probes().then_some(&host);
-    let asked = Asks(store, asks(now));
+    let asked = Asks(store, asks(now), hook);
     let mut answers = all(s, another, &asked, asked.1.len()).into_iter();
     let mut next = || answers.next().unwrap_or(Ok((vec![], false)));
     let (mut holds, intents, units) = (next()?.0, next()?.0, next()?.0);
@@ -523,11 +530,32 @@ pub(crate) fn brief(
     let scope = here
         .as_ref()
         .map_or(programs.as_slice(), std::slice::from_ref);
-    let stopped: Vec<&str> = units
+    // As `unit_accepted` of the wait: a contract or an effect whose head nobody approved.
+    let waits = |u: &Value| {
+        let by_word = u["class"] == "contract" || u["class"] == "effect";
+        let approved = u["approved_head"].as_str().filter(|h| !h.is_empty());
+        u["state"] == "accepted"
+            && by_word
+            && (approved.is_none() || approved != u["head"].as_str())
+    };
+    let (waiting, stopped): (Vec<&Found>, Vec<&Found>) = units
         .iter()
         .filter(|(_, u)| here.as_ref().is_none_or(|p| of(u) == p.intent))
-        .map(|(k, _)| k.as_str())
-        .collect();
+        .partition(|(_, u)| waits(u));
+    if !waiting.is_empty() {
+        let head = |u: &Value| cut(u["head"].as_str().unwrap_or("-"), 7).0.to_owned();
+        let each: Vec<String> = waiting
+            .iter()
+            .map(|(k, u)| format!("{k} of {}", head(u)))
+            .collect();
+        let said = format!(
+            "waits for approval ({}): {}",
+            waiting.len(),
+            each.join(", ")
+        );
+        add(9, 60, clip_line(&said, 200));
+    }
+    let stopped: Vec<&str> = stopped.iter().map(|(k, _)| k.as_str()).collect();
     let half = half_done(s, another, (scope, here.is_none()), &stopped, now);
     add(7, 90, clip_line(&half, 300));
     for p in scope {
@@ -559,8 +587,9 @@ pub(crate) fn brief(
         add(10, 28, "must not: no hold is active".to_owned());
     }
     if older > 0 {
+        // Not `--text`, which cuts its list of holds.
         let said = format!(
-            "must not: {older} older holds, read them before you act: ap status --all --text"
+            "must not: {older} older holds, read each before you act: member holds of ap status --all (long: into a file)"
         );
         add(10, said.len(), said);
     }
@@ -596,7 +625,10 @@ pub(crate) fn brief(
         add(
             8,
             0,
-            format!("urgent: {} more: ap status --all --text", urgent.len() - 2),
+            format!(
+                "urgent: {} more: member findings of ap status --all",
+                urgent.len() - 2
+            ),
         );
     }
     if !questions.is_empty() {

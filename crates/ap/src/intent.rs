@@ -1,7 +1,7 @@
 //! `ap intent`: the intent of an objective drafted with its success criteria, amended, led, confirmed,
 //! checked and closed, and shown (README "One intent", `specs/ap/intent.md`).
 use crate::host::{Failure, Host, System, error, fail, id};
-use crate::programs::{self, Table, within};
+use crate::programs::{self, Table};
 use crate::store::{self, Actor, Applied, Lead, at, bad, only, shaped, sized};
 use serde_json::{Map, Value, json};
 use std::{ffi::OsString, io::Write, process::ExitCode};
@@ -1197,15 +1197,17 @@ fn actor_of(r: &Value) -> Result<Actor<'_>, Failure> {
         role: "lead",
     })
 }
-/// A writing `op`: its plan, the role when it needs it, the apply, the read back and the answer.
 /// A new intent lives in a program (R33): its directory is refused when it is the work root, or lies below it in no
-/// home of the table of programs. Without a table that can be read, and elsewhere, nothing is refused.
+/// home of the table of programs; a path with `..` lies in no home. Without a table that can be read, and elsewhere,
+/// nothing is refused.
 fn in_a_program(s: &impl System, directory: &str) -> Result<(), Failure> {
     let work = s.work_root();
     let Table::Rows(rows) = programs::read(s) else {
         return Ok(());
     };
-    if !within(directory, &work.to_string_lossy()) || programs::of(&rows, directory).is_some() {
+    if !std::path::Path::new(directory).starts_with(&work)
+        || programs::of(&rows, directory).is_some()
+    {
         return Ok(());
     }
     let homes: Vec<&str> = rows.iter().map(|p| p.directory.as_str()).collect();
@@ -1213,6 +1215,7 @@ fn in_a_program(s: &impl System, directory: &str) -> Result<(), Failure> {
     let detail = json!({"homes": homes, "hint": hint});
     Err(fail("directory_of_no_program", "directory", detail))
 }
+/// A writing `op`: its plan, the role when it needs it, the apply, the read back and the answer.
 fn write<S: System>(
     s: &mut S,
     store: Option<&str>,

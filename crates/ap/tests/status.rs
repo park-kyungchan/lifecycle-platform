@@ -5411,6 +5411,15 @@ fn r63_a_program_shows_what_is_half_done_next_held_and_his_last_words() {
         "stopped",
         json!({"intent": oid("intent", "class")}),
     );
+    // One waits for an approval of its head; the other has it, and waits for its merge.
+    for (key, class, approved) in [
+        ("u-approve", "contract", "1111111deadbeef"),
+        ("u-merge", "effect", "4be19c2deadbeef"),
+    ] {
+        let more = json!({"intent": oid("intent", "loom-goal"), "class": class, "head": "4be19c2deadbeef",
+            "approved_head": approved});
+        unit(&mut f, key, "accepted", more);
+    }
     hold(
         &mut f,
         "h-1",
@@ -5487,7 +5496,8 @@ fn r63_a_program_shows_what_is_half_done_next_held_and_his_last_words() {
     );
     let expected = [
         "program: loom | intent loom-goal (confirmed, lead 5e551011 not running here) | repositories: loom-app",
-        "half done: plan cloth/plan out 2 h, 1 of 3 back | units stopped or waiting: u-stop | 2 of 3 worktrees with work not in main (ahead, broken?) | 2 worktrees in old homes",
+        "waits for approval (1): u-approve of 4be19c2",
+        "half done: plan cloth/plan out 2 h, 1 of 3 back | units stopped or waiting: u-merge, u-stop | 2 of 3 worktrees with work not in main (ahead, broken?) | 2 worktrees in old homes",
         "next: weave the second thread.",
         "due: 11-20 the first cloth",
         "must not (until: his word): start no cloud machine",
@@ -5512,9 +5522,51 @@ fn r63_a_program_shows_what_is_half_done_next_held_and_his_last_words() {
             json!({"at": NOW, "event": "back"})
         ),
     );
-    assert!(!desk.open(&mut f, "loom")[1].contains("plan "));
+    let lines = desk.open(&mut f, "loom");
+    assert!(!starting(&lines, "half done:")[0].contains("plan "));
     // No lock is taken in a worktree where another session may work.
     assert!(f.git_seen.iter().all(|a| a[0] == "--no-optional-locks"));
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_open_urgent_findings_are_shown_and_every_list_is_asked_in_bulk() {
+    let mut f = F::empty();
+    let desk = Desk::new(&mut f);
+    for (key, severity, state, seen) in [
+        ("f-old", "urgent", "open", "2026-11-17T08:00:00Z"),
+        ("f-new", "urgent", "open", "2026-11-17T10:00:00Z"),
+        ("f-mid", "urgent", "open", "2026-11-17T09:00:00Z"),
+        ("f-info", "info", "open", "2026-11-17T11:00:00Z"),
+        ("f-shut", "urgent", "closed", "2026-11-17T11:00:00Z"),
+    ] {
+        let more = json!({"summary": format!("mend {key}")});
+        finding(&mut f, key, severity, state, seen, more);
+    }
+    for place in ["loom", ""] {
+        let lines = desk.open(&mut f, place);
+        assert_eq!(
+            starting(&lines, "urgent"),
+            [
+                "urgent f-new: mend f-new",
+                "urgent f-mid: mend f-mid",
+                "urgent: 1 more: member findings of ap status --all",
+            ],
+            "{place}"
+        );
+    }
+    for kind in ["hold", "intent", "unit", "question", "finding", "request"] {
+        let asked: Vec<&Value> = f.calls.iter().map(|(_, body)| body).collect();
+        let of_kind = asked.iter().filter(|b| b["object_type"] == kind);
+        for body in of_kind.clone() {
+            assert_eq!(body["limit"], 1000, "{kind}: {body}");
+            assert!(body["select"].is_array(), "{kind}: {body}");
+            let urgent = json!({"eq": ["severity", "urgent"]});
+            let all = body["where"]["all"].as_array().unwrap();
+            assert_eq!(all.contains(&urgent), kind == "finding", "{body}");
+        }
+        assert!(of_kind.count() > 0, "{kind} is not asked");
+    }
 }
 
 // spec: specs/ap/status.md#R63
@@ -5612,8 +5664,12 @@ fn r63_without_a_table_an_open_intent_names_the_directory_and_a_broken_one_is_sa
         ["next: weave the second thread."]
     );
     // The deepest directory wins, then the newest; a name that only begins alike does not count.
-    let deep = json!({"directory": desk.at("loom/wt"), "notes": "next:\n\nBuild it."});
+    // The newest is the one with the later of `amended_at` and `noted_at`.
+    let deep = json!({"directory": desk.at("loom/wt"), "notes": "next:\n\nBuild it.",
+        "amended_at": "2026-11-17T08:00:00Z", "noted_at": "2026-11-17T11:00:00Z"});
     intent(&mut f, "deep", "draft", deep);
+    let twin = json!({"directory": desk.at("loom/wt"), "amended_at": "2026-11-17T10:00:00Z"});
+    intent(&mut f, "a-twin", "draft", twin);
     assert_eq!(
         starting(&desk.open(&mut f, "loom/wt"), "next:"),
         ["next: Build it."]
@@ -5621,8 +5677,9 @@ fn r63_without_a_table_an_open_intent_names_the_directory_and_a_broken_one_is_sa
     let lines = desk.open(&mut f, "loom-old");
     assert_eq!(
         lines[0],
-        "no program here; newest open intents: class, deep, hub"
+        "no program here; newest open intents: deep, a-twin, class"
     );
+    f.objects.remove(&("intent".into(), "a-twin".into()));
     // Notes without a next step, and an intent without notes.
     intent(
         &mut f,
@@ -5679,6 +5736,8 @@ fn r64_whatever_the_store_holds_the_brief_is_short_and_no_hold_is_silent() {
             "stopped",
             json!({"intent": oid("intent", "loom-goal")}),
         );
+        let more = json!({"intent": oid("intent", "loom-goal"), "class": "contract", "head": "4be19c2deadbeef"});
+        unit(&mut f, &format!("a-{i:02}"), "accepted", more);
         finding(
             &mut f,
             &format!("f-{i:02}"),
@@ -5711,9 +5770,15 @@ fn r64_whatever_the_store_holds_the_brief_is_short_and_no_hold_is_silent() {
                 "{line}"
             );
         }
-        let older = "must not: 24 older holds, read them before you act: ap status --all --text";
+        let older = "must not: 24 older holds, read each before you act: member holds of ap status --all (long: into a file)";
         assert!(lines.contains(&older.to_owned()), "{lines:#?}");
-        for kept in ["half done:", "rules:", "more:", "his words"] {
+        for kept in [
+            "waits for approval (30): a-00 of 4be19c2, ",
+            "half done:",
+            "rules:",
+            "more:",
+            "his words",
+        ] {
             assert!(
                 place != "loom" || !starting(&lines, kept).is_empty(),
                 "{kept}: {lines:#?}"
@@ -5721,6 +5786,11 @@ fn r64_whatever_the_store_holds_the_brief_is_short_and_no_hold_is_silent() {
         }
         assert!(lines.iter().any(|l| l.contains("next: 가나")), "{lines:#?}");
     }
+    // The call that the brief names holds every one of them.
+    let all = run(&mut f, &Call::Overview);
+    assert_eq!(all["holds"].as_array().unwrap().len(), 30);
+    let urgent = column(&all["findings"], "severity");
+    assert_eq!(urgent, vec![json!("urgent"); 30]);
 }
 
 // spec: specs/ap/status.md#R43

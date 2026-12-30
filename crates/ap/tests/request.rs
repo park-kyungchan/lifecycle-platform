@@ -38,6 +38,8 @@ fn oid(kind: &str, key: &str) -> Value {
 /// parameters it answers `already_applied` with the first edits, with others `request_id_reused`.
 struct F {
     calls: Vec<(Vec<String>, Value)>,
+    /// The type each call asks for and its bound in milliseconds.
+    bounds: Vec<(Value, u64)>,
     stores: Vec<Option<String>>,
     files: BTreeMap<String, Vec<u8>>,
     objects: BTreeMap<String, Value>,
@@ -101,6 +103,7 @@ impl F {
     fn new() -> Self {
         let mut f = Self {
             calls: vec![],
+            bounds: vec![],
             stores: vec![],
             files: BTreeMap::new(),
             objects: BTreeMap::new(),
@@ -396,8 +399,9 @@ impl F {
     }
 }
 impl System for F {
-    fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+    fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
         assert_eq!(program, "ont", "only the store is called");
+        self.bounds.push((input["object_type"].clone(), ms));
         let mut args = args.to_vec();
         let store = args.iter().position(|a| a == "--store").map(|i| {
             let s = args[i + 1].clone();
@@ -8585,6 +8589,15 @@ fn r30_r37_antigravity_gets_the_brief_once_and_files_by_its_workspaces() {
     ] {
         assert!(first.contains(part), "{part}: {first}");
     }
+    // The hook ends after 30 seconds: each list of the brief is asked once, within four.
+    let lists = ["hold", "intent", "unit", "question", "finding"];
+    f.bounds.retain(|(kind, _)| lists.iter().any(|l| kind == l));
+    assert_eq!(f.bounds.len(), lists.len(), "{:?}", f.bounds);
+    assert!(
+        f.bounds.iter().all(|(_, ms)| *ms <= 4_000),
+        "{:?}",
+        f.bounds
+    );
     // The same turn goes on, and a later message comes: no second brief.
     assert_eq!(hook(&mut f, None, &pre("go on")).unwrap(), "{}");
     let answered = json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-11-17T11:59:01Z"});
@@ -8616,11 +8629,29 @@ fn r30_r37_antigravity_gets_the_brief_once_and_files_by_its_workspaces() {
         assert_eq!(hook(&mut f, None, &stop(none)).unwrap(), "{}");
         assert_eq!(routes(&f), [Value::Null, Value::Null]);
     }
+    // What was typed while the conversation stood in another program stays unfiled when it comes back.
+    let all = [
+        said(0, "go on"),
+        answered,
+        said(2, "and more"),
+        said(4, "teach"),
+    ];
+    f.files.insert(agy.clone(), lines(&all));
+    push_agy_history(&mut f, &agy, "teach", "2026-11-17T11:59:04Z");
+    f.wall = wall_at("2026-11-17T11:59:04Z");
+    let elsewhere = with(pre("teach"), "workspacePaths", json!(["/w/work/class"]));
+    message(hook(&mut f, None, &elsewhere));
     assert_eq!(
         hook(&mut f, None, &stop(json!(["/w/work/walk"]))).unwrap(),
         "{}"
     );
-    assert_eq!(routes(&f), ["walk-goal", "walk-goal"]);
+    let filed = [json!("walk-goal"), json!("walk-goal"), Value::Null];
+    assert_eq!(routes(&f), filed);
+    assert!(
+        f.requests()
+            .iter()
+            .all(|(_, o)| o["words"] != "teach" || o["words_verified"] == true)
+    );
     // What the store does not say is said, and the message is recorded all the same.
     let mut f = start();
     let vague = json!({"object_type": "hold"});

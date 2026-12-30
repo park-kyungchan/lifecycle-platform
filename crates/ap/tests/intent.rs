@@ -4148,6 +4148,7 @@ fn r33_a_new_intent_lives_in_a_program() {
         "/w/work/new-idea",
         "/w/work/walker",
         "/w/work/new/walk",
+        "/w/work/walk/../new",
     ] {
         let mut f = F::new();
         f.files
