@@ -197,6 +197,178 @@ def hr_refused(rid, code, **changed):
 hr_refused("hr-older", "older_reading", observed_at=utc(NOW - 3600), load_x100=50)
 hr_refused("hr-machine", "declaration_changed", machine="another-machine", observed_at=utc(NOW + 60))
 
+# 10. work@34 additions (kept actions): trunk, merge lifecycle, merge_queue view, and sql_merge_flow.
+trunk_id = oid("trunk", "owner/repo:main")
+base_sha, pr_head_sha, cand_sha, tree_sha = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+apply("declare_trunk", "trunk-1", {"trunk": trunk_id, "repository": "owner/repo", "branch": "main", "tip": base_sha})
+merge_rev = created(apply("start_unit_review", "mrev-1", {
+    "kind": "packet", "repository": "owner/repo", "pull_request": 42, "head": pr_head_sha,
+    "model": "fixture-model", "effort": "high", "prompt": "/tmp/pm.md", "prompt_sha256": "d" * 64,
+    "intent": intent_id, "round": 1, "family": "openai", "author_family": "anthropic",
+}, role="dispatch"), "review")
+apply("close_unit_review", "mrev-1-close", {
+    "review": merge_rev, "verdict": "accept", "report": "/tmp/rm.md", "report_sha256": "e" * 64,
+    "session": "rehearsal-reviewer",
+}, role="dispatch")
+merge_id = created(apply("request_merge", "mreq-1", {
+    "trunk": trunk_id, "repository": "owner/repo", "pull_request": 42, "head": pr_head_sha,
+    "review": merge_rev, "head_branch": "feat/rehearsal", "requested_by": "rehearsal-lead",
+}), "merge")
+
+v_queue = ok(["render"], body={"view": "merge_queue", "args": {}})
+v_queue = v_queue.get("result", v_queue)
+assert v_queue["rows"] == 1 and "owner/repo" in v_queue["markdown"], v_queue
+
+apply("start_merge", "mstart-1", {
+    "merge": merge_id, "trunk": trunk_id, "review": merge_rev, "mode": "machine_merge",
+    "base": base_sha, "candidate": cand_sha, "candidate_tree": tree_sha,
+    "overlap_files": 0, "overlap_guarded": False, "relevels": 0, "queued_seconds": 10,
+}, role="train")
+apply("permit_landing", "mperm-1", {"merge": merge_id, "trunk": trunk_id, "review": merge_rev}, role="train")
+apply("close_merge", "mclose-1", {
+    "merge": merge_id, "trunk": trunk_id, "outcome": "landed", "merged_commit": cand_sha,
+    "check_conclusion": "success", "check_seconds": 20, "landing_seconds": 30,
+}, role="train")
+apply("mark_merge_installed", "minst-1", {"merge": merge_id, "install_seconds": 40}, role="deliver")
+
+merge_flow = fn("sql_merge_flow", {"since": "2026-01-01T00:00:00Z", "until": "2027-01-01T00:00:00Z"}, "train")
+assert {"count": 1, "key": "landed/machine_merge", "measure": "merges", "seconds": 30} in merge_flow, merge_flow
+assert {"count": 1, "key": "within_15_min", "measure": "install_seconds", "seconds": 40} in merge_flow, merge_flow
+
+# 18. work@42 (kept actions): questions (ask_question, answer_question, withdraw_question) and record_decision.
+intent_w, _ = owing_intent("rehearsal-v42")
+q_user, q_lead, q_gone, q_parked = oid("question", "w-q-user"), oid("question", "w-q-lead"), oid("question", "w-q-gone"), oid("question", "w-q-parked-ok")
+apply("ask_question", "w-ask-user", {"question": q_user, "intent": intent_w, "from": "rehearsal-lead", "to": "user",
+                                     "class": "decision", "text": "Ship today?", "default_answer": "No.", "due_at": utc(NOW + 600)})
+apply("ask_question", "w-ask-lead", {"question": q_lead, "intent": intent_w, "from": "rehearsal-lead",
+                                     "to": "design_lead", "class": "clarification", "text": "Which heading binds?"})
+apply("ask_question", "w-ask-gone", {"question": q_gone, "intent": intent_w, "from": "rehearsal-lead", "to": "design_lead", "class": "clarification",
+                                     "text": "Lift the hold?"})
+apply("ask_question", "w-ask-parked-ok", {"question": q_parked, "intent": intent_w, "from": "rehearsal-lead", "to": "user", "class": "parked_act",
+                                          "text": "Lift the hold?", "command": "ap run < req.json", "readback": "ap status", "undo": "ap status"})
+lead_refused("ask_question", "w-ask-parked", {"question": oid("question", "w-q-parked"), "from": "rehearsal-lead", "to": "user",
+                                              "class": "parked_act", "text": "Run it?"}, "parked_act_unnamed")
+lead_refused("ask_question", "w-ask-nowave", {"question": oid("question", "w-q-nowave"), "wave": oid("wave", "absent"),
+                                              "from": "rehearsal-lead", "to": "user", "class": "reminder", "text": "Remember."}, "wave_unknown")
+qs = fn("sql_open_questions", {}, None)
+assert [r["question"] for r in qs] == ["w-q-user", "w-q-lead", "w-q-gone", "w-q-parked-ok"], qs
+assert qs[0]["to"] == "user" and qs[0]["from"] == "rehearsal-lead", qs
+assert [r["question"] for r in fn("sql_open_questions", {"to": "design_lead"}, "dispatch")] == ["w-q-lead", "w-q-gone"]
+assert fn("sql_open_questions", {"wave": "absent"}, None) == []
+
+lead_refused("withdraw_question", "w-withdraw-user", {"question": q_user, "reason": "Try withdraw.", "session": "rehearsal-lead"}, "user_question_cannot_be_withdrawn")
+lead_refused("answer_question", "w-answer-noword", {"question": q_user, "answer": "Yes."}, "by_not_the_users_word")
+yes_word = created(apply("record_request", "w-yes", dict(req_p, kind="answer", words="Yes, ship it.")), "request")
+apply("answer_question", "w-answer-user", {"question": q_user, "answer": "Yes.", "by": yes_word})
+apply("answer_question", "w-answer-parked-ok", {"question": q_parked, "answer": "Yes.", "by": yes_word})
+lead_refused("answer_question", "w-answer-nosession", {"question": q_lead, "answer": "The second."}, "session_missing")
+apply("answer_question", "w-answer-lead", {"question": q_lead, "answer": "The second.", "session": "rehearsal-design"})
+apply("withdraw_question", "w-withdraw", {"question": q_gone, "reason": "No hold any more.", "session": "rehearsal-lead"})
+lead_refused("withdraw_question", "w-withdraw-again", {"question": q_gone, "reason": "Again.", "session": "rehearsal-lead"}, "question_not_open")
+assert fn("sql_open_questions", {}, None) == []
+assert fields(q_user)["state"] == "answered" and fields(q_gone)["state"] == "withdrawn"
+
+apply("record_decision", "w-decide", {"decision": oid("decision", "w-d1"), "intent": intent_w,
+                                      "kind": "choice_where_silent", "statement": "Take the second heading.",
+                                      "reason": "The design Lead answered.", "basis": "question w-q-lead", "session": "rehearsal-lead"})
+
+# 26. work@50 (kept action): record_decision names a wave or an intent, and as design_lead records only a
+# departure or a choice where the design is silent.
+dec = {"kind": "choice_where_silent", "statement": "Take the second heading.", "reason": "The design is silent.",
+       "basis": "the design", "session": "rehearsal-design"}
+wave_p1 = oid("wave", "rehearsal-p1")
+lead_refused("record_decision", "dec-both", dict(dec, decision=oid("decision", "dec-both"), wave=wave_p1, intent=intent_w), "wave_or_intent")
+lead_refused("record_decision", "dec-none", dict(dec, decision=oid("decision", "dec-none")), "wave_or_intent")
+lead_refused("record_decision", "dec-intent-absent", dict(dec, decision=oid("decision", "dec-ia"), intent=oid("intent", "absent")), "intent_unknown")
+lead_refused("record_decision", "dec-wave-absent", dict(dec, decision=oid("decision", "dec-wa"), wave=oid("wave", "absent")), "wave_unknown")
+apply("record_decision", "dec-intent", dict(dec, decision=oid("decision", "dec-intent"), intent=intent_w))
+got = fields_of(oid("decision", "dec-intent"))
+assert got["intent"]["native_key"] == "rehearsal-v42" and "wave" not in got, got
+for kind in ("waive", "scope_split", "approval_with_reason"):
+    as_role("design_lead", "record_decision", "dec-dl-" + kind, dict(dec, decision=oid("decision", "dec-dl-" + kind), intent=intent_w, kind=kind),
+            "submission_criteria", "kind_not_for_design_lead")
+for kind in ("departure", "choice_where_silent"):
+    apply("record_decision", "dec-dl-ok-" + kind, dict(dec, decision=oid("decision", "dec-dl-ok-" + kind), intent=intent_w, kind=kind), role="design_lead")
+
+# 20. work@44: nine properties carry restricted (engine specs/ont/schema-language.md R36). A search or get with
+# export: true answers none of the nine (engine specs/ont/read-sql.md R44) while one without it answers them as before;
+# a where on one of them under export and a log with export are refused.
+RESTRICTED = {"request": ["reading", "words"], "hold": ["effect", "lift_reason"], "question": ["answer", "text"],
+              "unit": ["notes", "stop_detail"], "intent": ["notes"]}
+marked = {t: sorted(p for p, d in o["properties"].items() if d.get("restricted") is True)
+          for t, o in schema["object_types"].items()}
+assert {t: ps for t, ps in marked.items() if ps} == RESTRICTED, marked
+
+hold_lifted = created(apply("set_hold", "hold-r20", {"subject": host_id, "effect": "rehearsal-r20", "until": "rehearsal"}), "hold")
+lift_said = utc(tick())
+lift_rq = created(apply("record_request", "lift-word-r20", dict(req_p, kind="answer", words="Lift the rehearsal hold.", record="rec-lift-r20", said_at=lift_said)), "request")
+lift_ow = created(apply("grant_owner_word", "lift-gw-r20", {"request": lift_rq, "act_class": "hold_lift", "hold": hold_lifted}), "owner_word")
+apply("lift_hold", "lift-r20", {"hold": hold_lifted, "reason": "Rehearsal hold lifted.", "owner_word": lift_ow})
+apply("note_intent", "r-intent-notes", {"intent": intent_w, "notes": "Restricted notes of the intent."})
+
+
+def search_all(object_type, export):
+    body = {"object_type": object_type, "limit": 1000}
+    if export is not None:
+        body["export"] = export
+    found = []
+    while True:
+        r = ok(["search"], body=body)["result"]
+        found += [(o["id"]["native_key"], o["head"]["fields"]) for o in r["objects"]]
+        if r.get("continuation") is None:
+            return found
+        body["continuation"] = r["continuation"]
+
+
+for t, ps in {k: v for k, v in RESTRICTED.items() if k != "unit"}.items():
+    plain, absent, exported = search_all(t, None), search_all(t, False), search_all(t, True)
+    assert plain == absent, t
+    assert [k for k, _ in plain] == [k for k, _ in exported] and plain, t
+    for p in ps:
+        assert any(p in f for _, f in plain), (t, p)
+        assert not any(p in f for _, f in exported), (t, p)
+    for (k, f), (_, g) in zip(plain, exported):
+        assert g == {n: v for n, v in f.items() if n not in ps}, (t, k)
+
+
+def fields_of_answer(value):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k == "fields" and isinstance(v, dict):
+                yield v
+            else:
+                yield from fields_of_answer(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from fields_of_answer(v)
+
+
+for t, id_ in (("request", req_id), ("hold", hold_lifted), ("question", q_user), ("intent", intent_w)):
+    plain = list(fields_of_answer(ok(["get"], body={"id": id_})["result"]))
+    exported = list(fields_of_answer(ok(["get"], body={"id": id_, "export": True})["result"]))
+    assert plain and exported, (t, id_)
+    assert all(p in plain[-1] for p in RESTRICTED[t]), (t, plain[-1])
+    assert not any(p in f for f in exported for p in RESTRICTED[t]), (t, exported)
+refused(["search"], "restricted_property_in_export",
+        body={"object_type": "hold", "where": {"eq": ["effect", "dispatch"]}, "export": True})
+refused(["log"], "export_forbidden_on_log", body={"action_type": "set_hold", "parameters": True, "export": True})
+
+# 21. work@45: lift_hold writes `role` from $actor.role with role_from `rule`; carry_hold_role refuses a hold
+# that keeps a role and a hold not lifted.
+lifted_fields = fields_of(hold_lifted)
+assert lifted_fields["role"] == "lead" and lifted_fields["role_from"] == "rule", lifted_fields
+
+
+def carry_refused(rid, params, failed):
+    refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed=failed,
+            body={"action_type": "carry_hold_role", "request_id": rid, "agent": "rehearsal", "session": "rehearsal-migrate",
+                  "role": "deliver", "parameters": params})
+
+
+carry_refused("carry-kept", {"hold": hold_lifted, "role": "watch"}, "role_kept")
+hold_45 = created(apply("set_hold", "hold-45", {"subject": host_id, "effect": "rehearsal-45", "until": "rehearsal"}), "hold")
+carry_refused("carry-active", {"hold": hold_45, "role": "lead"}, "hold_not_lifted")
+
 STORE = STORE.parent / "store-waves"
 STORE.mkdir(mode=0o700)
 (STORE / "roles.json").write_text(json.dumps({"principals": principals}) + "\n", encoding="utf-8")

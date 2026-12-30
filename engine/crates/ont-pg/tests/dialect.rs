@@ -661,15 +661,20 @@ fn rewrites_every_corpus_and_work_function() {
     let gate = translate_select(schema, pg, sql, order).unwrap().sql;
     assert!(gate.starts_with("SELECT CASE WHEN EXISTS(SELECT 1 FROM \"corpus\".\"object_search_release\" AS c LEFT JOIN \"corpus\".\"object_search_release\" AS p ON p._key = (CAST(c.parent AS jsonb) #>> '{native_key}')"), "{gate}");
     assert!(gate.ends_with(" THEN 1 ELSE 0 END AS passed"), "{gate}");
-    let (_, schema, pg, sql, order) = get("sql_write_set_overlap");
-    let overlap = translate_select(schema, pg, sql, order).unwrap().sql;
+    let overlap = work_sql(
+        "SELECT a._key FROM (SELECT u._key, coalesce(u.repository, '') AS repo, coalesce(json_extract(u.intent, '$.native_key'), '') AS intent_key, u.write_set FROM object_unit AS u) AS a JOIN (SELECT u._key, coalesce(u.repository, '') AS repo, coalesce(json_extract(u.intent, '$.native_key'), '') AS intent_key, u.write_set FROM object_unit AS u) AS b ON a.repo = b.repo AND a._key < b._key AND a.intent_key <> b.intent_key JOIN json_each(a.write_set) AS x JOIN json_each(b.write_set) AS y WHERE x.value LIKE '%/**' AND substr(y.value, 1, length(x.value) - 2) = substr(x.value, 1, length(x.value) - 2)",
+        &[],
+    )
+    .sql;
     assert!(
         overlap.contains("ON a.repo = b.repo AND a._key < b._key AND a.intent_key <> b.intent_key JOIN LATERAL (SELECT x.value COLLATE \"C\" AS value FROM jsonb_array_elements_text("),
         "{overlap}"
     );
     assert!(overlap.contains("x.value ILIKE '%/**' AND substr(CAST(y.value AS text), 1, length(CAST(x.value AS text)) - 2)"), "{overlap}");
-    let (_, schema, pg, sql, order) = get("sql_cost_by_role");
-    let cost = translate_select(schema, pg, sql, order).unwrap();
+    let cost = work_sql(
+        "SELECT r.role AS role, count(DISTINCT r._key) AS runs, printf('%.6f', coalesce(sum(coalesce(json_extract(d.value, '$.usd_micros'), r.settled_usd_micros, 0)), 0) / 1000000.0) AS usd, coalesce(sum(coalesce(json_extract(d.value, '$.messages'), 0)), 0) AS messages FROM object_run AS r LEFT JOIN json_each(coalesce(r.days, '[]')) AS d WHERE (:since IS NULL OR coalesce(json_extract(d.value, '$.day'), substr(r.started_at, 1, 10)) >= substr(:since, 1, 10)) AND (:until IS NULL OR coalesce(json_extract(d.value, '$.day'), substr(r.started_at, 1, 10)) <= substr(:until, 1, 10)) GROUP BY r.role ORDER BY coalesce(sum(coalesce(json_extract(d.value, '$.usd_micros'), r.settled_usd_micros, 0)), 0) DESC, role ASC",
+        &["since", "until"],
+    );
     assert!(
         cost.sql
             .contains("concat(round(CAST(coalesce(coalesce(sum("),
@@ -797,6 +802,13 @@ fn repo_function(name: &str) -> TranslatedSql {
     translate_select(schema, pg, sql, order).unwrap_or_else(|e| panic!("{name}: {e:?}"))
 }
 
+fn work_sql(sql: &str, params: &[&str]) -> TranslatedSql {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ontology/work.schema.json");
+    let schema = Schema::parse(&std::fs::read(path).unwrap()).unwrap();
+    let order: Vec<String> = params.iter().map(|s| s.to_string()).collect();
+    translate_select(&schema, "work", sql, &order).unwrap()
+}
+
 // spec: specs/ont/store-pg.md#R18
 // spec: specs/ont/store-pg.md#R20
 #[test]
@@ -847,7 +859,10 @@ fn json_extract_in_a_sum_is_numeric() {
         assert!(!out.contains("AS numeric"), "{sql}: {out}");
         assert!(out.contains(text) || out.contains("'sum("), "{sql}: {out}");
     }
-    let cost = repo_function("sql_cost_by_role");
+    let cost = work_sql(
+        "SELECT r.role AS role, count(DISTINCT r._key) AS runs, printf('%.6f', coalesce(sum(coalesce(json_extract(d.value, '$.usd_micros'), r.settled_usd_micros, 0)), 0) / 1000000.0) AS usd, coalesce(sum(coalesce(json_extract(d.value, '$.messages'), 0)), 0) AS messages FROM object_run AS r LEFT JOIN json_each(coalesce(r.days, '[]')) AS d WHERE (:since IS NULL OR coalesce(json_extract(d.value, '$.day'), substr(r.started_at, 1, 10)) >= substr(:since, 1, 10)) AND (:until IS NULL OR coalesce(json_extract(d.value, '$.day'), substr(r.started_at, 1, 10)) <= substr(:until, 1, 10)) GROUP BY r.role ORDER BY coalesce(sum(coalesce(json_extract(d.value, '$.usd_micros'), r.settled_usd_micros, 0)), 0) DESC, role ASC",
+        &["since", "until"],
+    );
     assert_eq!(
         cost,
         TranslatedSql {
@@ -987,7 +1002,10 @@ fn json_each_key_is_the_zero_based_index() {
         ok("SELECT 'd.key', d.value FROM object_desk_task AS t, json_each(t.tags) AS d"),
         format!("SELECT 'd.key', d.value FROM {T} AS t, {}", unkeyed("d"))
     );
-    let next = repo_function("sql_next_units");
+    let next = work_sql(
+        "SELECT (SELECT d.value FROM json_each(a.depends_on) AS d ORDER BY d.key ASC LIMIT 1)AS dep_key FROM object_unit AS a JOIN json_each(a.write_set) AS y JOIN json_each(a.write_set) AS x WHERE x.value = y.value",
+        &[],
+    );
     assert!(
         next.sql
             .contains("WITH ORDINALITY AS d(value, ordinality)) AS d")
@@ -1011,7 +1029,7 @@ fn json_each_key_is_the_zero_based_index() {
 // spec: specs/ont/store-pg.md#R20
 #[test]
 fn the_three_rules_fire_on_their_functions_only() {
-    let fire = ["sql_cost_by_role", "sql_merge_flow", "sql_next_units"];
+    let fire = ["sql_merge_flow"];
     let all = repo_functions();
     for f in fire {
         assert!(all.iter().any(|a| a.0 == f), "{f}");
@@ -1025,14 +1043,24 @@ fn the_three_rules_fire_on_their_functions_only() {
             numeric_extract(&t.sql),
             t != kept,
         ];
-        let want = [
-            matches!(name.as_str(), "sql_next_units" | "sql_design_forest"),
-            name == "sql_cost_by_role",
-            name == "sql_merge_flow",
-        ];
+        let want = [false, false, name == "sql_merge_flow"];
         assert_eq!(fired, want, "{name}: {}", t.sql);
         assert_eq!(t.params, kept.params, "{name}");
     }
+    let ord = work_sql(
+        "SELECT d.value FROM object_unit AS u JOIN json_each(u.depends_on) AS d ORDER BY d.key",
+        &[],
+    );
+    assert!(
+        ord.sql.to_ascii_lowercase().contains("ordinality"),
+        "{}",
+        ord.sql
+    );
+    let num = work_sql(
+        "SELECT sum(json_extract(d.value, '$.usd_micros')) FROM object_run AS r LEFT JOIN json_each(coalesce(r.days, '[]')) AS d",
+        &[],
+    );
+    assert!(numeric_extract(&num.sql), "{}", num.sql);
 }
 
 // spec: specs/ont/store-pg.md#R19
@@ -1155,15 +1183,18 @@ fn rewrites_length_cast_blob_to_utf8_octet_length() {
         ok("SELECT length(CAST(title AS BLOB) || 'a') FROM object_desk_task"),
         format!("SELECT length(CAST(CAST(title AS bytea) || 'a' AS text)) FROM {T}")
     );
-    let valid = repo_function("sql_first_units_valid");
+    let valid = repo_function("sql_front_door");
     assert!(
         valid
             .sql
-            .contains("octet_length(convert_to(CAST(value AS text), 'UTF8'))"),
+            .contains("octet_length(convert_to(CAST(r.body AS text), 'UTF8'))"),
         "{}",
         valid.sql
     );
-    let amendments = repo_function("sql_design_amendments");
+    let amendments = work_sql(
+        "SELECT length(CAST(coalesce(d.statement, '') AS BLOB)) AS statement_bytes FROM object_decision AS d",
+        &[],
+    );
     assert!(
         amendments
             .sql
@@ -1412,16 +1443,16 @@ fn work_and_corpus_cte_hoisting_preserves_inline_and_pk_paths() {
     // Non-subquery and single uncorrelated functions stay unchanged without WITH.
     for name in [
         "release_gate",
-        "sql_cost_by_role",
+        "sql_archives_pending_prune",
         "sql_merge_flow",
-        "sql_write_set_overlap",
+        "sql_units_owing_use",
     ] {
         let f = repo_function(name);
         assert!(!f.sql.starts_with("WITH "), "{name}: {}", f.sql);
     }
 
-    // P1: sql_work_brief keeps object_unit, object_hold, object_finding, object_credit_pool inline (v57).
-    let brief = repo_function("sql_work_brief");
+    // P1: sql_front_door reads object_unit, object_hold, object_finding, object_intent.
+    let brief = repo_function("sql_front_door");
     assert!(
         brief.sql.contains("FROM \"work\".\"object_unit\" AS u"),
         "{}",
@@ -1438,11 +1469,11 @@ fn work_and_corpus_cte_hoisting_preserves_inline_and_pk_paths() {
         brief.sql
     );
     assert!(
-        brief.sql.contains("FROM \"work\".\"object_credit_pool\""),
+        brief.sql.contains("FROM \"work\".\"object_intent\""),
         "{}",
         brief.sql
     );
-    assert!(brief.params.is_empty(), "{:?}", brief.params);
+    assert_eq!(brief.params, ["directory", "limit", "now"]);
 
     // P1: sql_units_owing_use rewrites single-table PK NOT EXISTS into an InitPlan = ANY(ARRAY(...)).
     let owing = repo_function("sql_units_owing_use");
@@ -1459,8 +1490,11 @@ fn work_and_corpus_cte_hoisting_preserves_inline_and_pk_paths() {
         owing.sql
     );
 
-    // P2: sql_relevels hoists object_review and object_unit.
-    let relevels = repo_function("sql_relevels");
+    // P2: a query referencing object_review and object_unit twice hoists both into materialized CTEs.
+    let relevels = work_sql(
+        "SELECT (SELECT count(*) FROM object_review), (SELECT count(*) FROM object_review), (SELECT count(*) FROM object_unit), (SELECT count(*) FROM object_unit)",
+        &[],
+    );
     assert!(
         relevels
             .sql
@@ -1471,17 +1505,9 @@ fn work_and_corpus_cte_hoisting_preserves_inline_and_pk_paths() {
         relevels.sql
     );
 
-    // P3: PK-pinned lookups (object_host in sql_check_host; object_unit in sql_stop_disposition & sql_merge_clearance)
-    // and uncorrelated ref-nk-pinned lookups (object_hold in sql_check_host; object_review & object_run in
-    // sql_stop_disposition) stay inline to use PK / idx_ont_<type>_<ref>_nk indexes directly.
-    for (name, inline_views) in [
-        ("sql_check_host", &["object_host", "object_hold"][..]),
-        (
-            "sql_stop_disposition",
-            &["object_unit", "object_review", "object_run"][..],
-        ),
-        ("sql_merge_clearance", &["object_unit"][..]),
-    ] {
+    // P3: PK-pinned lookups (object_host in sql_check_host) and uncorrelated ref-nk-pinned lookups
+    // (object_hold in sql_check_host) stay inline to use PK / idx_ont_<type>_<ref>_nk indexes directly.
+    for (name, inline_views) in [("sql_check_host", &["object_host", "object_hold"][..])] {
         let f = repo_function(name);
         let body = if let Some((cte_head, body)) = f.sql.split_once(" SELECT ") {
             for v in inline_views {
@@ -1502,9 +1528,9 @@ fn work_and_corpus_cte_hoisting_preserves_inline_and_pk_paths() {
         }
     }
 
-    // types_read retains hoisted views on served_releases and sql_work_brief.
+    // types_read retains hoisted views on sql_front_door.
     let all = repo_functions();
-    let (_, schema, pg, sql, order) = all.iter().find(|f| f.0 == "sql_work_brief").unwrap();
+    let (_, schema, pg, sql, order) = all.iter().find(|f| f.0 == "sql_front_door").unwrap();
     let (_, views) = translate_select_views(schema, pg, sql, order).unwrap();
     assert!(views.contains("object_unit"), "{views:?}");
     assert!(views.contains("object_intent"), "{views:?}");
@@ -1578,21 +1604,31 @@ fn parity_v51_dialect_rules() {
         format!("SELECT CASE WHEN $1 IS NULL THEN NULL ELSE t.tags END FROM {T} AS t")
     );
 
-    // 4. Work functions: sql_design_depth, sql_wave_cap_room, sql_wave_paths_overlap, sql_design_amendments, sql_units_owing_use.
-    let depth = repo_function("sql_design_depth");
+    // 4. Work schema shapes: json_each.type, ON 1, iif returning NULL/jsonb, LIMIT 1 IS NOT NULL, and sql_units_owing_use.
+    let depth = work_sql(
+        "SELECT count(*) FROM json_each(:intents) AS je WHERE je.type = 'text'",
+        &["intents"],
+    );
     assert!(
         depth.sql.contains("AS type FROM jsonb_array_elements("),
         "{}",
         depth.sql
     );
-    let cap = repo_function("sql_wave_cap_room");
-    assert!(cap.sql.contains(") AS t ON TRUE) AS q"), "{}", cap.sql);
-    assert!(
-        cap.sql.contains("WHERE \"state\" IN ('ready', 'running')"),
-        "{}",
-        cap.sql
+    let cap = work_sql(
+        "SELECT (SELECT count(*) FROM object_unit AS u WHERE u.state IN ('ready', 'running')) FROM (SELECT 1 AS one FROM (SELECT 1 AS x) AS o LEFT JOIN (SELECT w._key FROM object_wave AS w WHERE EXISTS (SELECT 1 FROM object_unit AS u WHERE u.state IN ('ready', 'running'))) AS t ON 1) AS q",
+        &[],
     );
-    let paths = repo_function("sql_wave_paths_overlap");
+    let cap = cap.sql;
+    assert!(cap.contains(") AS t ON TRUE) AS q"), "{}", cap);
+    assert!(
+        cap.contains("WHERE \"state\" IN ('ready', 'running')"),
+        "{}",
+        cap
+    );
+    let paths = work_sql(
+        "SELECT count(*) FROM object_wave AS w JOIN json_each(coalesce(iif(:unit IS NULL, :write_paths, (SELECT iif(t.active, NULL, t.write_paths) FROM (SELECT 1 AS active, w.write_paths AS write_paths) AS t)), '[]')) AS x",
+        &["unit", "write_paths"],
+    );
     assert!(
         paths
             .sql
@@ -1600,7 +1636,10 @@ fn parity_v51_dialect_rules() {
         "{}",
         paths.sql
     );
-    let amend = repo_function("sql_design_amendments");
+    let amend = work_sql(
+        "SELECT 1 FROM object_decision AS d WHERE d.kind IN ('departure', 'choice_where_silent') AND (json_extract(d.intent, '$.native_key') = :intent OR EXISTS (SELECT 1 FROM object_wave AS w WHERE w._key = json_extract(d.wave, '$.native_key') AND json_extract(w.intent, '$.native_key') = :intent)) ORDER BY d.at DESC LIMIT max(1, min(10, coalesce(:limit, 10)))",
+        &["intent", "limit"],
+    );
     assert!(!amend.sql.starts_with("WITH "), "{}", amend.sql);
     assert!(amend.sql.contains("LIMIT 1) IS NOT NULL)"), "{}", amend.sql);
     let all = repo_functions();
@@ -1717,10 +1756,13 @@ fn parity_v51_r2_counterexamples() {
 
     // 7. Uncorrelated expression subqueries pinned by json_extract(<alias>.<ref>, '$.native_key') = :param
     // stay inline to use idx_ont_<type>_<ref>_nk instead of hoisting full-table materialized CTEs.
-    let stop_disp = repo_function("sql_stop_disposition");
+    let stop_disp = work_sql(
+        "SELECT (SELECT count(*) FROM object_run AS r WHERE json_extract(r.unit, '$.native_key') = :unit), (SELECT count(*) FROM object_review AS rv WHERE json_extract(rv.unit, '$.native_key') = :unit), (SELECT count(*) FROM object_run AS r WHERE json_extract(r.unit, '$.native_key') = :unit)",
+        &["unit"],
+    );
     assert!(
         !stop_disp.sql.starts_with("WITH "),
-        "sql_stop_disposition should not hoist ref-nk pinned subqueries: {}",
+        "ref-nk pinned subqueries should not hoist: {}",
         stop_disp.sql
     );
     assert!(

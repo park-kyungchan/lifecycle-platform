@@ -11338,7 +11338,7 @@
     },
     {
      "code": "not_approved",
-     "message": "The Lead approves this head first (approve_unit): the unit's class is contract or effect.",
+     "message": "The Lead approves this head first: the unit's class is contract or effect.",
      "none": [
       {
        "all": [

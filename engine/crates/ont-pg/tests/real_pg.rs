@@ -831,9 +831,8 @@ fn length_cast_blob_and_first_units_valid_on_real_pg() {
 
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ontology/work.schema.json");
     let schema = Schema::parse(&std::fs::read(path).unwrap()).unwrap();
-    let def = &schema.functions["sql_first_units_valid"];
-    let order: Vec<String> = def.parameters.keys().cloned().collect();
-    let translated = translate_select(&schema, "work", &def.sql, &order).unwrap();
+    let sql = "SELECT CASE WHEN EXISTS (SELECT 1 FROM json_each(:list) WHERE length(CAST(value AS BLOB)) < 1 OR length(CAST(value AS BLOB)) > 80 OR length(CAST(value AS BLOB)) <> length(value) OR instr(value, char(0)) <> 0 OR value GLOB '*[^A-Za-z0-9._-]*') THEN 0 ELSE 1 END";
+    let translated = translate_select(&schema, "work", sql, &["list".into()]).unwrap();
     for (list, want) in [
         (r#"["abc"]"#, "1"),
         (r#"["한글"]"#, "0"),
@@ -1227,13 +1226,10 @@ fn work55_plan_install_and_sql_functions() {
     drop(stale_break);
     // Execute both SQL functions directly on real PG17.
     let mut conn = db.conn();
-    for fn_name in ["sql_forest_brief", "sql_orchestrator_queue"] {
+    for fn_name in ["sql_archives_pending_prune", "sql_units_owing_use"] {
         let def = &v55_schema.functions[fn_name];
         let translated = translate_select(&v55_schema, "work", &def.sql, &[]).unwrap();
-        let rows = conn.query(&translated.sql, &[]).unwrap();
-        if fn_name == "sql_forest_brief" {
-            assert_eq!(rows.rows.len(), 1, "{fn_name}: {}", translated.sql);
-        }
+        let _rows = conn.query(&translated.sql, &[]).unwrap();
     }
     drop(conn);
     // Additive base_v -> next_v plans and installs atomically without SQLite backup.
