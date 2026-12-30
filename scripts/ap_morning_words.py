@@ -193,12 +193,13 @@ def _use(r):
 
 
 def _enough(c):
-    """Whether the credit carries what runs every day until it ends, before paid work stops at 90 per cent of it."""
-    if c.get("to_stop") is None:
+    """Whether the credit carries what runs every day until it ends, and how much new paid work may still use."""
+    if c.get("spare") is None:
         return []
-    spare = c["to_stop"] - c["fixed"]
-    how = "모자랍니다" if spare < 0 else "거의 딱 맞습니다" if spare < 10000 else "여유가 있습니다"
-    return [(1, f"- 그 크레딧은 90%를 쓰면 멈춥니다. 거기까지 {max(0, c['to_stop']):,}원, 끝나는 날까지 고정비 {c['fixed']:,}원이라 {how}.")]
+    carries = (f"매일 나가는 고정비를 끝나는 날까지 빼도 {c['spare']:,}원이 남습니다" if c["spare"] >= 0
+               else f"매일 나가는 고정비만으로도 {-c['spare']:,}원이 모자랍니다")
+    stop = f"새로 쓰는 유료 작업은 {c['to_stop']:,}원 뒤에 자동으로 멈춥니다" if c["to_stop"] > 0 else "새로 쓰는 유료 작업은 이미 멈췄습니다"
+    return [(1, f"- {carries}. {stop}.")]
 
 
 def _always(r):

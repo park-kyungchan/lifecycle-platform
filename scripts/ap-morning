@@ -123,9 +123,15 @@ def read_cost(path, now):
         raise RuntimeError("cost_is_old")
     credit = good["credits"]["trial"]
     cost = {"beyond": max(0, round(good["net"])), "left": round(credit["left"]), "until": utc(credit["expires_ts"])[:10]}
-    if good.get("fixed_daily_krw") is not None and credit.get("original"):
-        cost["to_stop"] = round(credit["left"] - 0.1 * credit["original"])  # paid work stops at 90 % of the credit
-        cost["fixed"] = round(good["fixed_daily_krw"] * max(0, credit["expires_ts"] - now) / 86400)
+    log = Path(path).with_name("watch.log")  # its last line has taken off what is spent and not billed yet
+    if log.exists():
+        last = json.loads(log.read_text().splitlines()[-1])
+        if now - dt.datetime.fromisoformat(last["at"].replace("Z", "+00:00")).timestamp() > 26 * 3600:
+            raise RuntimeError("cost_is_old")
+        cost["to_stop"] = last["until_90_krw"]
+        # What runs every day goes on after paid work stops, and draws on the last tenth of the credit.
+        cost["spare"] = round(last["until_90_krw"] + 0.1 * last["credit_krw"]
+                              - last["fixed_daily_krw"] * max(0, credit["expires_ts"] - now) / 86400)
     return cost
 
 def pick_ask(questions, known, guard, day, soon, first_day):
