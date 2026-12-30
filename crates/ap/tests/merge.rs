@@ -259,6 +259,8 @@ struct FakeStore {
     stale_first_after_close: Option<String>,
     /// When true, a `search` for open merges refuses `store_busy` once a merge has closed.
     fail_open_search_after_close: bool,
+    /// When true, a `search` for holds refuses `store_busy`.
+    fail_hold_search: bool,
     closed_once: bool,
 }
 
@@ -281,6 +283,7 @@ impl FakeStore {
             applied_actions: vec![],
             stale_first_after_close: None,
             fail_open_search_after_close: false,
+            fail_hold_search: false,
             closed_once: false,
         }
     }
@@ -383,6 +386,9 @@ impl FakeStore {
             }
             Some("search") => {
                 let kind = input["object_type"].as_str().unwrap();
+                if kind == "hold" && self.fail_hold_search {
+                    return json!({"status": "refused", "code": "store_busy"});
+                }
                 let clauses = input["where"]["all"]
                     .as_array()
                     .cloned()
@@ -6264,5 +6270,150 @@ fn r2_r13_request_and_approve_start_trunk_unit_and_skip_nonplain_key() {
         bed2.systemctl_calls.is_empty(),
         "{:?}",
         bed2.systemctl_calls
+    );
+}
+
+// spec: specs/ap/merge.md#R27
+#[test]
+fn r27_engine_hold_closes_engine_and_schema_without_blocking_docs_behind() {
+    let repo = BareRepo::new("r27-engine-hold");
+    let base = repo.tip("main");
+    let h_eng = repo.commit_on("feat/eng", "engine/crates/ont/src/lib.rs", "v1\n", "eng");
+    let h_doc = repo.commit_on("feat/doc", "docs/readme.md", "doc\n", "doc");
+    let h_schema = repo.commit_on("feat/schema", "ontology/work.schema.json", "{}\n", "schema");
+
+    let mut bed = Bed::new(&repo);
+    bed.store.holds.insert(
+        "h-land-engine".to_owned(),
+        json!({
+            "status": "active",
+            "effect": "land engine",
+            "subject": FakeStore::obj_id("host", "local"),
+        }),
+    );
+    bed.add_pr(1, "feat/eng", &h_eng, &base);
+    bed.add_accept_review("rev-1", 1, &h_eng);
+    bed.add_pr(2, "feat/doc", &h_doc, &base);
+    bed.add_accept_review("rev-2", 2, &h_doc);
+    bed.add_pr(3, "feat/schema", &h_schema, &base);
+    bed.add_accept_review("rev-3", 3, &h_schema);
+
+    let m1 = bed.req(&req_body(1, &h_eng)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bed.clock += Duration::from_secs(1);
+    let m2 = bed.req(&req_body(2, &h_doc)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bed.clock += Duration::from_secs(1);
+    let m3 = bed.req(&req_body(3, &h_schema)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // First run closes the engine/ PR as held and exits 13 because docs/ waits behind it.
+    let out1 = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(out1.exit, 13);
+    assert_eq!(out1.value["merges"][0]["merge"], m1);
+    assert_eq!(out1.value["merges"][0]["outcome"], "held");
+    assert_eq!(
+        out1.value["merges"][0]["detail"],
+        "land_engine:h-land-engine"
+    );
+    assert_eq!(bed.store.merges[&m1]["status"], "closed");
+    assert_eq!(bed.store.merges[&m1]["outcome"], "held");
+
+    // Second run lands the docs/ PR behind it (and exits 13 because schema waits behind it).
+    let out2 = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(out2.exit, 13);
+    assert_eq!(out2.value["merges"][0]["merge"], m2);
+    assert_eq!(out2.value["merges"][0]["outcome"], "landed");
+    assert_eq!(bed.store.merges[&m2]["outcome"], "landed");
+
+    // Third run closes ontology/work.schema.json as held too.
+    let out3 = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(out3.exit, 11);
+    assert_eq!(out3.value["merges"][0]["merge"], m3);
+    assert_eq!(out3.value["merges"][0]["outcome"], "held");
+    assert_eq!(
+        out3.value["merges"][0]["detail"],
+        "land_engine:h-land-engine"
+    );
+    assert_eq!(bed.store.merges[&m3]["status"], "closed");
+    assert_eq!(bed.store.merges[&m3]["outcome"], "held");
+}
+
+// spec: specs/ap/merge.md#R27
+#[test]
+fn r27_other_effect_other_host_and_lifted_hold_do_not_stop_engine() {
+    let repo = BareRepo::new("r27-no-effect");
+    let base = repo.tip("main");
+    let h_eng = repo.commit_on("feat/eng", "engine/Cargo.toml", "v1\n", "eng");
+    let mut bed = Bed::new(&repo);
+    bed.store.holds.insert(
+        "h-other-effect".to_owned(),
+        json!({
+            "status": "active",
+            "effect": "deploy page",
+            "subject": FakeStore::obj_id("host", "local"),
+        }),
+    );
+    bed.store.holds.insert(
+        "h-other-host".to_owned(),
+        json!({
+            "status": "active",
+            "effect": "land engine",
+            "subject": FakeStore::obj_id("host", "pc"),
+        }),
+    );
+    bed.store.holds.insert(
+        "h-lifted".to_owned(),
+        json!({
+            "status": "lifted",
+            "effect": "land engine",
+            "subject": FakeStore::obj_id("host", "local"),
+        }),
+    );
+    bed.add_pr(1, "feat/eng", &h_eng, &base);
+    bed.add_accept_review("rev-1", 1, &h_eng);
+    let m1 = bed.req(&req_body(1, &h_eng)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(out.exit, 0);
+    assert_eq!(out.value["merges"][0]["merge"], m1);
+    assert_eq!(out.value["merges"][0]["outcome"], "landed");
+}
+
+// spec: specs/ap/merge.md#R27
+#[test]
+fn r27_unreadable_holds_refuses_without_starting_or_closing() {
+    let repo = BareRepo::new("r27-unreadable");
+    let base = repo.tip("main");
+    let h_eng = repo.commit_on("feat/eng", "engine/Cargo.toml", "v1\n", "eng");
+    let mut bed = Bed::new(&repo);
+    bed.store.fail_hold_search = true;
+    bed.add_pr(1, "feat/eng", &h_eng, &base);
+    bed.add_accept_review("rev-1", 1, &h_eng);
+    let m1 = bed.req(&req_body(1, &h_eng)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(out.exit, 12);
+    assert_eq!(bed.store.merges[&m1]["status"], "queued");
+    assert_eq!(bed.store.merges[&m1]["outcome"], "pending");
+    assert!(
+        !bed.store
+            .applied_actions
+            .iter()
+            .any(|(a, _, _)| a == "start_merge" || a == "refuse_merge"),
+        "{:?}",
+        bed.store.applied_actions
     );
 }
