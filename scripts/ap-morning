@@ -128,8 +128,10 @@ def read_cost(path, now):
         last = json.loads(log.read_text().splitlines()[-1])
         if now - dt.datetime.fromisoformat(last["at"].replace("Z", "+00:00")).timestamp() > 26 * 3600:
             raise RuntimeError("cost_is_old")
-        cost["to_stop"] = last["until_90_krw"]
-        # What runs every day goes on after paid work stops, and draws on the last tenth of the credit.
+        if credit["expires_ts"] < now + 86400:
+            return cost  # the watch counts a credit in its last day as nothing, so there is no sum to say
+        cost["to_90"] = last["until_90_krw"]
+        # What runs every day draws on the last tenth of the credit too.
         cost["spare"] = round(last["until_90_krw"] + 0.1 * last["credit_krw"]
                               - last["fixed_daily_krw"] * max(0, credit["expires_ts"] - now) / 86400)
     return cost
