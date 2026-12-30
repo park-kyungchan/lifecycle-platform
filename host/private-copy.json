@@ -33,7 +33,7 @@
     "/root/workspace/work/ws-edu-host-ontology": "not copied: task notes; the owner has not been asked",
     "/root/workspace/work/ws-edu-math-theory-corpus": "not copied: task notes; the owner has not been asked",
     "/root/workspace/work/phone-backend-arch": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/tools/line-gateway": "its history is copied (.git in the set small); the checkout is made again from it",
+    "/root/workspace/tools/line-gateway": "made again by checking out its history (.git in the set small)",
     "/root/workspace/tools/rea": "made again by downloading the tools",
     "/root/workspace/tools/rea-android": "made again by downloading the tools"
   }

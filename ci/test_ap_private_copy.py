@@ -310,7 +310,8 @@ class PrivateCopyTest(unittest.TestCase):
         self.assertIn("small: sent ", res.stdout)
         self.assertIn("gap 2 uncovered:", res.stderr)
         self.assertIn(str(planted), res.stderr)
-        self.assertIn(str(blocked), res.stderr)
+        self.assertIn("<academy directory>", res.stderr)
+        self.assertNotIn("lc-edu-bad", res.stderr)
         for absent in ("stale-tool", "skip-only-tool", "empty-tool", "ws-allowed-by-live-copy", "lc-platform-work", "learn-linux"):
             self.assertNotIn(absent, res.stderr)
 
@@ -579,7 +580,7 @@ class PrivateCopyTest(unittest.TestCase):
             "/root/workspace/work/ws-edu-host-ontology": "not copied: task notes; the owner has not been asked",
             "/root/workspace/work/ws-edu-math-theory-corpus": "not copied: task notes; the owner has not been asked",
             "/root/workspace/work/phone-backend-arch": "not copied: task notes; the owner has not been asked",
-            "/root/workspace/tools/line-gateway": "its history is copied (.git in the set small); the checkout is made again from it",
+            "/root/workspace/tools/line-gateway": "made again by checking out its history (.git in the set small)",
             "/root/workspace/tools/rea": "made again by downloading the tools",
             "/root/workspace/tools/rea-android": "made again by downloading the tools",
         }
@@ -593,10 +594,66 @@ class PrivateCopyTest(unittest.TestCase):
         for line in R52_LINES:
             self.assertEqual(svc.splitlines().count(line), 1, line)
         self.assertIn("Slice=night.slice", svc)
-        self.assertIn("TemporaryFileSystem=/dev/shm:size=4G,mode=0700", svc)
+        self.assertIn("After=ap-live-copy.service", svc)
+        self.assertIn("TemporaryFileSystem=/dev/shm:size=1500M,mode=0700", svc)
+        self.assertIn("MemoryMax=2G", svc)
         self.assertNotIn("CPUQuota=", svc)
         self.assertNotIn("ONT_ROLE=", svc)
         self.assertIn("OnCalendar=*-*-* 18:40:00 UTC", tmr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_set_too_large_refused_without_sending(self) -> None:
+        loader = importlib.machinery.SourceFileLoader("ap_private_copy_size", str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        expected_bytes = (self.edu / self.secret_fname).stat().st_size
+        ns = mock.Mock(recipient=str(self.pub), dest="fake:vps-private-copy-enc", secret="s", project="p", keep=14, retry_wait=0)
+        with mock.patch.object(mod, "MAX_SET_BYTES", 5):
+            with self.assertRaises(mod.CopyError) as cm:
+                mod.copy_set("edu-lessons", [str(self.edu)], [], ns)
+        self.assertEqual(str(cm.exception), f"edu-lessons: set_too_large ({expected_bytes})")
+        self.assertFalse((self.remote / "fake" / "vps-private-copy-enc").exists())
+
+    # spec: specs/ap/archive.md#R66
+    def test_left_out_wrong_reason_refused(self) -> None:
+        for bad_reason in ("its history is copied", "made again by ", "not copied: ", "other: detail"):
+            with self.subTest(reason=bad_reason):
+                self.write_cfg(left_out={"/root/workspace/tools/x": bad_reason})
+                res = self.run_copy(extra_args=("--set", "edu-lessons"))
+                self.assertEqual(res.returncode, 2)
+                self.assertIn("config_invalid", res.stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_recipient_read_from_backup_config(self) -> None:
+        backup_cfg = self.root / "backup.json"
+        backup_cfg.write_text(json.dumps({"recipient": str(self.pub)}), encoding="utf-8")
+        env = {
+            **os.environ,
+            "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
+            "FAKE_REMOTE_ROOT": str(self.remote),
+            "FAKE_RCLONE_LOG": str(self.rclone_log),
+            "FAKE_PRIV_KEY": str(self.priv),
+            "AP_BACKUP_CONFIG": str(backup_cfg),
+        }
+        base_cmd = [
+            sys.executable, "-I", "-B", str(SCRIPT),
+            "--config", str(self.cfg_path),
+            "--dest", "fake:vps-private-copy-enc",
+            "--work-root", str(self.work),
+            "--tools-root", str(self.tools),
+            "--lock-file", str(self.root / "rcpt.lock"),
+            "--retry-wait", "0",
+            "--set", "edu-lessons",
+        ]
+        ok = subprocess.run(base_cmd, env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("edu-lessons: sent ", ok.stdout)
+
+        missing = subprocess.run(base_cmd, env={**env, "AP_BACKUP_CONFIG": str(self.root / "nope.json")}, capture_output=True, text=True, check=False)
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("backup_config_missing", missing.stderr)
 
 
 if __name__ == "__main__":

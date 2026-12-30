@@ -14,11 +14,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_CONFIG = HERE.parent / "host" / "private-copy.json"
-DEFAULT_RCPT = "/etc/agent-platform/backup-recipient.asc"
+DEFAULT_BACKUP_CONFIG = "/etc/agent-platform/backup.json"
 DEFAULT_DEST = "gdrive-lifecycle:vps-private-copy-enc"
 DEFAULT_LOCK = "/run/lock/ap-private-copy.lock"
 DEFAULT_SECRET, DEFAULT_PROJECT, DEFAULT_KEEP = "vps-store-backup-key-2026-12", "project-7a7ef156-6ea9-43dd-a46", 14
 DEFAULT_WORK_ROOT, DEFAULT_TOOLS_ROOT = "/root/workspace/work", "/root/workspace/tools"
+MAX_SET_BYTES = 500 * 1024 * 1024
 GAP_LIVE_SECONDS = 14 * 86400
 GAP_SKIP_DIRS = frozenset({".git", "node_modules", "target", ".venv", "wt"})
 FORBIDDEN = ("/etc/line-gateway/env", "/var/lib/studio", "/var/lib/phoneagent")
@@ -80,6 +81,23 @@ def _is_cred(p: str, name: str, parent: str, is_reg: bool) -> bool:
     return False
 
 
+def _tree_bytes(root: str) -> tuple[int, bool]:
+    total, failed = 0, False
+    def on_err(_exc: OSError) -> None:
+        nonlocal failed
+        failed = True
+    for d, _ds, fs in os.walk(root, followlinks=False, onerror=on_err):
+        for n in fs:
+            p = os.path.join(d, n)
+            try:
+                st = os.lstat(p)
+                if stat.S_ISREG(st.st_mode) and not _is_cred(p, n, d, True):
+                    total += st.st_size
+            except OSError:
+                failed = True
+    return total, failed
+
+
 def _listing(root: str, base: str = "/") -> tuple[dict[str, str], int, bool]:
     out, left, failed = {}, 0, False
     def on_err(_exc: OSError) -> None:
@@ -128,8 +146,23 @@ def load_config(path: str) -> tuple[dict[str, tuple[list[str], list[str]]], dict
     for p, reason in raw_left.items():
         if not isinstance(reason, str) or not reason.strip():
             raise CopyError("config_invalid")
-        left_out[_validate_path(p, check_forbidden=False)] = reason.strip()
+        reason_s = reason.strip()
+        if not reason_s.startswith(("made again by ", "not copied: ")):
+            raise CopyError("config_invalid")
+        left_out[_validate_path(p, check_forbidden=False)] = reason_s
     return copy_sets, left_out
+
+
+def _load_recipient(path: str) -> str:
+    try: data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError: raise CopyError("backup_config_missing")
+    except (OSError, ValueError): raise CopyError("backup_config_invalid")
+    recipient = data.get("recipient") if isinstance(data, dict) else None
+    if not (isinstance(recipient, str) and recipient.startswith("/") and not re.search(r"[\x00-\x1f]", recipient)):
+        raise CopyError("backup_config_invalid")
+    if not (os.path.isfile(recipient) and os.path.getsize(recipient) > 0):
+        raise CopyError("recipient_missing")
+    return recipient
 
 
 def _run_quiet(cmd: list[str], **kw) -> int:
@@ -176,6 +209,17 @@ def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespa
     if any(os.path.islink(r) or not os.path.isdir(r) for r in trees): raise CopyError(f"{name}: missing_source (tree)")
     if any(os.path.islink(p) or not os.path.isfile(p) for p in dbs): raise CopyError(f"{name}: missing_source (database)")
     if not os.path.isfile(opts.recipient) or os.path.getsize(opts.recipient) == 0: raise CopyError(f"{name}: recipient_missing")
+
+    total_bytes = 0
+    for p in dbs:
+        try: total_bytes += os.path.getsize(p)
+        except OSError: raise CopyError(f"{name}: missing_source (database)")
+    for r in trees:
+        part_bytes, part_bad = _tree_bytes(r)
+        if part_bad: raise CopyError(f"{name}: nothing sent: tar ended -1, the sources unreadable")
+        total_bytes += part_bytes
+    if total_bytes > MAX_SET_BYTES:
+        raise CopyError(f"{name}: set_too_large ({total_bytes})")
 
     os.umask(0o077)
     tmp = tempfile.mkdtemp(prefix="pcopy.", dir="/dev/shm"); os.chmod(tmp, 0o700)
@@ -335,13 +379,13 @@ def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[s
             if (is_work and live_copy.allowed_work_root(entry.name)) or full in covered_dbs or any(full == c or full.startswith(c + "/") for c in covered):
                 continue
             if _dir_is_live(full, cutoff):
-                gaps.append(full)
+                gaps.append("<academy directory>" if live_copy.DOMAIN_RE.search(entry.name.lower()) else full)
     return gaps
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Nightly encrypted copy of data that exists once.")
-    for flag, default in (("--config", str(DEFAULT_CONFIG)), ("--recipient", DEFAULT_RCPT), ("--dest", DEFAULT_DEST),
+    for flag, default in (("--config", str(DEFAULT_CONFIG)), ("--recipient", None), ("--dest", DEFAULT_DEST),
                           ("--secret", DEFAULT_SECRET), ("--project", DEFAULT_PROJECT),
                           ("--work-root", DEFAULT_WORK_ROOT), ("--tools-root", DEFAULT_TOOLS_ROOT),
                           ("--lock-file", DEFAULT_LOCK)):
@@ -352,7 +396,10 @@ def main(argv: list[str] | None = None) -> int:
     opts = ap.parse_args(argv)
     if not (1 <= opts.keep <= 365) or opts.retry_wait < 0:
         print("private-copy: invalid_args", file=sys.stderr); return 2
-    try: copy_sets, left_out = load_config(opts.config)
+    try:
+        copy_sets, left_out = load_config(opts.config)
+        if opts.recipient is None:
+            opts.recipient = _load_recipient(os.environ.get("AP_BACKUP_CONFIG", DEFAULT_BACKUP_CONFIG))
     except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); return 2
     chosen = opts.sets or list(copy_sets)
     if unknown := [s for s in chosen if s not in copy_sets]:

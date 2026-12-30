@@ -1,11 +1,13 @@
 [Unit]
 Description=Nightly encrypted copy of data that exists once and gap check
+After=ap-live-copy.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-private-copy
 ExecStopPost=/bin/sh -c 'rm -rf /dev/shm/pcopy.*'
-TemporaryFileSystem=/dev/shm:size=4G,mode=0700
+TemporaryFileSystem=/dev/shm:size=1500M,mode=0700
+MemoryMax=2G
 Slice=night.slice
 Nice=19
 IOSchedulingClass=idle
