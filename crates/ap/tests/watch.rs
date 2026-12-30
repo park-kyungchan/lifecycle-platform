@@ -2798,6 +2798,7 @@ fn r11_new_timers_are_read_once_installed() {
         ("ap-bypass-audit", 3_600),
         ("ap-pg-dump-hot", 900),
         ("ap-live-copy", 86_400),
+        ("ap-private-copy", 86_400),
         ("ap-record-triage", 3_600),
         ("ap-pupil-terms", 86_400),
         ("ap-pupil-texts", 3_600),

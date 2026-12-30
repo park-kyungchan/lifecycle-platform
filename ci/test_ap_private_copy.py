@@ -1,0 +1,660 @@
+"""Tests of scripts/ap-private-copy, host/private-copy.json, and deploy/ap-private-copy.{service,timer}."""
+import errno, fcntl, importlib.machinery, importlib.util, json, os, shutil, sqlite3, subprocess, sys, tarfile, tempfile, time, unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parent.parent
+SCRIPT = REPO / "scripts" / "ap-private-copy"
+CONFIG = REPO / "host" / "private-copy.json"
+DEPLOY = REPO / "deploy"
+
+FAKE_RCLONE = """#!/usr/bin/env python3
+import os, shutil, sys
+root = os.environ["FAKE_REMOTE_ROOT"]
+log = os.environ.get("FAKE_RCLONE_LOG")
+if log:
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(" ".join(sys.argv[1:]) + "\\n")
+cmd = sys.argv[1]
+def path(spec):
+    return os.path.join(root, *spec.split(":", 1))
+if cmd == "copyto":
+    args = [a for a in sys.argv[2:] if not a.startswith("-")]
+    immutable = "--immutable" in sys.argv[2:]
+    src, dst = args[0], args[1]
+    if ":" in dst:
+        if os.environ.get("FAKE_RCLONE_FAIL_UPLOAD"):
+            sys.exit(1)
+        out = path(dst)
+        if immutable and os.path.exists(out):
+            sys.exit(1)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        shutil.copy2(src, out)
+    else:
+        if os.environ.get("FAKE_RCLONE_BAD_READBACK"):
+            with open(dst, "wb") as fh:
+                fh.write(b"corrupted-bytes")
+            sys.exit(0)
+        shutil.copy2(path(src), dst)
+elif cmd == "lsf":
+    d = path(sys.argv[-1])
+    if os.path.isdir(d):
+        for n in sorted(os.listdir(d)):
+            if os.path.isfile(os.path.join(d, n)):
+                print(n)
+elif cmd == "deletefile":
+    os.remove(path(sys.argv[2]))
+else:
+    sys.exit(2)
+"""
+
+FAKE_GCLOUD = """#!/usr/bin/env python3
+import os, sys
+if sys.argv[1:5] == ["secrets", "versions", "access", "latest"]:
+    sys.stdout.buffer.write(open(os.environ["FAKE_PRIV_KEY"], "rb").read())
+    sys.exit(0)
+sys.exit(2)
+"""
+
+FAKE_TAR_WRAPPER = """#!/usr/bin/env python3
+import os, sys
+state = os.environ["FAKE_TAR_STATE"]
+mode = os.environ["FAKE_TAR_MODE"]
+count = int(open(state).read()) + 1 if os.path.exists(state) else 1
+open(state, "w").write(str(count))
+if mode == "fail":
+    sys.exit(2)
+if mode == "change_once" and count == 1:
+    with open(os.environ["FAKE_TARGET_FILE"], "wb") as fh:
+        fh.write(b"changed-content-v2")
+real_tar = os.environ["REAL_TAR"]
+os.execv(real_tar, [real_tar, *sys.argv[1:]])
+"""
+
+R52_LINES = (
+    "NoNewPrivileges=yes",
+    "ProtectKernelModules=yes",
+    "ProtectKernelLogs=yes",
+    "ProtectKernelTunables=yes",
+    "ProtectControlGroups=yes",
+    "ProtectHostname=yes",
+    "LockPersonality=yes",
+    "RestrictRealtime=yes",
+    "RestrictSUIDSGID=yes",
+    "SystemCallArchitectures=native",
+    "ProtectSystem=full",
+)
+
+
+def make_throwaway_key(base: Path) -> tuple[Path, Path]:
+    gnupg = base / "keygen"
+    gnupg.mkdir(mode=0o700)
+    env = {**os.environ, "GNUPGHOME": str(gnupg)}
+    spec = (
+        "%no-protection\n"
+        "Key-Type: RSA\n"
+        "Key-Length: 2048\n"
+        "Name-Real: synthetic-private-copy-test\n"
+        "Name-Email: test@example.invalid\n"
+        "Expire-Date: 0\n"
+        "%commit\n"
+    )
+    subprocess.run(["gpg", "--batch", "--gen-key"], input=spec.encode("utf-8"), env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pub = base / "pub.asc"
+    priv = base / "priv.asc"
+    pub.write_bytes(subprocess.run(["gpg", "--batch", "--armor", "--export"], env=env, check=True, capture_output=True).stdout)
+    priv.write_bytes(subprocess.run(["gpg", "--batch", "--armor", "--export-secret-keys"], env=env, check=True, capture_output=True).stdout)
+    subprocess.run(["gpgconf", "--homedir", str(gnupg), "--kill", "gpg-agent"], stderr=subprocess.DEVNULL)
+    shutil.rmtree(gnupg, ignore_errors=True)
+    return pub, priv
+
+
+def make_exe(path: Path, body: str) -> Path:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+class PrivateCopyTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._key_tmp = tempfile.TemporaryDirectory(prefix="pcopy-key.")
+        cls.pub, cls.priv = make_throwaway_key(Path(cls._key_tmp.name))
+        cls.real_tar = shutil.which("tar")
+        assert cls.real_tar is not None
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._key_tmp.cleanup()
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="pcopy-test.")
+        self.root = Path(self._tmp.name)
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        make_exe(self.bin_dir / "rclone", FAKE_RCLONE)
+        make_exe(self.bin_dir / "gcloud", FAKE_GCLOUD)
+        self.remote = self.root / "remote"
+        self.rclone_log = self.root / "rclone.log"
+        self.work = self.root / "work"
+        self.tools = self.root / "tools"
+        self.edu = self.work / "edu-lessons"
+        self.small = self.root / "small-tree"
+        self.edu.mkdir(parents=True)
+        self.small.mkdir(parents=True)
+        self.tools.mkdir(parents=True)
+        self.secret_fname = "confidential-lesson-name-9876.txt"
+        (self.edu / self.secret_fname).write_text("synthetic-secret-body-4321\n", encoding="utf-8")
+        (self.edu / "credentials.json").write_text('{"k":"never-copy"}\n', encoding="utf-8")
+        (self.small / "card-data.bin").write_bytes(b"hello-world")
+        os.symlink("card-data.bin", self.small / "card-link")
+        self.db = self.root / "cache.sqlite"
+        con = sqlite3.connect(self.db)
+        con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)")
+        con.execute("INSERT INTO items VALUES (1, 'alpha')")
+        con.commit()
+        con.close()
+        self.cfg_path = self.root / "private-copy.json"
+        self.write_cfg()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def write_cfg(self, copy_sets=None, left_out=None) -> None:
+        if copy_sets is None:
+            copy_sets = {
+                "edu-lessons": {"trees": [str(self.edu)], "databases": []},
+                "small": {"trees": [str(self.small)], "databases": [str(self.db)]},
+            }
+        self.cfg_path.write_text(json.dumps({"copy": copy_sets, "left_out": left_out or {}}), encoding="utf-8")
+
+    def run_copy(self, extra_args=(), extra_env=None, lock_file=None) -> subprocess.CompletedProcess[str]:
+        env = {
+            **os.environ,
+            "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
+            "FAKE_REMOTE_ROOT": str(self.remote),
+            "FAKE_RCLONE_LOG": str(self.rclone_log),
+            "FAKE_PRIV_KEY": str(self.priv),
+        }
+        if extra_env:
+            env.update(extra_env)
+        cmd = [
+            sys.executable, "-I", "-B", str(SCRIPT),
+            "--config", str(self.cfg_path),
+            "--recipient", str(self.pub),
+            "--dest", "fake:vps-private-copy-enc",
+            "--work-root", str(self.work),
+            "--tools-root", str(self.tools),
+            "--lock-file", str(lock_file or (self.root / "ap-private-copy.lock")),
+            "--retry-wait", "0",
+            *extra_args,
+        ]
+        return subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+
+    def decrypt_members(self, enc_path: Path) -> dict[str, bytes]:
+        with tempfile.TemporaryDirectory(prefix="pcopy-dec.") as td:
+            home = Path(td) / "g"
+            home.mkdir(mode=0o700)
+            env = {**os.environ, "GNUPGHOME": str(home)}
+            try:
+                subprocess.run(["gpg", "--batch", "--no-tty", "--quiet", "--import", str(self.priv)], env=env, check=True)
+                gp = subprocess.Popen(["gpg", "--batch", "--no-tty", "--quiet", "--decrypt", str(enc_path)], env=env, stdout=subprocess.PIPE)
+                zp = subprocess.Popen(["zstd", "-dqc"], stdin=gp.stdout, stdout=subprocess.PIPE)
+                assert gp.stdout is not None and zp.stdout is not None
+                gp.stdout.close()
+                raw = zp.stdout.read()
+                zp.stdout.close()
+                self.assertEqual(gp.wait(), 0)
+                self.assertEqual(zp.wait(), 0)
+            finally:
+                subprocess.run(["gpgconf", "--homedir", str(home), "--kill", "gpg-agent"], stderr=subprocess.DEVNULL)
+            tar_file = Path(td) / "out.tar"
+            tar_file.write_bytes(raw)
+            with tarfile.open(tar_file, "r:") as tf:
+                return {m.name: (tf.extractfile(m).read() if m.isfile() else b"") for m in tf.getmembers()}
+
+    def decrypt_member_names(self, enc_path: Path) -> list[str]:
+        return list(self.decrypt_members(enc_path))
+
+    # spec: specs/ap/archive.md#R66
+    def test_round_trip_equals_and_no_file_name_in_output(self) -> None:
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        combined = res.stdout + res.stderr
+        self.assertNotIn(self.secret_fname, combined)
+        self.assertNotIn("synthetic-secret-body-4321", combined)
+        self.assertNotIn("credentials.json", combined)
+        self.assertNotIn("card-data.bin", combined)
+        self.assertIn("edu-lessons: sent ", res.stdout)
+        self.assertIn("1 of 1 files equal; 1 credential-like files left out", res.stdout)
+        self.assertIn("small: sent ", res.stdout)
+        self.assertIn("3 of 3 files equal; 0 credential-like files left out", res.stdout)
+        folder = self.remote / "fake" / "vps-private-copy-enc"
+        edu_enc = next(p for p in folder.iterdir() if p.name.startswith("edu-lessons-"))
+        names = self.decrypt_member_names(edu_enc)
+        self.assertTrue(any(n.endswith(self.secret_fname) for n in names))
+        self.assertFalse(any(n.endswith("credentials.json") for n in names))
+
+    # spec: specs/ap/archive.md#R66
+    def test_file_changing_mid_tar_is_taken_again(self) -> None:
+        target = self.edu / self.secret_fname
+        state = self.root / "tar.count"
+        make_exe(self.bin_dir / "tar", FAKE_TAR_WRAPPER)
+        res = self.run_copy(
+            extra_args=("--set", "edu-lessons"),
+            extra_env={
+                "FAKE_TAR_STATE": str(state),
+                "FAKE_TAR_MODE": "change_once",
+                "FAKE_TARGET_FILE": str(target),
+                "REAL_TAR": self.real_tar,
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # Two archive-create calls (attempt 1 mutated the file, attempt 2 succeeded) plus one unpack call.
+        self.assertEqual(int(state.read_text()), 3)
+        self.assertEqual(target.read_bytes(), b"changed-content-v2")
+        folder = self.remote / "fake" / "vps-private-copy-enc"
+        edu_enc = next(p for p in folder.iterdir() if p.name.startswith("edu-lessons-"))
+        members = self.decrypt_members(edu_enc)
+        matched = [body for name, body in members.items() if name.endswith(self.secret_fname)]
+        self.assertEqual(matched, [b"changed-content-v2"])
+        self.assertFalse(any(name.endswith("credentials.json") for name in members))
+        self.assertNotIn(self.secret_fname, res.stdout + res.stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_tar_failure_sends_nothing_and_says_so(self) -> None:
+        state = self.root / "tar.count"
+        make_exe(self.bin_dir / "tar", FAKE_TAR_WRAPPER)
+        res = self.run_copy(
+            extra_args=("--set", "edu-lessons"),
+            extra_env={
+                "FAKE_TAR_STATE": str(state),
+                "FAKE_TAR_MODE": "fail",
+                "FAKE_TARGET_FILE": str(self.edu / self.secret_fname),
+                "REAL_TAR": self.real_tar,
+            },
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("edu-lessons: nothing sent: tar ended 2", res.stderr)
+        self.assertNotIn(self.secret_fname, res.stdout + res.stderr)
+        self.assertFalse((self.remote / "fake" / "vps-private-copy-enc").exists())
+
+    # spec: specs/ap/archive.md#R66
+    def test_planted_gap_directory_exits_one_after_copy(self) -> None:
+        planted = self.tools / "unlisted-tool"
+        planted.mkdir()
+        (planted / "active.txt").write_text("live", encoding="utf-8")
+        stale = self.tools / "stale-tool"
+        stale.mkdir()
+        old_file = stale / "old.txt"
+        old_file.write_text("old", encoding="utf-8")
+        old_ts = time.time() - 15 * 86400
+        os.utime(old_file, (old_ts, old_ts))
+        skip_only = self.tools / "skip-only-tool"
+        for sub in (".git", "node_modules", "target", ".venv", "wt"):
+            d = skip_only / sub
+            d.mkdir(parents=True)
+            (d / "recent.txt").write_text("fresh", encoding="utf-8")
+        (self.tools / "empty-tool").mkdir()
+        for ok_name in ("ws-allowed-by-live-copy", "lc-platform-work", "learn-linux"):
+            d = self.work / ok_name
+            d.mkdir()
+            (d / "note.txt").write_text("ok", encoding="utf-8")
+        blocked = self.work / "lc-edu-bad"
+        blocked.mkdir()
+        (blocked / "note.txt").write_text("no", encoding="utf-8")
+
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("edu-lessons: sent ", res.stdout)
+        self.assertIn("small: sent ", res.stdout)
+        self.assertIn("gap 2 uncovered:", res.stderr)
+        self.assertIn(str(planted), res.stderr)
+        self.assertIn("<academy directory>", res.stderr)
+        self.assertNotIn("lc-edu-bad", res.stderr)
+        for absent in ("stale-tool", "skip-only-tool", "empty-tool", "ws-allowed-by-live-copy", "lc-platform-work", "learn-linux"):
+            self.assertNotIn(absent, res.stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_unreadable_gap_directory_counts_as_gap(self) -> None:
+        loader = importlib.machinery.SourceFileLoader("ap_private_copy", str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        denied = self.tools / "denied-tool"
+        denied.mkdir()
+        sub = denied / "sub"
+        sub.mkdir()
+        real_walk = os.walk
+        def walk_err(top, *a, onerror=None, **kw):
+            for cur, ds, fs in real_walk(top, *a, onerror=onerror, **kw):
+                if cur == str(denied) and onerror is not None:
+                    onerror(PermissionError(errno.EACCES, "denied", str(sub)))
+                yield cur, ds, fs
+        with mock.patch("os.walk", side_effect=walk_err):
+            gaps = mod.find_gaps(str(self.work), str(self.tools), {"edu-lessons": ([str(self.edu)], [])}, {})
+        self.assertEqual(gaps, [str(denied)])
+
+        stat_bad = self.tools / "lstat-bad"
+        stat_bad.mkdir()
+        f = stat_bad / "secret.txt"
+        f.write_text("x", encoding="utf-8")
+        real_lstat = os.lstat
+        def fail_lstat(path, *a, **kw):
+            if os.fspath(path) == str(f):
+                raise PermissionError(errno.EACCES, "denied", str(f))
+            return real_lstat(path, *a, **kw)
+        with mock.patch("os.lstat", side_effect=fail_lstat):
+            gaps = mod.find_gaps(str(self.work), str(self.tools), {"edu-lessons": ([str(self.edu)], [])}, {})
+        self.assertEqual(gaps, [str(stat_bad)])
+
+    # spec: specs/ap/archive.md#R66
+    def test_lock_prevents_concurrent_run_and_symlink_refused(self) -> None:
+        lock = self.root / "run.lock"
+        with open(lock, "w", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            busy = self.run_copy(lock_file=lock)
+        self.assertEqual(busy.returncode, 4, busy.stderr)
+        self.assertIn("private-copy: busy", busy.stderr)
+        self.assertFalse((self.remote / "fake" / "vps-private-copy-enc").exists())
+
+        link = self.root / "link.lock"
+        link.symlink_to(self.root / "target.lock")
+        bad = self.run_copy(lock_file=link)
+        self.assertEqual(bad.returncode, 3, bad.stderr)
+        self.assertIn("private-copy: lock_failed", bad.stderr)
+        self.assertFalse((self.remote / "fake" / "vps-private-copy-enc").exists())
+
+        ok = self.run_copy(lock_file=lock)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_retention_deletes_only_fifteenth_oldest_and_nothing_on_bad_readback(self) -> None:
+        folder = self.remote / "fake" / "vps-private-copy-enc"
+        folder.mkdir(parents=True)
+        for day in range(1, 15):
+            (folder / f"edu-lessons-202611{day:02d}T000000Z.tar.zst.gpg").write_bytes(b"old")
+        unrelated = folder / "edu-lessons-manual-keep.tar.zst.gpg"
+        other_set = folder / "small-20261001T000000Z.tar.zst.gpg"
+        unrelated.write_bytes(b"keep")
+        other_set.write_bytes(b"keep")
+
+        bad = self.run_copy(extra_args=("--set", "edu-lessons"), extra_env={"FAKE_RCLONE_BAD_READBACK": "1"})
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("readback_mismatch", bad.stderr)
+        self.assertTrue((folder / "edu-lessons-20261101T000000Z.tar.zst.gpg").exists())
+        log_text = self.rclone_log.read_text() if self.rclone_log.exists() else ""
+        self.assertNotIn("deletefile", log_text)
+        # Remove the failed upload so the next immutable upload creates a clean 15th copy.
+        for p in list(folder.iterdir()):
+            if p.name.startswith("edu-lessons-202612"):
+                p.unlink()
+
+        ok = self.run_copy(extra_args=("--set", "edu-lessons"))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertFalse((folder / "edu-lessons-20261101T000000Z.tar.zst.gpg").exists())
+        for day in range(2, 15):
+            self.assertTrue((folder / f"edu-lessons-202611{day:02d}T000000Z.tar.zst.gpg").exists())
+        self.assertTrue(unrelated.exists())
+        self.assertTrue(other_set.exists())
+
+    # spec: specs/ap/archive.md#R66
+    def test_missing_source_and_forbidden_paths_refused(self) -> None:
+        self.write_cfg(copy_sets={"edu-lessons": {"trees": [str(self.root / "nope")], "databases": []}})
+        res = self.run_copy(extra_args=("--set", "edu-lessons"))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("edu-lessons: missing_source", res.stderr)
+
+        for bad_path in ("/", "//", "/etc", "/var/lib", "/etc/line-gateway/env", "/var/lib/studio", "/var/lib/phoneagent/data"):
+            self.write_cfg(copy_sets={"edu-lessons": {"trees": [bad_path], "databases": []}})
+            res = self.run_copy(extra_args=("--set", "edu-lessons"))
+            self.assertEqual(res.returncode, 2)
+            self.assertIn("forbidden_path_configured", res.stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_credential_filter_in_git_dirs_symlinks_and_extensionless(self) -> None:
+        git_dir = self.edu / ".git"
+        git_dir.mkdir()
+        (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (git_dir / "config").write_text('[remote "origin"]\n\turl = https://u:tok@example.invalid/r.git\n', encoding="utf-8")
+        (git_dir / "credentials.json").write_text("{}", encoding="utf-8")
+        (git_dir / "id_rsa").write_text("priv", encoding="utf-8")
+        (git_dir / ".env").write_text("K=V\n", encoding="utf-8")
+        (self.edu / "credentials").write_text("extless", encoding="utf-8")
+        (self.edu / ".git-credentials").write_text("https://u:p@example.invalid\n", encoding="utf-8")
+        ssh_dir = self.edu / ".ssh"
+        ssh_dir.mkdir()
+        (ssh_dir / "authorized_keys").write_text("ssh-ed25519 AAAA\n", encoding="utf-8")
+        gnupg_dir = self.edu / ".gnupg"
+        gnupg_dir.mkdir()
+        (gnupg_dir / "trustdb.gpg").write_bytes(b"gpg")
+        os.symlink("/should/not/be/recorded", self.edu / "secret-link.key")
+        small_git = self.small / ".git"
+        small_git.mkdir()
+        (small_git / "config").write_text('[remote "origin"]\n\turl = https://github.com/org/repo.git\n', encoding="utf-8")
+
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # edu-lessons keeps secret_fname + .git/HEAD; leaves out existing credentials.json + 9 new credential items.
+        self.assertIn("2 of 2 files equal; 10 credential-like files left out", res.stdout)
+        self.assertIn("4 of 4 files equal; 0 credential-like files left out", res.stdout)
+        folder = self.remote / "fake" / "vps-private-copy-enc"
+        edu_enc = next(p for p in folder.iterdir() if p.name.startswith("edu-lessons-"))
+        names = self.decrypt_member_names(edu_enc)
+        self.assertTrue(any(n.endswith(".git/HEAD") for n in names))
+        for bad in (".git/config", ".git/credentials.json", ".git/id_rsa", ".git/.env", ".git-credentials", "credentials", ".ssh/authorized_keys", ".gnupg/trustdb.gpg", "secret-link.key"):
+            self.assertFalse(any(n.endswith(bad) for n in names), bad)
+        small_enc = next(p for p in folder.iterdir() if p.name.startswith("small-"))
+        self.assertTrue(any(n.endswith(".git/config") for n in self.decrypt_member_names(small_enc)))
+
+    # spec: specs/ap/archive.md#R66
+    def test_empty_sets_empty_dirs_and_zero_byte_db_refused_without_pruning(self) -> None:
+        self.write_cfg(copy_sets={"edu-lessons": {"trees": [], "databases": []}})
+        bad_cfg = self.run_copy(extra_args=("--set", "edu-lessons"))
+        self.assertEqual(bad_cfg.returncode, 2)
+        self.assertIn("config_invalid", bad_cfg.stderr)
+
+        folder = self.remote / "fake" / "vps-private-copy-enc"
+        folder.mkdir(parents=True)
+        for day in range(1, 15):
+            (folder / f"edu-lessons-202611{day:02d}T000000Z.tar.zst.gpg").write_bytes(b"old")
+            (folder / f"small-202611{day:02d}T000000Z.tar.zst.gpg").write_bytes(b"old")
+
+        empty_dir = self.root / "empty-dir"
+        empty_dir.mkdir()
+        self.write_cfg(copy_sets={"edu-lessons": {"trees": [str(empty_dir)], "databases": []}})
+        res_empty = self.run_copy(extra_args=("--set", "edu-lessons"))
+        self.assertNotEqual(res_empty.returncode, 0)
+        self.assertIn("edu-lessons: empty_set", res_empty.stderr)
+        self.assertTrue((folder / "edu-lessons-20261101T000000Z.tar.zst.gpg").exists())
+
+        zero_db = self.root / "zero.sqlite"
+        zero_db.write_bytes(b"")
+        self.write_cfg(copy_sets={"small": {"trees": [str(self.small)], "databases": [str(zero_db)]}})
+        res_db = self.run_copy(extra_args=("--set", "small"))
+        self.assertNotEqual(res_db.returncode, 0)
+        self.assertIn("small: db_empty (0)", res_db.stderr)
+        self.assertTrue((folder / "small-20261101T000000Z.tar.zst.gpg").exists())
+        self.assertNotIn("deletefile", self.rclone_log.read_text() if self.rclone_log.exists() else "")
+
+    # spec: specs/ap/archive.md#R66
+    def test_pipeline_error_and_signal_cleanup_and_import_error(self) -> None:
+        loader = importlib.machinery.SourceFileLoader("ap_private_copy_err", str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        # Missing ap-live-copy / RuntimeError during import yields CopyError.
+        with mock.patch.object(importlib.machinery.SourceFileLoader, "exec_module", side_effect=RuntimeError("ap_pupil_store_spec")):
+            with self.assertRaises(mod.CopyError) as cm:
+                mod._load_live_copy()
+        self.assertEqual(str(cm.exception), "live_copy_import_failed")
+
+        # Pipeline launch failure (zstd OSError) kills gp and raises CopyError.
+        ns = mock.Mock(recipient=str(self.pub), dest="fake:vps-private-copy-enc", secret="s", project="p", keep=14, retry_wait=0)
+        fake_env = {"PATH": f"{self.bin_dir}:{os.environ['PATH']}", "FAKE_REMOTE_ROOT": str(self.remote), "FAKE_PRIV_KEY": str(self.priv)}
+        real_popen = subprocess.Popen
+        real_run = subprocess.run
+
+        fake_gp = mock.Mock(stdout=mock.Mock())
+        fake_gp.poll.return_value = None
+        def popen_zstd_fail(cmd, *a, **kw):
+            if cmd[0] == "gpg" and "--decrypt" in cmd:
+                return fake_gp
+            if cmd[0] == "zstd" and "-dqc" in cmd:
+                raise OSError(errno.ENOENT, "no zstd")
+            return real_popen(cmd, *a, **kw)
+        with mock.patch.dict(os.environ, fake_env), mock.patch.object(subprocess, "Popen", side_effect=popen_zstd_fail):
+            with self.assertRaises(mod.CopyError) as cm:
+                mod.copy_set("edu-lessons", [str(self.edu)], [], ns)
+        self.assertIn("decrypt_or_unpack_failed", str(cm.exception))
+        fake_gp.kill.assert_called_once()
+        fake_gp.wait.assert_called_once()
+        shutil.rmtree(self.remote, ignore_errors=True)
+
+        # SIGTERM during pipeline tar kills and waits gp and zp.
+        fake_gp2 = mock.Mock(stdout=mock.Mock())
+        fake_gp2.poll.return_value = None
+        fake_zp2 = mock.Mock(stdout=mock.Mock())
+        fake_zp2.poll.return_value = None
+        def popen_ok(cmd, *a, **kw):
+            if cmd[0] == "gpg" and "--decrypt" in cmd: return fake_gp2
+            if cmd[0] == "zstd" and "-dqc" in cmd: return fake_zp2
+            return real_popen(cmd, *a, **kw)
+        def run_sig(cmd, *a, **kw):
+            if cmd[0] == "tar" and "-xf" in cmd:
+                raise mod.CopyError("edu-lessons: interrupted (15)")
+            return real_run(cmd, *a, **kw)
+        with mock.patch.dict(os.environ, fake_env), mock.patch.object(subprocess, "Popen", side_effect=popen_ok), mock.patch.object(subprocess, "run", side_effect=run_sig):
+            with self.assertRaises(mod.CopyError) as cm:
+                mod.copy_set("edu-lessons", [str(self.edu)], [], ns)
+        self.assertIn("interrupted (15)", str(cm.exception))
+        fake_gp2.kill.assert_called_once(); fake_gp2.wait.assert_called_once()
+        fake_zp2.kill.assert_called_once(); fake_zp2.wait.assert_called_once()
+        shutil.rmtree(self.remote, ignore_errors=True)
+
+        # rclone lsf raising OSError yields CopyError instead of uncaught traceback.
+        def run_lsf_fail(cmd, *a, **kw):
+            if cmd[:2] == ["rclone", "lsf"]:
+                raise OSError(errno.ENOENT, "no rclone")
+            return real_run(cmd, *a, **kw)
+        with mock.patch.dict(os.environ, fake_env), mock.patch.object(subprocess, "run", side_effect=run_lsf_fail):
+            with self.assertRaises(mod.CopyError) as cm:
+                mod.copy_set("edu-lessons", [str(self.edu)], [], ns)
+        self.assertIn("remote_list_failed", str(cm.exception))
+
+    # spec: specs/ap/archive.md#R66
+    def test_config_and_systemd_units(self) -> None:
+        cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
+        self.assertEqual(set(cfg.keys()), {"copy", "left_out"})
+        self.assertEqual(cfg["copy"]["edu-lessons"], {"trees": ["/root/workspace/work/edu-lessons"], "databases": []})
+        self.assertEqual(
+            cfg["copy"]["small"],
+            {
+                "trees": [
+                    "/var/lib/academy-read/edu-ops/cards",
+                    "/var/lib/gang-a/runner",
+                    "/var/lib/gang-a/service",
+                    "/var/lib/line-gateway/media",
+                    "/root/workspace/tools/line-gateway/.git",
+                ],
+                "databases": [
+                    "/var/lib/academy-read/edu-ops/edu-ops-cache.sqlite",
+                    "/var/lib/academy-read/edu-ops-print/print-queue.sqlite",
+                    "/var/lib/line-gateway/queue.sqlite",
+                ],
+            },
+        )
+        expected_left_out = {
+            "/root/workspace/work/edu-lesson-marble": "not copied: code in worktrees of academy-platform, orders and measured runs of a build (3 GB); the owner has not been asked",
+            "/root/workspace/work/edu-item-cache-pgvector": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/edu-lesson-prompts": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/edu-lessons-loop": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/edu-ops-findings-20261216": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/edu-skill-pattern-refit": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/edu-student-db-arch": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/edu-counsel-app-link": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/ws-edu-host-ontology": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/ws-edu-math-theory-corpus": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/work/phone-backend-arch": "not copied: task notes; the owner has not been asked",
+            "/root/workspace/tools/line-gateway": "made again by checking out its history (.git in the set small)",
+            "/root/workspace/tools/rea": "made again by downloading the tools",
+            "/root/workspace/tools/rea-android": "made again by downloading the tools",
+        }
+        self.assertEqual(cfg["left_out"], expected_left_out)
+        self.cfg_path.write_text(json.dumps({"copy": {"edu-lessons": {"trees": [str(self.edu)], "databases": []}}, "made_again": {}}), encoding="utf-8")
+        old_key = self.run_copy(extra_args=("--set", "edu-lessons"))
+        self.assertEqual(old_key.returncode, 2)
+        self.assertIn("config_invalid", old_key.stderr)
+        svc = (DEPLOY / "ap-private-copy.service").read_text(encoding="utf-8")
+        tmr = (DEPLOY / "ap-private-copy.timer").read_text(encoding="utf-8")
+        for line in R52_LINES:
+            self.assertEqual(svc.splitlines().count(line), 1, line)
+        self.assertIn("Slice=night.slice", svc)
+        self.assertIn("After=ap-live-copy.service", svc)
+        self.assertIn("TemporaryFileSystem=/dev/shm:size=1500M,mode=0700", svc)
+        self.assertIn("MemoryMax=2G", svc)
+        self.assertNotIn("CPUQuota=", svc)
+        self.assertNotIn("ONT_ROLE=", svc)
+        self.assertIn("OnCalendar=*-*-* 18:40:00 UTC", tmr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_set_too_large_refused_without_sending(self) -> None:
+        loader = importlib.machinery.SourceFileLoader("ap_private_copy_size", str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        expected_bytes = (self.edu / self.secret_fname).stat().st_size
+        ns = mock.Mock(recipient=str(self.pub), dest="fake:vps-private-copy-enc", secret="s", project="p", keep=14, retry_wait=0)
+        with mock.patch.object(mod, "MAX_SET_BYTES", 5):
+            with self.assertRaises(mod.CopyError) as cm:
+                mod.copy_set("edu-lessons", [str(self.edu)], [], ns)
+        self.assertEqual(str(cm.exception), f"edu-lessons: set_too_large ({expected_bytes})")
+        self.assertFalse((self.remote / "fake" / "vps-private-copy-enc").exists())
+
+    # spec: specs/ap/archive.md#R66
+    def test_left_out_wrong_reason_refused(self) -> None:
+        for bad_reason in ("its history is copied", "made again by ", "not copied: ", "other: detail"):
+            with self.subTest(reason=bad_reason):
+                self.write_cfg(left_out={"/root/workspace/tools/x": bad_reason})
+                res = self.run_copy(extra_args=("--set", "edu-lessons"))
+                self.assertEqual(res.returncode, 2)
+                self.assertIn("config_invalid", res.stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_recipient_read_from_backup_config(self) -> None:
+        backup_cfg = self.root / "backup.json"
+        backup_cfg.write_text(json.dumps({"recipient": str(self.pub)}), encoding="utf-8")
+        env = {
+            **os.environ,
+            "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
+            "FAKE_REMOTE_ROOT": str(self.remote),
+            "FAKE_RCLONE_LOG": str(self.rclone_log),
+            "FAKE_PRIV_KEY": str(self.priv),
+            "AP_BACKUP_CONFIG": str(backup_cfg),
+        }
+        base_cmd = [
+            sys.executable, "-I", "-B", str(SCRIPT),
+            "--config", str(self.cfg_path),
+            "--dest", "fake:vps-private-copy-enc",
+            "--work-root", str(self.work),
+            "--tools-root", str(self.tools),
+            "--lock-file", str(self.root / "rcpt.lock"),
+            "--retry-wait", "0",
+            "--set", "edu-lessons",
+        ]
+        ok = subprocess.run(base_cmd, env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("edu-lessons: sent ", ok.stdout)
+
+        missing = subprocess.run(base_cmd, env={**env, "AP_BACKUP_CONFIG": str(self.root / "nope.json")}, capture_output=True, text=True, check=False)
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("backup_config_missing", missing.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

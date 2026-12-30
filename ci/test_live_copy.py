@@ -398,6 +398,20 @@ class LiveCopyTest(unittest.TestCase):
         restored = {str(p.relative_to(out / "work")) for p in (out / "work").rglob("*") if p.is_file()}
         self.assertEqual(restored, set(keep))
 
+    def test_lc_and_learn_prefixes_keep_domain_exclusions(self) -> None:
+        keep = ("lc-cost-zero/plan.md", "learn-linux/notes.md")
+        drop = (
+            "lc-edu-bad/a.md", "learn-student-notes/b.md", "lc-academy-x/c.md",
+            "learn-phone-x/d.md", "lc-cost-zero/edu-sub/e.md", "learn-linux/private/f.md",
+            "lc-cost-zero/wt/g.rs", "learn-linux/api.key",
+        )
+        for rel in (*keep, *drop): self.write_work(rel, f"body:{rel}\n")
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        restored = {str(p.relative_to(out / "work")) for p in (out / "work").rglob("*") if p.is_file()}
+        self.assertEqual(restored, set(keep))
+
     def test_deleted_remote_branch_still_bundled(self) -> None:
         bare, _, _ = self.make_repo("lifecycle-platform", False)
         repo = self.repos / "lifecycle-platform"

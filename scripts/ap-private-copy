@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""Nightly encrypted copy of data that exists once, to gdrive-lifecycle:vps-private-copy-enc.
+
+Reads sets from host/private-copy.json (copy, left_out), verifies each upload by fetching,
+decrypting and comparing every file hash inside a mode-0700 /dev/shm directory, prunes only
+older archives matching its own name pattern after verification, holds an exclusive lock file
+(exiting 4 when another run holds it), and exits 1 after copying if any live directory (a file
+outside .git, node_modules, target, .venv, wt changed in the last 14 days, or unreadable)
+directly below work or tools has no owner rule. Prints counts and hashes only for copied data,
+never a file name or content below edu-lessons or academy trees.
+"""
+import argparse, errno, fcntl, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, signal, sqlite3, stat, subprocess, sys, tempfile, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_CONFIG = HERE.parent / "host" / "private-copy.json"
+DEFAULT_BACKUP_CONFIG = "/etc/agent-platform/backup.json"
+DEFAULT_DEST = "gdrive-lifecycle:vps-private-copy-enc"
+DEFAULT_LOCK = "/run/lock/ap-private-copy.lock"
+DEFAULT_SECRET, DEFAULT_PROJECT, DEFAULT_KEEP = "vps-store-backup-key-2026-12", "project-7a7ef156-6ea9-43dd-a46", 14
+DEFAULT_WORK_ROOT, DEFAULT_TOOLS_ROOT = "/root/workspace/work", "/root/workspace/tools"
+MAX_SET_BYTES = 500 * 1024 * 1024
+GAP_LIVE_SECONDS = 14 * 86400
+GAP_SKIP_DIRS = frozenset({".git", "node_modules", "target", ".venv", "wt"})
+FORBIDDEN = ("/etc/line-gateway/env", "/var/lib/studio", "/var/lib/phoneagent")
+SET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+CRED = re.compile(
+    r"(^|[._-])(credentials?|secrets?|service[-_]account|tokens?|cookies?|password)([._-].*)?\.(json|ya?ml|toml|ini|conf|txt)$"
+    r"|\.(pem|key|p12|pfx|kdbx|jks|cred|credentials|secret|secrets|token|env)$|^\.env", re.I,
+)
+CRED_NAMES = frozenset({".env", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "rclone.conf", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "auth.json", "token.json", "tokens.json", "credentials"})
+CRED_DIRS = frozenset({".ssh", ".gnupg"})
+GIT_CONFIG_SECRET = re.compile(
+    rb"(?i:extraheader|://[^/\s:@]+:[^/\s@]+@)"
+    rb"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY"
+    rb"|(?<![A-Za-z0-9_-])(?:gh[opsur]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,}"
+    rb"|sk-ant-[A-Za-z0-9_-]{10,}|sk_live_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{35,}|GOCSPX-[A-Za-z0-9_-]{20,}"
+    rb"|ya29\.[A-Za-z0-9._-]{20,}|1//[A-Za-z0-9._-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    rb"|xox[baprs]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|tskey-[A-Za-z0-9-]{20,})"
+)
+
+
+class CopyError(Exception):
+    """Sanitized failure carrying no file path or content from protected trees."""
+
+
+def _load_live_copy():
+    loader = importlib.machinery.SourceFileLoader("ap_live_copy", str(HERE / "ap-live-copy"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    if spec is None:
+        raise CopyError("live_copy_import_failed")
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        loader.exec_module(mod)
+    except (OSError, RuntimeError, ImportError):
+        raise CopyError("live_copy_import_failed")
+    return mod
+
+
+def _overlaps_forbidden(path: str) -> bool:
+    for cand in (os.path.normpath(path), os.path.realpath(path)):
+        prefix = cand.rstrip("/") + "/"
+        if any(cand == f or cand.startswith(f + "/") or f.startswith(prefix) for f in FORBIDDEN):
+            return True
+    return False
+
+
+def _sha(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _is_cred(p: str, name: str, parent: str, is_reg: bool) -> bool:
+    if CRED_DIRS.intersection(p.split(os.sep)) or name.lower() in CRED_NAMES or CRED.search(name):
+        return True
+    if is_reg and name == "config" and os.path.basename(parent) == ".git":
+        return bool(GIT_CONFIG_SECRET.search(Path(p).read_bytes()))
+    return False
+
+
+def _tree_bytes(root: str) -> tuple[int, bool]:
+    total, failed = 0, False
+    def on_err(_exc: OSError) -> None:
+        nonlocal failed
+        failed = True
+    for d, _ds, fs in os.walk(root, followlinks=False, onerror=on_err):
+        for n in fs:
+            p = os.path.join(d, n)
+            try:
+                st = os.lstat(p)
+                if stat.S_ISREG(st.st_mode) and not _is_cred(p, n, d, True):
+                    total += st.st_size
+            except OSError:
+                failed = True
+    return total, failed
+
+
+def _listing(root: str, base: str = "/") -> tuple[dict[str, str], int, bool]:
+    out, left, failed = {}, 0, False
+    def on_err(_exc: OSError) -> None:
+        nonlocal failed
+        failed = True
+    for d, ds, fs in os.walk(root, followlinks=False, onerror=on_err):
+        for n in sorted(fs) + sorted(x for x in ds if os.path.islink(os.path.join(d, x))):
+            p = os.path.join(d, n)
+            try:
+                m, rel = os.lstat(p).st_mode, os.path.relpath(p, base)
+                is_lnk, is_reg = stat.S_ISLNK(m), stat.S_ISREG(m)
+                if not (is_lnk or is_reg): continue
+                elif _is_cred(p, n, d, is_reg): left += 1
+                elif is_lnk: out[rel] = "link " + os.readlink(p)
+                else: out[rel] = _sha(p)
+            except OSError:
+                failed = True
+    return out, left, failed
+
+
+def _validate_path(raw: object, check_forbidden: bool = True) -> str:
+    if not isinstance(raw, str) or not raw.startswith("/") or "\x00" in raw or ".." in raw.split("/"):
+        raise CopyError("config_invalid")
+    norm = os.path.normpath(raw)
+    if check_forbidden and _overlaps_forbidden(norm):
+        raise CopyError("forbidden_path_configured")
+    return norm
+
+
+def load_config(path: str) -> tuple[dict[str, tuple[list[str], list[str]]], dict[str, str]]:
+    try: data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError): raise CopyError("config_unreadable")
+    if not isinstance(data, dict) or set(data) != {"copy", "left_out"}:
+        raise CopyError("config_invalid")
+    raw_copy, raw_left = data["copy"], data["left_out"]
+    if not isinstance(raw_copy, dict) or not raw_copy or not isinstance(raw_left, dict):
+        raise CopyError("config_invalid")
+    copy_sets: dict[str, tuple[list[str], list[str]]] = {}
+    for name, spec in raw_copy.items():
+        if not (isinstance(name, str) and SET_NAME_RE.fullmatch(name) and isinstance(spec, dict) and set(spec) == {"trees", "databases"}):
+            raise CopyError("config_invalid")
+        if not (isinstance(spec["trees"], list) and isinstance(spec["databases"], list)) or not (spec["trees"] or spec["databases"]):
+            raise CopyError("config_invalid")
+        copy_sets[name] = ([_validate_path(p) for p in spec["trees"]], [_validate_path(p) for p in spec["databases"]])
+    left_out: dict[str, str] = {}
+    for p, reason in raw_left.items():
+        if not isinstance(reason, str) or not reason.strip():
+            raise CopyError("config_invalid")
+        reason_s = reason.strip()
+        if not reason_s.startswith(("made again by ", "not copied: ")):
+            raise CopyError("config_invalid")
+        left_out[_validate_path(p, check_forbidden=False)] = reason_s
+    return copy_sets, left_out
+
+
+def _load_recipient(path: str) -> str:
+    try: data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError: raise CopyError("backup_config_missing")
+    except (OSError, ValueError): raise CopyError("backup_config_invalid")
+    recipient = data.get("recipient") if isinstance(data, dict) else None
+    if not (isinstance(recipient, str) and recipient.startswith("/") and not re.search(r"[\x00-\x1f]", recipient)):
+        raise CopyError("backup_config_invalid")
+    if not (os.path.isfile(recipient) and os.path.getsize(recipient) > 0):
+        raise CopyError("recipient_missing")
+    return recipient
+
+
+def _run_quiet(cmd: list[str], **kw) -> int:
+    try: return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw).returncode
+    except OSError: return 127
+
+
+def _backup_dbs(name: str, dbs: list[str], tmp: str) -> dict[str, str]:
+    want: dict[str, str] = {}
+    os.mkdir(os.path.join(tmp, "db"), 0o700)
+    for idx, p in enumerate(dbs):
+        base = os.path.basename(p)
+        dst = os.path.join(tmp, "db", base)
+        try:
+            if os.path.getsize(p) == 0: raise CopyError(f"{name}: db_empty ({idx})")
+            src, out = sqlite3.connect(Path(p).as_uri() + "?mode=ro", uri=True), sqlite3.connect(dst)
+            try:
+                src.backup(out)
+                row = out.execute("pragma integrity_check").fetchone()
+            finally:
+                out.close(); src.close()
+            if not row or row[0] != "ok": raise CopyError(f"{name}: db_integrity_failed ({idx})")
+            if os.path.getsize(dst) == 0: raise CopyError(f"{name}: db_empty ({idx})")
+            key = "db/" + base
+            if key in want: raise CopyError(f"{name}: duplicate_db_name ({idx})")
+            want[key] = _sha(dst)
+        except (OSError, sqlite3.Error):
+            raise CopyError(f"{name}: db_backup_failed ({idx})")
+    return want
+
+
+def _fetch_key(secret: str, project: str) -> bytes:
+    try:
+        res = subprocess.run(["gcloud", "secrets", "versions", "access", "latest", "--secret", secret, "--project", project],
+                             stdin=subprocess.DEVNULL, capture_output=True, check=False)
+    except OSError:
+        raise CopyError("gcloud_missing")
+    if res.returncode != 0 or not res.stdout:
+        raise CopyError(f"key_fetch_failed (exit {res.returncode})")
+    return res.stdout
+
+
+def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespace) -> str:
+    if any(os.path.islink(r) or not os.path.isdir(r) for r in trees): raise CopyError(f"{name}: missing_source (tree)")
+    if any(os.path.islink(p) or not os.path.isfile(p) for p in dbs): raise CopyError(f"{name}: missing_source (database)")
+    if not os.path.isfile(opts.recipient) or os.path.getsize(opts.recipient) == 0: raise CopyError(f"{name}: recipient_missing")
+
+    total_bytes = 0
+    for p in dbs:
+        try: total_bytes += os.path.getsize(p)
+        except OSError: raise CopyError(f"{name}: missing_source (database)")
+    for r in trees:
+        part_bytes, part_bad = _tree_bytes(r)
+        if part_bad: raise CopyError(f"{name}: nothing sent: tar ended -1, the sources unreadable")
+        total_bytes += part_bytes
+    if total_bytes > MAX_SET_BYTES:
+        raise CopyError(f"{name}: set_too_large ({total_bytes})")
+
+    os.umask(0o077)
+    tmp = tempfile.mkdtemp(prefix="pcopy.", dir="/dev/shm"); os.chmod(tmp, 0o700)
+    home = os.path.join(tmp, "g"); os.mkdir(home, 0o700)
+    env = {**os.environ, "GNUPGHOME": home}
+    prev_term, prev_int = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
+    active: list[subprocess.Popen] = []
+    def _on_signal(signum: int, _frame: object) -> None: raise CopyError(f"{name}: interrupted ({signum})")
+    signal.signal(signal.SIGTERM, _on_signal); signal.signal(signal.SIGINT, _on_signal)
+    try:
+        want = _backup_dbs(name, dbs, tmp)
+        tar_path, names_path = os.path.join(tmp, "a.tar"), os.path.join(tmp, "names")
+        before, after, left, rc, bad = {}, {}, 0, -1, False
+        for attempt in range(4):
+            before, left, bad_a = {}, 0, False
+            for r in trees:
+                part, pl, pb = _listing(r, "/"); before.update(part); left += pl; bad_a = bad_a or pb
+            with open(names_path, "wb") as fh:
+                fh.write(b"\0".join(os.fsencode(x) for x in sorted(before)))
+            cmd = ["tar", "--no-recursion", "-cf", tar_path] + (["-C", tmp] + sorted(want) if want else []) + ["-C", "/", "--null", "-T", names_path]
+            rc = _run_quiet(cmd) if not bad_a else -1
+            after, bad_b = {}, False
+            for r in trees:
+                part, _, pb = _listing(r, "/"); after.update(part); bad_b = bad_b or pb
+            bad = bad_a or bad_b
+            if not bad and rc == 0 and before == after: break
+            if os.path.exists(tar_path): os.unlink(tar_path)
+            if attempt < 3 and opts.retry_wait > 0: time.sleep(opts.retry_wait)
+        else:
+            state = "unreadable" if bad else ("stood still" if before == after else "kept changing")
+            raise CopyError(f"{name}: nothing sent: tar ended {rc}, the sources {state}")
+
+        want.update(before)
+        if not want: raise CopyError(f"{name}: empty_set")
+        out_name = f"{name}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.tar.zst.gpg"
+        zst_path, enc_path = tar_path + ".zst", os.path.join(tmp, out_name)
+        if _run_quiet(["zstd", "-q", "-6", "-T1", "--rm", tar_path, "-o", zst_path]) != 0: raise CopyError(f"{name}: compress_failed")
+        if _run_quiet(["gpg", "--batch", "--yes", "--quiet", "--trust-model", "always", "--recipient-file", opts.recipient, "--encrypt", "--output", enc_path, "--", zst_path], env=env) != 0:
+            raise CopyError(f"{name}: encrypt_failed")
+        os.unlink(zst_path)
+        if not os.path.isfile(enc_path) or os.path.getsize(enc_path) == 0: raise CopyError(f"{name}: encrypt_failed")
+        with open(enc_path, "rb") as fh:
+            if fh.read(4) == b"\x28\xb5\x2f\xfd": raise CopyError(f"{name}: encrypt_failed")
+        enc_sha, enc_size = _sha(enc_path), os.path.getsize(enc_path)
+        dest_obj = f"{opts.dest.rstrip('/')}/{out_name}"
+        if _run_quiet(["rclone", "copyto", "--immutable", enc_path, dest_obj]) != 0: raise CopyError(f"{name}: upload_failed")
+        os.unlink(enc_path)
+
+        back_gpg = os.path.join(tmp, "back.gpg")
+        if _run_quiet(["rclone", "copyto", dest_obj, back_gpg]) != 0 or not os.path.isfile(back_gpg) or _sha(back_gpg) != enc_sha:
+            raise CopyError(f"{name}: readback_mismatch")
+        key = _fetch_key(opts.secret, opts.project)
+        try: imp = subprocess.run(["gpg", "--batch", "--no-tty", "--quiet", "--import"], input=key, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        except OSError: raise CopyError(f"{name}: key_import_failed")
+        finally: key = b""
+        if imp.returncode != 0: raise CopyError(f"{name}: key_import_failed")
+
+        back_dir = os.path.join(tmp, "back"); os.mkdir(back_dir, 0o700)
+        try:
+            active.append(subprocess.Popen(["gpg", "--batch", "--no-tty", "--quiet", "--decrypt", back_gpg], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
+            gp = active[-1]
+            active.append(subprocess.Popen(["zstd", "-dqc"], stdin=gp.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
+            zp = active[-1]
+            assert gp.stdout is not None and zp.stdout is not None; gp.stdout.close()
+            trc = subprocess.run(["tar", "-C", back_dir, "-xf", "-"], stdin=zp.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode
+            zp.stdout.close()
+        except OSError:
+            raise CopyError(f"{name}: decrypt_or_unpack_failed")
+        if gp.wait() != 0 or zp.wait() != 0 or trc != 0: raise CopyError(f"{name}: decrypt_or_unpack_failed")
+        got, _, got_bad = _listing(back_dir, back_dir)
+        if got_bad or got != want: raise CopyError(f"{name}: restored files differ: {len(want)} wanted, {len(got)} read")
+
+        pat = re.compile(rf"^{re.escape(name)}-[0-9]{{8}}T[0-9]{{6}}Z\.tar\.zst\.gpg$")
+        try: ls = subprocess.run(["rclone", "lsf", "--files-only", opts.dest], stdin=subprocess.DEVNULL, capture_output=True, check=False)
+        except OSError: raise CopyError(f"{name}: remote_list_failed")
+        if ls.returncode != 0: raise CopyError(f"{name}: remote_list_failed")
+        matched = sorted(line for line in ls.stdout.decode("utf-8", "replace").splitlines() if "/" not in line and ".." not in line and pat.fullmatch(line))
+        if out_name not in matched: raise CopyError(f"{name}: uploaded_object_missing_in_listing")
+        stay = set(([n for n in matched if n != out_name] + [out_name])[-opts.keep:]) | {out_name}
+        for old in matched:
+            if old not in stay and _run_quiet(["rclone", "deletefile", f"{opts.dest.rstrip('/')}/{old}"]) != 0:
+                raise CopyError(f"{name}: remote_prune_failed")
+        return f"{name}: sent {out_name}, {enc_size} bytes, sha256 {enc_sha[:16]}; fetched, decrypted, {len(got)} of {len(want)} files equal; {left} credential-like files left out"
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.signal(signal.SIGINT, signal.SIG_IGN)
+        for proc in active:
+            if proc.stdout is not None:
+                try: proc.stdout.close()
+                except OSError: pass
+            if proc.poll() is None:
+                try: proc.kill()
+                except OSError: pass
+                try: proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired): pass
+        _run_quiet(["gpgconf", "--homedir", home, "--kill", "gpg-agent"])
+        shutil.rmtree(tmp, ignore_errors=True)
+        signal.signal(signal.SIGTERM, prev_term); signal.signal(signal.SIGINT, prev_int)
+
+
+def _dir_is_live(path: str, cutoff: float) -> bool:
+    unreadable = False
+    def on_err(_exc: OSError) -> None:
+        nonlocal unreadable
+        unreadable = True
+    for d, ds, fs in os.walk(path, followlinks=False, onerror=on_err):
+        if unreadable:
+            return True
+        ds[:] = [x for x in ds if x not in GAP_SKIP_DIRS]
+        for n in fs:
+            try:
+                st = os.lstat(os.path.join(d, n))
+            except OSError:
+                return True
+            if stat.S_ISREG(st.st_mode) and st.st_mtime >= cutoff:
+                return True
+    return unreadable
+
+
+def _acquire_lock(path: str) -> int | None:
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError:
+        raise CopyError("lock_failed")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise CopyError("lock_failed")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            return None
+        raise CopyError("lock_failed")
+
+
+def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[str], list[str]]], left_out: dict[str, str]) -> list[str]:
+    live_copy = _load_live_copy()
+    covered = [p for trees, _ in copy_sets.values() for p in trees] + list(left_out)
+    covered_dbs = {p for _, dbs in copy_sets.values() for p in dbs}
+    cutoff = time.time() - GAP_LIVE_SECONDS
+    gaps: list[str] = []
+    for root, is_work in ((work_root, True), (tools_root, False)):
+        if not os.path.isdir(root): raise CopyError(f"gap_root_missing: {root}")
+        norm_root = os.path.normpath(root)
+        try: entries = sorted(os.scandir(norm_root), key=lambda e: e.name)
+        except OSError: raise CopyError(f"gap_root_unreadable: {root}")
+        for entry in entries:
+            full = os.path.normpath(entry.path)
+            try:
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False): continue
+            except OSError:
+                gaps.append(full); continue
+            if (is_work and live_copy.allowed_work_root(entry.name)) or full in covered_dbs or any(full == c or full.startswith(c + "/") for c in covered):
+                continue
+            if _dir_is_live(full, cutoff):
+                gaps.append("<academy directory>" if live_copy.DOMAIN_RE.search(entry.name.lower()) else full)
+    return gaps
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Nightly encrypted copy of data that exists once.")
+    for flag, default in (("--config", str(DEFAULT_CONFIG)), ("--recipient", None), ("--dest", DEFAULT_DEST),
+                          ("--secret", DEFAULT_SECRET), ("--project", DEFAULT_PROJECT),
+                          ("--work-root", DEFAULT_WORK_ROOT), ("--tools-root", DEFAULT_TOOLS_ROOT),
+                          ("--lock-file", DEFAULT_LOCK)):
+        ap.add_argument(flag, default=default)
+    ap.add_argument("--keep", type=int, default=DEFAULT_KEEP)
+    ap.add_argument("--retry-wait", type=float, default=20.0)
+    ap.add_argument("--set", dest="sets", action="append", default=[])
+    opts = ap.parse_args(argv)
+    if not (1 <= opts.keep <= 365) or opts.retry_wait < 0:
+        print("private-copy: invalid_args", file=sys.stderr); return 2
+    try:
+        copy_sets, left_out = load_config(opts.config)
+        if opts.recipient is None:
+            opts.recipient = _load_recipient(os.environ.get("AP_BACKUP_CONFIG", DEFAULT_BACKUP_CONFIG))
+    except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); return 2
+    chosen = opts.sets or list(copy_sets)
+    if unknown := [s for s in chosen if s not in copy_sets]:
+        print(f"private-copy: unknown_set ({','.join(unknown)})", file=sys.stderr); return 2
+    try: lock_fd = _acquire_lock(opts.lock_file)
+    except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); return 3
+    if lock_fd is None:
+        print("private-copy: busy", file=sys.stderr); return 4
+    try:
+        failed = False
+        for name in chosen:
+            try: print(copy_set(name, *copy_sets[name], opts))
+            except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); failed = True
+        try: gaps = find_gaps(opts.work_root, opts.tools_root, copy_sets, left_out)
+        except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); return 3 if failed else 1
+        if gaps:
+            print(f"private-copy: gap {len(gaps)} uncovered: {', '.join(gaps)}", file=sys.stderr)
+            return 3 if failed else 1
+        return 3 if failed else 0
+    finally:
+        os.close(lock_fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,40 @@
+{
+  "copy": {
+    "edu-lessons": {
+      "trees": [
+        "/root/workspace/work/edu-lessons"
+      ],
+      "databases": []
+    },
+    "small": {
+      "trees": [
+        "/var/lib/academy-read/edu-ops/cards",
+        "/var/lib/gang-a/runner",
+        "/var/lib/gang-a/service",
+        "/var/lib/line-gateway/media",
+        "/root/workspace/tools/line-gateway/.git"
+      ],
+      "databases": [
+        "/var/lib/academy-read/edu-ops/edu-ops-cache.sqlite",
+        "/var/lib/academy-read/edu-ops-print/print-queue.sqlite",
+        "/var/lib/line-gateway/queue.sqlite"
+      ]
+    }
+  },
+  "left_out": {
+    "/root/workspace/work/edu-lesson-marble": "not copied: code in worktrees of academy-platform, orders and measured runs of a build (3 GB); the owner has not been asked",
+    "/root/workspace/work/edu-item-cache-pgvector": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-lesson-prompts": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-lessons-loop": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-ops-findings-20261216": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-skill-pattern-refit": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-student-db-arch": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-counsel-app-link": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/ws-edu-host-ontology": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/ws-edu-math-theory-corpus": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/phone-backend-arch": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/tools/line-gateway": "made again by checking out its history (.git in the set small)",
+    "/root/workspace/tools/rea": "made again by downloading the tools",
+    "/root/workspace/tools/rea-android": "made again by downloading the tools"
+  }
+}

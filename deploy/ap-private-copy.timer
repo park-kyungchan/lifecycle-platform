@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly encrypted copy of data that exists once at 18:40 UTC
+
+[Timer]
+OnCalendar=*-*-* 18:40:00 UTC
+RandomizedDelaySec=5m
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
