@@ -593,6 +593,32 @@ class TestApShelfPlan(unittest.TestCase):
         self.assertEqual(self._by_name(cres, f"{cid}.jsonl")["reason"], "open")
         self.assertEqual(self._by_name(cres, f"rollout-2026-02-01T00-00-00-{xid}.jsonl")["reason"], "open")
 
+    # spec: specs/ap/shelf.md#R5
+    def test_gate3_claude_sessions_json_open_and_proc(self):
+        reg_id = "77777777-7777-7777-7777-777777777777"
+        other_id = "88888888-8888-8888-8888-888888888888"
+        proj = self.root / "root/.claude/projects/-root-workspace-work-safe-proj"
+        proj.mkdir(parents=True)
+        for sid in (reg_id, other_id):
+            (proj / f"{sid}.jsonl").write_text(json.dumps({"cwd": "/root/workspace/work/safe-proj"}) + "\n", encoding="utf-8")
+        sess_dir = self.root / "root/.claude/sessions"
+        sess_dir.mkdir(parents=True)
+        (sess_dir / "1234.json").write_text(json.dumps({"pid": 1234, "sessionId": reg_id}), encoding="utf-8")
+        cres = self._plan(row="claude")
+        self.assertEqual(self._by_name(cres, f"{reg_id}.jsonl")["reason"], "open")
+        self.assertTrue(self._by_name(cres, f"{other_id}.jsonl")["go"])
+        # Unparseable file keeps the whole claude row with reason "proc"
+        bad_f = sess_dir / "bad.json"
+        bad_f.write_text("{not json", encoding="utf-8")
+        cres_bad = self._plan(row="claude")
+        self.assertEqual(self._by_name(cres_bad, f"{reg_id}.jsonl")["reason"], "proc")
+        self.assertEqual(self._by_name(cres_bad, f"{other_id}.jsonl")["reason"], "proc")
+        # Unreadable file also keeps the whole claude row with reason "proc"
+        bad_f.unlink()
+        os.symlink("/nonexistent/missing.json", sess_dir / "dangling.json")
+        cres_unr = self._plan(row="claude")
+        self.assertEqual(self._by_name(cres_unr, f"{other_id}.jsonl")["reason"], "proc")
+
 
 if __name__ == "__main__":
     unittest.main()

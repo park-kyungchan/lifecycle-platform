@@ -52,6 +52,7 @@ DEFAULT_PRIVATE = "/root/workspace/private"
 DEFAULT_HELD_PATHS = "/var/lib/agent-platform/archive/held-paths.json"
 DEFAULT_PROTECTED_WORKTREES = "/etc/agent-platform/protected-worktrees.json"
 DEFAULT_CLAUDE_SETTINGS = "/root/.claude/settings.json"
+DEFAULT_CLAUDE_SESSIONS = "/root/.claude/sessions"
 DEFAULT_SYSTEMD_DIRS = ("/etc/systemd/system", "/lib/systemd/system", "/usr/lib/systemd/system", "/root/.config/systemd/user")
 DEFAULT_CRON_FILES = ("/etc/crontab",)
 DEFAULT_CRON_DIRS = ("/etc/cron.d", "/etc/cron.daily", "/etc/cron.hourly", "/etc/cron.weekly", "/etc/cron.monthly", "/var/spool/cron/crontabs")
@@ -1181,6 +1182,51 @@ def scan_proc():
     return res
 
 
+def scan_claude_sessions():
+    """Read /root/.claude/sessions/*.json; returns {'ok': bool, 'ids': set[str]}."""
+    base = _prefixed(DEFAULT_CLAUDE_SESSIONS)
+    res = {"ok": False, "ids": set()}
+    try:
+        st = os.lstat(base)
+    except FileNotFoundError:
+        res["ok"] = True
+        return res
+    except OSError:
+        return res
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return res
+    entries = lsdir(base)
+    if entries is None:
+        return res
+    for e in entries:
+        if not e.name.endswith(".json"):
+            continue
+        state, info = _open_regular_nofollow_abs(e.path)
+        if state != "ok":
+            return {"ok": False, "ids": set()}
+        fd, _ = info
+        try:
+            raw = _read_fd_all(fd)
+        except OSError:
+            return {"ok": False, "ids": set()}
+        finally:
+            os.close(fd)
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeError, RecursionError):
+            return {"ok": False, "ids": set()}
+        if not isinstance(obj, dict):
+            return {"ok": False, "ids": set()}
+        sid = obj.get("sessionId")
+        if sid is not None:
+            if not isinstance(sid, str):
+                return {"ok": False, "ids": set()}
+            if sid.strip():
+                res["ids"].add(sid.strip().lower())
+    res["ok"] = True
+    return res
+
+
 def _any_under(unit_paths, targets):
     """True when any path in `targets` equals or lies below any variant of `unit_paths`."""
     if not targets:
@@ -1983,7 +2029,9 @@ def _inspect_unit(unit, open_inos, by_mtime=False):
 def evaluate_unit(row, unit, ctx, now_ns, by_mtime=False):
     """Apply the 8 gate rules in order; returns the JSONL output dict for this unit."""
     proc = ctx["proc"]
-    info = _inspect_unit(unit, proc["open_inos"] if proc["ok"] else set(), by_mtime=by_mtime)
+    gone_paths = ctx.get("gone_paths") or ()
+    eff_by_mtime = by_mtime and not any(os.path.normpath(p) in gone_paths for p in unit["paths"])
+    info = _inspect_unit(unit, proc["open_inos"] if proc["ok"] else set(), by_mtime=eff_by_mtime)
     cutoff_ns = now_ns - row["idle_days"] * DAY_NS
     newest_ns = info["newest_ns"]
     newest_str = (
@@ -2015,6 +2063,12 @@ def evaluate_unit(row, unit, ctx, now_ns, by_mtime=False):
     # 3. open / proc
     if not proc["ok"]:
         return verdict("proc")
+    cs = ctx.get("claude_sessions")
+    if unit["kind"] == "claude" and cs is not None and not cs["ok"]:
+        return verdict("proc")
+    cs_ids = cs["ids"] if cs is not None and cs["ok"] else ()
+    claude_base = os.path.basename(unit["jsonl_path"]) if unit["kind"] == "claude" else ""
+    claude_stem = claude_base[:-len(".jsonl")].lower() if claude_base.endswith(".jsonl") else claude_base.lower()
     if (
         info["is_open"]
         or unit.get("force_open")
@@ -2024,7 +2078,13 @@ def evaluate_unit(row, unit, ctx, now_ns, by_mtime=False):
         or (unit["kind"] == "helium" and unit["sid"] in proc["active_agy_ids"])
         or (
             unit["kind"] == "claude"
-            and any(m.lower() in proc["active_agy_ids"] for m in UUID_RE.findall(os.path.basename(unit["jsonl_path"])))
+            and (
+                claude_stem in cs_ids
+                or any(
+                    m.lower() in proc["active_agy_ids"] or m.lower() in cs_ids
+                    for m in UUID_RE.findall(claude_base)
+                )
+            )
         )
     ):
         return verdict("open")
@@ -2097,6 +2157,7 @@ def run_plan(rows, row_filter=None, now_ns=None):
     pwts, wt_ok = load_protected_worktrees()
     ctx = {
         "proc": scan_proc(),
+        "claude_sessions": scan_claude_sessions(),
         "named": scan_named(),
         "held": held,
         "held_ok": held_ok,
@@ -2171,6 +2232,7 @@ KEY_VERSION_RE = re.compile(r"^[1-9][0-9]*$")  # scripts/ap-archive:70
 KEY_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")  # scripts/ap-archive:71
 REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_.+@][A-Za-z0-9_.+@ -]*$")  # scripts/ap-archive:131
 PROVE_SHM_PREFIX = "ap-shelf-prove."
+SHM_PREFIX = "ap-shelf."
 _CLEANUP_SIGNALS = tuple(s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)) if s is not None)  # scripts/ap-archive:73
 SHM = "/dev/shm"  # scripts/ap-archive:74
 CHUNK = 1 << 20  # scripts/ap-archive:130
@@ -2373,12 +2435,34 @@ def shm_base():
     return base
 
 
-# From scripts/ap-archive:968-972
-def gpg_home(prefix="ap-shelf."):
-    """A GnuPG home of the run: a directory of mode 0700 under /dev/shm."""
-    home = tempfile.mkdtemp(prefix=prefix, dir=shm_base())
-    os.chmod(home, 0o700)
-    return home
+def _open_and_lock_dir(path):
+    """Open directory `path` without following symlinks and take non-blocking exclusive flock; returns fd or None."""
+    try:
+        fd = os.open(path, DIR_FLAGS)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+# From scripts/ap-archive:968-972 (holds flock on directory fd so sweep never touches living runs)
+def gpg_home(prefix=SHM_PREFIX):
+    """A locked GnuPG home of the run: (path, lock_fd) of mode 0700 under shm_base()."""
+    base = shm_base()
+    for _ in range(3):
+        home = tempfile.mkdtemp(prefix=prefix, dir=base)
+        try:
+            os.chmod(home, 0o700)
+            fd = _open_and_lock_dir(home)
+            if fd is not None:
+                return home, fd
+        except OSError:
+            shutil.rmtree(home, ignore_errors=True)
+    raise ShelfError("stream_failed", 3)
 
 
 # From scripts/ap-archive:975-999
@@ -2441,11 +2525,53 @@ def _kill_and_remove(home):
         shutil.rmtree(home, ignore_errors=True)
 
 
-def remove_home(home):
-    if not home:
-        return
+def remove_home(home, lock_fd=None):
     with _defer_cleanup_signals():
-        _kill_and_remove(home)
+        try:
+            if home:
+                _kill_and_remove(home)
+        finally:
+            if lock_fd is not None:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+
+
+# From scripts/ap-archive:1038-1059 (sweeps ap-shelf-prove.* and ap-shelf.* unlocked by any living owner)
+def sweep_prove_shm(base=None):
+    """Remove stale ap-shelf-prove.* and ap-shelf.* entries under `base` left by a killed run."""
+    if base is None:
+        base = shm_base()
+    with _defer_cleanup_signals():
+        try:
+            entries = os.listdir(base)
+        except OSError:
+            return
+        euid = os.geteuid()
+        for name in entries:
+            if not (name.startswith(PROVE_SHM_PREFIX) or name.startswith(SHM_PREFIX)):
+                continue
+            path = os.path.join(base, name)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if st.st_uid != euid:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                continue
+            lock_fd = _open_and_lock_dir(path)
+            if lock_fd is None:
+                continue
+            try:
+                _kill_and_remove(path)
+            finally:
+                os.close(lock_fd)
 
 
 # From scripts/ap-archive:1062-1086
@@ -2584,14 +2710,14 @@ def fetch_prove_key(key_dir, secret, project, version):
 
 
 # Adapted from scripts/ap-archive:2545-2629 (takes remote object path directly)
-def read_back(obj_path, remote, key_file, consume, unlink_key=False, shm_prefix="ap-shelf."):
+def read_back(obj_path, remote, key_file, consume, unlink_key=False, shm_prefix=SHM_PREFIX):
     """rclone cat | gpg --decrypt | zstd -d in an ephemeral GnuPG home; plain tar stream passed to `consume`."""
     obj = f"{remote}:{obj_path}"
-    home, procs = None, []
+    home, home_fd, procs = None, None, []
     genv = gpg_env()
     try:
         try:
-            home = gpg_home(prefix=shm_prefix)
+            home, home_fd = gpg_home(prefix=shm_prefix)
             key_abs = os.path.abspath(key_file)
             imp_rc = 1
             try:
@@ -2663,7 +2789,7 @@ def read_back(obj_path, remote, key_file, consume, unlink_key=False, shm_prefix=
                 p.wait()
         raise
     finally:
-        remove_home(home)
+        remove_home(home, home_fd)
     if rcs[0] != 0:
         raise ShelfError("remote_failed", 3)
     if rcs[1] != 0 or rcs[2] != 0:
@@ -2674,26 +2800,44 @@ def read_back(obj_path, remote, key_file, consume, unlink_key=False, shm_prefix=
 def _with_prove_read_back(obj_path, remote, consume):
     """Fetch prove key into ephemeral /dev/shm dir, run read_back, always remove key dir."""
     secret, project, version = prove_key_settings()
-    base = shm_base()
-    key_dir = tempfile.mkdtemp(prefix=PROVE_SHM_PREFIX, dir=base)
+    key_dir, key_fd = gpg_home(prefix=PROVE_SHM_PREFIX)
     try:
-        os.chmod(key_dir, 0o700)
         key_path = fetch_prove_key(key_dir, secret, project, version)
         return read_back(obj_path, remote, key_path, consume, unlink_key=True, shm_prefix=PROVE_SHM_PREFIX)
     finally:
         with _defer_cleanup_signals():
-            shutil.rmtree(key_dir, ignore_errors=True)
+            try:
+                shutil.rmtree(key_dir, ignore_errors=True)
+            finally:
+                try:
+                    os.close(key_fd)
+                except OSError:
+                    pass
 
 
 # ---- shelf state, lock, cards, renameat2 ----
+
+def _parse_card_line(raw_line):
+    try:
+        text = raw_line.decode("utf-8") if isinstance(raw_line, (bytes, bytearray)) else raw_line
+        rec = json.loads(text)
+    except (UnicodeError, ValueError):
+        return None
+    if not isinstance(rec, dict) or not isinstance(rec.get("id"), str) or not rec["id"]:
+        return None
+    return rec
+
 
 class ShelfState:
     def __init__(self, state_dir=None):
         self.dir = os.path.abspath(state_dir or os.environ.get("AP_SHELF_STATE") or DEFAULT_SHELF_STATE)
         self.lock_path = os.path.join(self.dir, "lock")
         self.cards_path = os.path.join(self.dir, "cards.jsonl")
+        self.cards_torn_path = os.path.join(self.dir, "cards.torn")
+        self.cards_sent_path = os.path.join(self.dir, "cards.sent")
         self.stop_path = os.path.join(self.dir, "STOP")
         self.lock_fd = None
+        self._tail_mended = False
 
     def ensure_dir(self):
         os.makedirs(self.dir, mode=0o700, exist_ok=True)
@@ -2740,9 +2884,52 @@ class ShelfState:
                 os.close(self.lock_fd)
                 self.lock_fd = None
 
+    def mend_cards_tail(self):
+        """Under lock, mend a torn last line of cards.jsonl before first append."""
+        if not os.path.lexists(self.cards_path):
+            self._tail_mended = True
+            return
+        fd, pfd = _open_abs_nofollow(self.cards_path, flags=os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        os.close(pfd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ShelfError("cards_invalid", 3)
+            raw = _read_fd_all(fd)
+            if raw and not raw.endswith(b"\n"):
+                last_nl = raw.rfind(b"\n")
+                tail_start = last_nl + 1
+                tail = raw[tail_start:]
+                if _parse_card_line(tail) is not None:
+                    os.lseek(fd, 0, os.SEEK_END)
+                    if os.write(fd, b"\n") != 1:
+                        raise OSError(errno.ENOSPC, "short write")
+                    os.fsync(fd)
+                else:
+                    tfd = os.open(self.cards_torn_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                    try:
+                        os.fchmod(tfd, 0o600)
+                        data = tail + b"\n"
+                        w = 0
+                        while w < len(data):
+                            n = os.write(tfd, data[w:])
+                            if n <= 0:
+                                raise OSError(errno.ENOSPC, "short write")
+                            w += n
+                        os.fsync(tfd)
+                    finally:
+                        os.close(tfd)
+                    os.ftruncate(fd, tail_start)
+                    os.fsync(fd)
+        finally:
+            os.close(fd)
+        self._tail_mended = True
+
     def append_card(self, card):
         """Append one JSONL line to cards.jsonl (mode 0600), fsyncing and truncating back on partial write."""
         self.ensure_dir()
+        if self.lock_fd is not None and not self._tail_mended:
+            self.mend_cards_tail()
         line = (dumps(card) + "\n").encode("utf-8")
         fd = os.open(self.cards_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         old_size = 0
@@ -2769,8 +2956,10 @@ class ShelfState:
         finally:
             os.close(fd)
 
-    def read_cards(self):
-        """Return (latest_by_id, seq_by_id) from cards.jsonl; last line for an id wins."""
+    def read_cards(self, strict=True):
+        """Return (latest_by_id, seq_by_id) from cards.jsonl; last line for an id wins.
+        A torn last line (no trailing newline) is ignored with a warning on stderr.
+        A bad non-last line is skipped with a warning when strict=False, or raises cards_invalid when strict=True."""
         if not os.path.lexists(self.cards_path):
             return {}, {}
         fd, pfd = _open_abs_nofollow(self.cards_path)
@@ -2779,14 +2968,21 @@ class ShelfState:
             raw = _read_fd_all(fd)
         finally:
             os.close(fd)
+        raw_lines = raw.splitlines(keepends=True)
+        if raw_lines and not raw_lines[-1].endswith(b"\n"):
+            sys.stderr.write("ap-shelf: warning: cards.jsonl has torn last line\n")
+            raw_lines = raw_lines[:-1]
         latest = {}
         seq = {}
-        for idx, raw_line in enumerate(raw.decode("utf-8").splitlines()):
+        for idx, raw_line in enumerate(raw_lines):
             if not raw_line.strip():
                 continue
-            rec = json.loads(raw_line)
-            if not isinstance(rec, dict) or not isinstance(rec.get("id"), str) or not rec["id"]:
-                raise ShelfError("cards_invalid", 3)
+            rec = _parse_card_line(raw_line)
+            if rec is None:
+                if strict:
+                    raise ShelfError("cards_invalid", 3)
+                sys.stderr.write(f"ap-shelf: warning: cards.jsonl skipped bad line {idx + 1}\n")
+                continue
             cid = rec["id"]
             latest[cid] = rec
             seq[cid] = idx
@@ -3247,13 +3443,13 @@ def _write_shelf_tar(out, manifest_bytes, entries, live_map, mtime_s):
 
 def stream_upload(manifest_bytes, entries, live_map, mtime_s, recipient, dest, lock_fd=None):
     """tar (pax) | zstd | gpg --encrypt | rclone rcat; returns (md5_hex, byte_count) or raises ShelfError."""
-    home, procs, rcl = None, [], None
+    home, home_fd, procs, rcl = None, None, [], None
     tar_err = []
     pass_fds = (lock_fd,) if isinstance(lock_fd, int) and lock_fd >= 0 else ()
     genv = gpg_env()
     renv = rclone_env()
     try:
-        home = gpg_home()
+        home, home_fd = gpg_home()
         warm_gpg_agent(home)
         zs = subprocess.Popen(["zstd", "-q", "-c"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, pass_fds=pass_fds)
@@ -3339,25 +3535,32 @@ def stream_upload(manifest_bytes, entries, live_map, mtime_s, recipient, dest, l
                 pass
         raise ShelfError("stream_failed", 3)
     finally:
-        remove_home(home)
+        remove_home(home, home_fd)
 
 
 def upload_encrypted_file(src_path, recipient, dest, lock_fd=None):
-    """Encrypt one file with gpg and upload via rclone rcat (used for cards.jsonl backup)."""
-    home, procs = None, []
+    """Compress one file with zstd, encrypt with gpg, and upload via rclone rcat (used for cards.jsonl backup)."""
+    home, home_fd, procs = None, None, []
     pass_fds = (lock_fd,) if isinstance(lock_fd, int) and lock_fd >= 0 else ()
     genv = gpg_env()
     renv = rclone_env()
     try:
-        home = gpg_home()
+        home, home_fd = gpg_home()
         warm_gpg_agent(home)
         with open(src_path, "rb") as src_f:
+            zs = subprocess.Popen(
+                ["zstd", "-q", "-c"],
+                stdin=src_f, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                pass_fds=pass_fds,
+            )
+            procs.append(zs)
             gp = subprocess.Popen(
                 gpg_base(home) + ["--encrypt", "--recipient-file", recipient],
-                stdin=src_f, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                stdin=zs.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 env=genv, pass_fds=pass_fds,
             )
             procs.append(gp)
+            zs.stdout.close()
             rcl = subprocess.Popen(
                 ["rclone", "rcat", dest],
                 stdin=gp.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -3367,8 +3570,9 @@ def upload_encrypted_file(src_path, recipient, dest, lock_fd=None):
             gp.stdout.close()
             rc_rcl = rcl.wait()
             rc_gp = gp.wait()
-        if rc_gp != 0 or rc_rcl != 0:
-            raise ShelfError("cards_upload_failed", 3)
+            rc_zs = zs.wait()
+        if rc_zs != 0 or rc_gp != 0 or rc_rcl != 0:
+            raise ShelfError("cards_backup_failed", 3)
     except OSError:
         kill(procs)
         for p in procs:
@@ -3376,9 +3580,9 @@ def upload_encrypted_file(src_path, recipient, dest, lock_fd=None):
                 p.wait()
             except OSError:
                 pass
-        raise ShelfError("cards_upload_failed", 3)
+        raise ShelfError("cards_backup_failed", 3)
     finally:
-        remove_home(home)
+        remove_home(home, home_fd)
 
 
 # ---- read-back compare & extract ----
@@ -3557,9 +3761,9 @@ def _extract_shelf_stream(fileobj, manifest_sha256, target_unit_paths, staging_d
                                     view = view[os.write(fd, view):]
                             if h.hexdigest() != exp["sha256"]:
                                 return "restore_mismatch"
-                            os.fchmod(fd, exp["mode"])
                             if is_root:
                                 os.fchown(fd, exp["uid"], exp["gid"])
+                            os.fchmod(fd, exp["mode"])
                             os.utime(fd, ns=(exp["mtime_ns"], exp["mtime_ns"]))
                         finally:
                             os.close(fd)
@@ -3743,7 +3947,7 @@ def _prepare_unit(row, unit, stamp_compact):
     }
 
 
-def _put_group(state, recipient, remote, preps, now_dt=None):
+def _put_group(state, recipient, remote, preps, now_dt=None, by_mtime=False):
     """Archive one or more prepared units (same row) into one Drive object, then run e-g per unit.
     Returns list of `(card_id, outcome, bytes_freed, err_code)`."""
     if now_dt is None:
@@ -3850,9 +4054,28 @@ def _put_group(state, recipient, remote, preps, now_dt=None):
         state.append_card(pcard)
         proved_cards[pr["id"]] = pcard
 
-    # Steps e -> f -> g individually for each unit
+    # Fresh facts & gate after proof and before the first rename
+    post_ctx, post_map, post_now_ns = _refresh_row_facts(preps[0]["row"], by_mtime=by_mtime, state=state)
     outcomes = []
+    ready_preps = []
     for pr in preps:
+        cid = pr["id"]
+        unit = pr["unit"]
+        pcard = proved_cards[cid]
+        fresh_u = post_map.get(tuple(unit["paths"]))
+        if fresh_u is None:
+            fail_reason = "path"
+        else:
+            post_v = evaluate_unit(pr["row"], fresh_u, post_ctx, post_now_ns, by_mtime=by_mtime)
+            fail_reason = None if post_v["go"] else post_v["reason"]
+        if fail_reason is not None:
+            state.append_card(dict(pcard, state="abandoned", reason=fail_reason, ts=_iso_utc()))
+            outcomes.append((cid, "abandoned", 0, fail_reason))
+            continue
+        ready_preps.append(pr)
+
+    # Steps e -> f -> g individually for each unit
+    for pr in ready_preps:
         cid = pr["id"]
         unit = pr["unit"]
         pcard = proved_cards[cid]
@@ -3934,7 +4157,41 @@ def _put_group(state, recipient, remote, preps, now_dt=None):
 
 # ---- unit discovery / lookup helpers ----
 
-def _discover_all_with_plan(rows, row_filter=None, by_mtime=False, now_ns=None):
+def _load_gone_paths(state):
+    latest, _ = state.read_cards(strict=True)
+    out = set()
+    for card in latest.values():
+        if card.get("state") == "gone":
+            for p in card.get("paths") or []:
+                if isinstance(p, str) and p:
+                    out.add(os.path.normpath(p))
+    return frozenset(out)
+
+
+def _refresh_row_facts(row, by_mtime=False, state=None):
+    """Load store state, held paths, protected worktrees, named paths, /proc, claude sessions, and discover row anew."""
+    held, held_ok = load_held_paths()
+    pwts, wt_ok = load_protected_worktrees()
+    store = load_store_state()
+    ctx = {
+        "proc": scan_proc(),
+        "claude_sessions": scan_claude_sessions(),
+        "named": scan_named(),
+        "held": held,
+        "held_ok": held_ok,
+        "protected_wts": pwts,
+        "wt_ok": wt_ok,
+        "store": store,
+        "cache": {"parents": {}, "cwds": {}, "repos": {}, "cwd_check": {}},
+    }
+    if by_mtime:
+        ctx["gone_paths"] = _load_gone_paths(state if state is not None else ShelfState())
+    now_ns = time.time_ns()
+    fresh_map = {tuple(u["paths"]): u for u in discover_row(row["units"], store, now_ns)}
+    return ctx, fresh_map, now_ns
+
+
+def _discover_all_with_plan(rows, row_filter=None, by_mtime=False, now_ns=None, state=None):
     if now_ns is None:
         now_ns = time.time_ns()
     if row_filter is not None:
@@ -3947,6 +4204,7 @@ def _discover_all_with_plan(rows, row_filter=None, by_mtime=False, now_ns=None):
     pwts, wt_ok = load_protected_worktrees()
     ctx = {
         "proc": scan_proc(),
+        "claude_sessions": scan_claude_sessions(),
         "named": scan_named(),
         "held": held,
         "held_ok": held_ok,
@@ -3955,6 +4213,8 @@ def _discover_all_with_plan(rows, row_filter=None, by_mtime=False, now_ns=None):
         "store": load_store_state(),
         "cache": {"parents": {}, "cwds": {}, "repos": {}, "cwd_check": {}},
     }
+    if by_mtime:
+        ctx["gone_paths"] = _load_gone_paths(state if state is not None else ShelfState())
     pairs = []
     for row in selected:
         for u in discover_row(row["units"], ctx["store"], now_ns):
@@ -3963,7 +4223,7 @@ def _discover_all_with_plan(rows, row_filter=None, by_mtime=False, now_ns=None):
     return pairs, ctx, now_ns
 
 
-def _group_units(items, max_units=PASS_GROUP_MAX_UNITS, max_bytes=PASS_GROUP_BYTES, budget_bytes=None):
+def _group_units(items, max_units=PASS_GROUP_MAX_UNITS, max_bytes=PASS_GROUP_BYTES, budget_bytes=None, reasons=None, allow_oversize_alone=False):
     """Group consecutive small units of the same row up to max_units / max_bytes / budget_bytes."""
     groups = []
     cur = []
@@ -3974,7 +4234,14 @@ def _group_units(items, max_units=PASS_GROUP_MAX_UNITS, max_bytes=PASS_GROUP_BYT
         row, unit, verdict = item
         ub = verdict["bytes"]
         if budget_bytes is not None and total_bytes + ub > budget_bytes:
-            break
+            if allow_oversize_alone and not groups and not cur and total_bytes == 0:
+                groups.append([item])
+                total_bytes += ub
+                allow_oversize_alone = False
+                continue
+            if reasons is not None:
+                reasons["budget"] = reasons.get("budget", 0) + 1
+            continue
         if cur and (
             row["name"] != cur_row
             or len(cur) >= max_units
@@ -4004,23 +4271,18 @@ def _freed_bytes_today(latest_cards, today_iso):
 
 
 def _summary_state_ids(state):
-    """Return sorted (both_ids, deleting_ids) from cards.jsonl."""
-    try:
-        latest, _ = state.read_cards()
-    except (OSError, ValueError, ShelfError):
-        return [], []
+    """Return sorted (both_ids, deleting_ids, aside_ids) from cards.jsonl."""
+    latest, _ = state.read_cards(strict=True)
     both_ids = sorted(cid for cid, c in latest.items() if c.get("state") == "both")
     deleting_ids = sorted(cid for cid, c in latest.items() if c.get("state") == "deleting")
-    return both_ids, deleting_ids
+    aside_ids = sorted(cid for cid, c in latest.items() if c.get("state") == "aside")
+    return both_ids, deleting_ids, aside_ids
 
 
-# ---- CLI verbs: put, find, get, pass ----
-
-def cmd_put(paths, row_name, limit_bytes, by_mtime, apply_flag):
-    rows = load_table()
+def _select_put_units(rows, paths, row_name, limit_bytes, by_mtime, state=None):
     reasons = {}
     if row_name is not None:
-        pairs, ctx, now_ns = _discover_all_with_plan(rows, row_filter=row_name, by_mtime=by_mtime)
+        pairs, ctx, now_ns = _discover_all_with_plan(rows, row_filter=row_name, by_mtime=by_mtime, state=state)
         selected = []
         for pair in pairs:
             r = pair[2]["reason"]
@@ -4028,7 +4290,7 @@ def cmd_put(paths, row_name, limit_bytes, by_mtime, apply_flag):
             if pair[2]["go"]:
                 selected.append(pair)
     else:
-        pairs, ctx, now_ns = _discover_all_with_plan(rows, row_filter=None, by_mtime=by_mtime)
+        pairs, ctx, now_ns = _discover_all_with_plan(rows, row_filter=None, by_mtime=by_mtime, state=state)
         wanted = [os.path.normpath(p) for p in paths]
         selected = []
         seen_keys = set()
@@ -4046,12 +4308,10 @@ def cmd_put(paths, row_name, limit_bytes, by_mtime, apply_flag):
                 seen_keys.add(key)
                 selected.append(matched)
 
-    # Check gate first for explicit paths
     for row, unit, verdict in selected:
         if not verdict["go"]:
             raise ShelfError(verdict["reason"], 2, unit["paths"][0])
 
-    # Sort oldest newest-write first
     selected.sort(key=lambda p: (p[2]["newest"] or "", p[1]["paths"][0]))
     if limit_bytes is not None:
         limited = []
@@ -4065,27 +4325,42 @@ def cmd_put(paths, row_name, limit_bytes, by_mtime, apply_flag):
             limited.append(item)
             acc += ub
         selected = limited
+    return selected, reasons, ctx, now_ns
 
+
+# ---- CLI verbs: put, find, get, pass ----
+
+def cmd_put(paths, row_name, limit_bytes, by_mtime, apply_flag):
+    rows = load_table()
+    row_mode = row_name is not None
     if not apply_flag:
-        out = [
-            {"row": r["name"], "paths": u["paths"], "bytes": v["bytes"], "go": v["go"], "reason": v["reason"]}
-            for r, u, v in selected
-        ]
-        for line in out:
-            sys.stdout.write(dumps(line) + "\n")
+        selected, _, _, _ = _select_put_units(rows, paths, row_name, limit_bytes, by_mtime)
+        for r, u, v in selected:
+            sys.stdout.write(dumps(
+                {"row": r["name"], "paths": u["paths"], "bytes": v["bytes"], "go": v["go"], "reason": v["reason"]}
+            ) + "\n")
+        return 0
+
+    if row_mode and _utc_now().hour in QUIET_HOURS:
+        sys.stdout.write("quiet: utc hour 04-13\n")
         return 0
 
     recipient, remote, _ = bind_remote_and_recipient()
     state = ShelfState()
     state.lock()
     try:
+        sweep_prove_shm()
+        state.mend_cards_tail()
         _, rec_errors = recover_state(state, remote=remote)
+        reasons = {}
+        had_error = False
+        first_err = None
         if any(e.get("code") == "both" for e in rec_errors):
             reasons["both"] = reasons.get("both", 0) + sum(1 for e in rec_errors if e.get("code") == "both")
-            both_ids, deleting_ids = _summary_state_ids(state)
+            both_ids, deleting_ids, aside_ids = _summary_state_ids(state)
             sys.stdout.write(dumps({
                 "units": 0, "bytes": 0, "results": [],
-                "reasons": reasons, "both": both_ids, "deleting": deleting_ids,
+                "reasons": reasons, "both": both_ids, "deleting": deleting_ids, "aside": aside_ids,
             }) + "\n")
             raise ShelfError("both", 3)
         if rec_errors:
@@ -4093,50 +4368,75 @@ def cmd_put(paths, row_name, limit_bytes, by_mtime, apply_flag):
             for e in rec_errors:
                 ec = e.get("code", "io_error")
                 reasons[ec] = reasons.get(ec, 0) + 1
-            both_ids, deleting_ids = _summary_state_ids(state)
+            both_ids, deleting_ids, aside_ids = _summary_state_ids(state)
             sys.stdout.write(dumps({
                 "units": 0, "bytes": 0, "results": [],
-                "reasons": reasons, "both": both_ids, "deleting": deleting_ids,
+                "reasons": reasons, "both": both_ids, "deleting": deleting_ids, "aside": aside_ids,
             }) + "\n")
             raise ShelfError(code, 3)
+
+        try:
+            _backup_cards(state, recipient, remote, _utc_now(), only_if_grown=True)
+        except ShelfError:
+            reasons["cards_backup_failed"] = reasons.get("cards_backup_failed", 0) + 1
+            had_error = True
+            first_err = "cards_backup_failed"
+
+        selected, sel_reasons, _, _ = _select_put_units(rows, paths, row_name, limit_bytes, by_mtime, state=state)
+        for r, c in sel_reasons.items():
+            reasons[r] = reasons.get(r, 0) + c
+
         if not selected:
-            both_ids, deleting_ids = _summary_state_ids(state)
+            try:
+                _backup_cards(state, recipient, remote, _utc_now(), only_if_grown=False)
+            except ShelfError:
+                reasons["cards_backup_failed"] = reasons.get("cards_backup_failed", 0) + 1
+                had_error = True
+                if first_err is None:
+                    first_err = "cards_backup_failed"
+            both_ids, deleting_ids, aside_ids = _summary_state_ids(state)
             sys.stdout.write(dumps({
                 "units": 0, "bytes": 0, "results": [],
-                "reasons": reasons, "both": both_ids, "deleting": deleting_ids,
+                "reasons": reasons, "both": both_ids, "deleting": deleting_ids, "aside": aside_ids,
             }) + "\n")
+            if had_error:
+                sys.stderr.write(_err_json(first_err or "put_failed") + "\n")
+                return 3
             return 0
         groups = _group_units(selected, max_units=PASS_GROUP_MAX_UNITS, max_bytes=PASS_GROUP_BYTES)
         total_freed = 0
         total_units = 0
         all_results = []
-        had_error = False
-        first_err = None
         consec_failures = 0
         stop_early = False
-        row_mode = row_name is not None
+        groups_done = 0
         for grp in groups:
             if stop_early:
+                break
+            if row_mode and _utc_now().hour in QUIET_HOURS:
+                reasons["quiet"] = reasons.get("quiet", 0) + 1
                 break
             if row_mode and state.stop_exists():
                 reasons["stopped"] = reasons.get("stopped", 0) + 1
                 break
-            ctx["proc"] = scan_proc()
+            fresh_ctx, fresh_map, fresh_now_ns = _refresh_row_facts(grp[0][0], by_mtime=by_mtime, state=state)
             now_dt = _utc_now()
             stamp_compact = _stamp_compact(now_dt)
             preps = []
             for row, unit, verdict in grp:
-                # Step a: re-run gate right before moving
-                fresh_v = evaluate_unit(row, unit, ctx, time.time_ns(), by_mtime=by_mtime)
+                fresh_u = fresh_map.get(tuple(unit["paths"]))
+                if fresh_u is None:
+                    reasons["path"] = reasons.get("path", 0) + 1
+                    continue
+                # Step a: re-run gate right before moving with fresh facts
+                fresh_v = evaluate_unit(row, fresh_u, fresh_ctx, fresh_now_ns, by_mtime=by_mtime)
                 if not fresh_v["go"]:
-                    if row_mode:
-                        r = fresh_v["reason"]
-                        reasons[r] = reasons.get(r, 0) + 1
-                        continue
-                    raise ShelfError(fresh_v["reason"], 2, unit["paths"][0])
+                    r = fresh_v["reason"]
+                    reasons[r] = reasons.get(r, 0) + 1
+                    continue
                 if row_mode:
                     try:
-                        pr = _prepare_unit(row, unit, stamp_compact)
+                        pr = _prepare_unit(row, fresh_u, stamp_compact)
                     except ShelfError as exc:
                         reasons[exc.code] = reasons.get(exc.code, 0) + 1
                         continue
@@ -4144,14 +4444,14 @@ def cmd_put(paths, row_name, limit_bytes, by_mtime, apply_flag):
                         reasons["io_error"] = reasons.get("io_error", 0) + 1
                         continue
                 else:
-                    pr = _prepare_unit(row, unit, stamp_compact)
+                    pr = _prepare_unit(row, fresh_u, stamp_compact)
                 pr["newest"] = fresh_v["newest"]
                 preps.append(pr)
             if not preps:
                 continue
             if row_mode:
                 try:
-                    outcomes = _put_group(state, recipient, remote, preps, now_dt=now_dt)
+                    outcomes = _put_group(state, recipient, remote, preps, now_dt=now_dt, by_mtime=by_mtime)
                 except ShelfError as exc:
                     reasons[exc.code] = reasons.get(exc.code, 0) + 1
                     had_error = True
@@ -4171,7 +4471,7 @@ def cmd_put(paths, row_name, limit_bytes, by_mtime, apply_flag):
                         break
                     continue
             else:
-                outcomes = _put_group(state, recipient, remote, preps, now_dt=now_dt)
+                outcomes = _put_group(state, recipient, remote, preps, now_dt=now_dt, by_mtime=by_mtime)
             for cid, outcome, freed, code in outcomes:
                 all_results.append({"id": cid, "state": outcome, "bytes": freed, "reason": code})
                 if outcome == "gone":
@@ -4179,6 +4479,8 @@ def cmd_put(paths, row_name, limit_bytes, by_mtime, apply_flag):
                     total_units += 1
                     consec_failures = 0
                     reasons["gone"] = reasons.get("gone", 0) + 1
+                elif outcome == "abandoned":
+                    reasons[code] = reasons.get(code, 0) + 1
                 elif outcome == "both":
                     reasons["both"] = reasons.get("both", 0) + 1
                     had_error = True
@@ -4195,10 +4497,26 @@ def cmd_put(paths, row_name, limit_bytes, by_mtime, apply_flag):
                         if consec_failures >= PASS_MAX_FAILURES:
                             stop_early = True
                             break
-        both_ids, deleting_ids = _summary_state_ids(state)
+            groups_done += 1
+            if groups_done % 10 == 0:
+                try:
+                    _backup_cards(state, recipient, remote, _utc_now(), only_if_grown=False)
+                except ShelfError:
+                    reasons["cards_backup_failed"] = reasons.get("cards_backup_failed", 0) + 1
+                    had_error = True
+                    if first_err is None:
+                        first_err = "cards_backup_failed"
+        try:
+            _backup_cards(state, recipient, remote, _utc_now(), only_if_grown=False)
+        except ShelfError:
+            reasons["cards_backup_failed"] = reasons.get("cards_backup_failed", 0) + 1
+            had_error = True
+            if first_err is None:
+                first_err = "cards_backup_failed"
+        both_ids, deleting_ids, aside_ids = _summary_state_ids(state)
         sys.stdout.write(dumps({
             "units": total_units, "bytes": total_freed, "results": all_results,
-            "reasons": reasons, "both": both_ids, "deleting": deleting_ids,
+            "reasons": reasons, "both": both_ids, "deleting": deleting_ids, "aside": aside_ids,
         }) + "\n")
         if had_error:
             sys.stderr.write(_err_json(first_err or "put_failed") + "\n")
@@ -4210,7 +4528,7 @@ def cmd_put(paths, row_name, limit_bytes, by_mtime, apply_flag):
 
 def cmd_find(words, as_json, include_all=False):
     state = ShelfState()
-    latest, seq = state.read_cards()
+    latest, seq = state.read_cards(strict=False)
     low_words = [w.lower() for w in words]
     matches = []
     for cid, card in latest.items():
@@ -4243,9 +4561,10 @@ def cmd_find(words, as_json, include_all=False):
 def cmd_get(card_id, into_dir, back_flag):
     if not card_id or not CARD_ID_RE.fullmatch(card_id):
         raise ShelfError("usage", 2)
+    sweep_prove_shm()
     remote = _bind_remote()
     state = ShelfState()
-    latest, _ = state.read_cards()
+    latest, _ = state.read_cards(strict=False)
     card = latest.get(card_id)
     if card is None:
         raise ShelfError("unknown_card", 2)
@@ -4333,21 +4652,84 @@ def _disk_free_bytes():
     return shutil.disk_usage(target).free
 
 
-def _backup_cards(state, recipient, remote, now_dt):
+def _read_cards_sent(state):
+    try:
+        fd, pfd = _open_abs_nofollow(state.cards_sent_path)
+    except OSError:
+        return None
+    os.close(pfd)
+    try:
+        raw = _read_fd_all(fd).decode("ascii").strip()
+        val = int(raw)
+        return val if val >= 0 else None
+    except (OSError, ValueError, UnicodeError):
+        return None
+    finally:
+        os.close(fd)
+
+
+def _write_cards_sent(state, size):
+    state.ensure_dir()
+    fd, tmp_path = tempfile.mkstemp(prefix=".cards.sent.", dir=state.dir)
+    try:
+        os.fchmod(fd, 0o600)
+        data = f"{size}\n".encode("ascii")
+        w = 0
+        while w < len(data):
+            n = os.write(fd, data[w:])
+            if n <= 0:
+                raise OSError(errno.ENOSPC, "short write")
+            w += n
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, state.cards_sent_path)
+        _fsync_dir(state.dir)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if os.path.lexists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _backup_cards(state, recipient, remote, now_dt, only_if_grown=False):
     if not os.path.lexists(state.cards_path):
         return
-    date_iso = _date_iso(now_dt)
-    name = f"{date_iso}.gpg"
-    rstat, _ = _remote_find_object(remote, SHELF_CARDS_DIR, name)
-    if rstat == "ok":
-        name = f"{now_dt.strftime('%Y-%m-%dT%H%M%SZ')}.gpg"
-        rstat2, _ = _remote_find_object(remote, SHELF_CARDS_DIR, name)
-        if rstat2 != "absent":
+    try:
+        st = os.lstat(state.cards_path)
+    except OSError:
+        raise ShelfError("cards_backup_failed", 3)
+    if not stat.S_ISREG(st.st_mode):
+        raise ShelfError("cards_backup_failed", 3)
+    cur_size = st.st_size
+    if only_if_grown:
+        sent_size = _read_cards_sent(state)
+        if sent_size is not None and cur_size <= sent_size:
             return
-    elif rstat != "absent":
-        return
+    candidates = (
+        f"{_date_iso(now_dt)}.zst.gpg",
+        f"{now_dt.strftime('%Y-%m-%dT%H%M%SZ')}.zst.gpg",
+        f"{now_dt.strftime('%Y-%m-%dT%H%M%SZ')}-{cur_size}.zst.gpg",
+    )
+    name = None
+    for cand in candidates:
+        rstat, _ = _remote_find_object(remote, SHELF_CARDS_DIR, cand)
+        if rstat == "absent":
+            name = cand
+            break
+        if rstat != "ok":
+            raise ShelfError("cards_backup_failed", 3)
+    if name is None:
+        raise ShelfError("cards_backup_failed", 3)
     dest = f"{remote}:{SHELF_CARDS_DIR}/{name}"
     upload_encrypted_file(state.cards_path, recipient, dest, lock_fd=state.lock_fd)
+    try:
+        _write_cards_sent(state, cur_size)
+    except OSError:
+        raise ShelfError("cards_backup_failed", 3)
 
 
 def cmd_pass():
@@ -4364,11 +4746,13 @@ def cmd_pass():
         return 0
     t_start = time.monotonic()
     try:
+        sweep_prove_shm()
+        state.mend_cards_tail()
         free_before = _disk_free_bytes()
         recipient, remote, _ = bind_remote_and_recipient()
         _, rec_errors = recover_state(state, remote=remote)
         if any(e.get("code") == "both" for e in rec_errors):
-            both_ids, deleting_ids = _summary_state_ids(state)
+            both_ids, deleting_ids, aside_ids = _summary_state_ids(state)
             sys.stdout.write(dumps({
                 "free_before": free_before,
                 "free_after": _disk_free_bytes(),
@@ -4377,15 +4761,21 @@ def cmd_pass():
                 "reasons": {"both": sum(1 for e in rec_errors if e.get("code") == "both")},
                 "both": both_ids,
                 "deleting": deleting_ids,
+                "aside": aside_ids,
             }) + "\n")
             raise ShelfError("both", 3)
 
-        latest, _ = state.read_cards()
+        reasons = {}
+        try:
+            _backup_cards(state, recipient, remote, _utc_now(), only_if_grown=True)
+        except ShelfError:
+            reasons["cards_backup_failed"] = reasons.get("cards_backup_failed", 0) + 1
+
+        latest, _ = state.read_cards(strict=True)
         today_iso = _date_iso(now_dt)
         freed_today = _freed_bytes_today(latest, today_iso)
         rows = load_table()
-        pairs, ctx, _ = _discover_all_with_plan(rows, row_filter=None, by_mtime=False)
-        reasons = {}
+        pairs, _, _ = _discover_all_with_plan(rows, row_filter=None, by_mtime=False, state=state)
         gos = []
         for row, unit, verdict in pairs:
             r = verdict["reason"]
@@ -4398,8 +4788,12 @@ def cmd_pass():
         bytes_done = 0
         consec_failures = 0
         remaining_budget = max(0, PASS_DAILY_BYTES - freed_today)
-        groups = _group_units(gos, max_units=PASS_GROUP_MAX_UNITS, max_bytes=PASS_GROUP_BYTES, budget_bytes=remaining_budget)
+        groups = _group_units(
+            gos, max_units=PASS_GROUP_MAX_UNITS, max_bytes=PASS_GROUP_BYTES,
+            budget_bytes=remaining_budget, reasons=reasons, allow_oversize_alone=(freed_today == 0),
+        )
         stop_early = False
+        groups_done = 0
 
         for grp in groups:
             if stop_early:
@@ -4414,19 +4808,23 @@ def cmd_pass():
             if consec_failures >= PASS_MAX_FAILURES:
                 break
             try:
-                ctx["proc"] = scan_proc()
+                fresh_ctx, fresh_map, fresh_now_ns = _refresh_row_facts(grp[0][0], by_mtime=False, state=state)
                 preps = []
                 stamp_compact = _stamp_compact(cur_dt)
                 for row, unit, verdict in grp:
                     if _utc_now().hour in QUIET_HOURS or state.stop_exists() or time.monotonic() - t_start >= PASS_MAX_SECONDS:
                         stop_early = True
                         break
-                    fresh_v = evaluate_unit(row, unit, ctx, time.time_ns(), by_mtime=False)
+                    fresh_u = fresh_map.get(tuple(unit["paths"]))
+                    if fresh_u is None:
+                        reasons["path"] = reasons.get("path", 0) + 1
+                        continue
+                    fresh_v = evaluate_unit(row, fresh_u, fresh_ctx, fresh_now_ns, by_mtime=False)
                     if not fresh_v["go"]:
                         reasons[fresh_v["reason"]] = reasons.get(fresh_v["reason"], 0) + 1
                         continue
                     try:
-                        pr = _prepare_unit(row, unit, stamp_compact)
+                        pr = _prepare_unit(row, fresh_u, stamp_compact)
                     except ShelfError as exc:
                         reasons[exc.code] = reasons.get(exc.code, 0) + 1
                         continue
@@ -4437,13 +4835,15 @@ def cmd_pass():
                     preps.append(pr)
                 if stop_early or not preps:
                     continue
-                outcomes = _put_group(state, recipient, remote, preps, now_dt=cur_dt)
+                outcomes = _put_group(state, recipient, remote, preps, now_dt=cur_dt, by_mtime=False)
                 for _, outcome, freed, code in outcomes:
                     if outcome == "gone":
                         units_done += 1
                         bytes_done += freed
                         consec_failures = 0
                         reasons["gone"] = reasons.get("gone", 0) + 1
+                    elif outcome == "abandoned":
+                        reasons[code] = reasons.get(code, 0) + 1
                     elif outcome == "both":
                         reasons["both"] = reasons.get("both", 0) + 1
                         stop_early = True
@@ -4454,6 +4854,12 @@ def cmd_pass():
                         if consec_failures >= PASS_MAX_FAILURES:
                             stop_early = True
                             break
+                groups_done += 1
+                if groups_done % 10 == 0:
+                    try:
+                        _backup_cards(state, recipient, remote, _utc_now(), only_if_grown=False)
+                    except ShelfError:
+                        reasons["cards_backup_failed"] = reasons.get("cards_backup_failed", 0) + 1
             except ShelfError as exc:
                 reasons[exc.code] = reasons.get(exc.code, 0) + 1
                 consec_failures += 1
@@ -4466,10 +4872,10 @@ def cmd_pass():
                     break
 
         try:
-            _backup_cards(state, recipient, remote, _utc_now())
+            _backup_cards(state, recipient, remote, _utc_now(), only_if_grown=False)
         except ShelfError:
             reasons["cards_backup_failed"] = reasons.get("cards_backup_failed", 0) + 1
-        both_ids, deleting_ids = _summary_state_ids(state)
+        both_ids, deleting_ids, aside_ids = _summary_state_ids(state)
         free_after = _disk_free_bytes()
         sys.stdout.write(
             dumps({
@@ -4480,9 +4886,10 @@ def cmd_pass():
                 "reasons": reasons,
                 "both": both_ids,
                 "deleting": deleting_ids,
+                "aside": aside_ids,
             }) + "\n"
         )
-        return 3 if reasons.get("both") else 0
+        return 3 if (reasons.get("both") or reasons.get("cards_backup_failed")) else 0
     finally:
         state.unlock()
 

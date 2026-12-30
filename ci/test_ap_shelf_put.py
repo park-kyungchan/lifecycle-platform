@@ -309,9 +309,10 @@ class ApShelfPutTest(unittest.TestCase):
         return out
 
     def _fake_clock_patches(self, utc_dt=None):
-        """Patch time.time / time.time_ns / _utc_now so fresh ctimes look old and hour is controlled."""
+        """Patch time.time / time.time_ns / _utc_now so fresh ctimes look old and hour is outside quiet hours."""
         if utc_dt is None:
-            utc_dt = datetime.datetime.fromtimestamp(self.now_future_s, tz=datetime.timezone.utc)
+            base_dt = datetime.datetime.fromtimestamp(self.now_future_s, tz=datetime.timezone.utc)
+            utc_dt = base_dt.replace(hour=15, minute=0, second=0, microsecond=0)
         ts = utc_dt.timestamp()
         return (
             mock.patch.dict(os.environ, self.env, clear=False),
@@ -1353,15 +1354,24 @@ class ApShelfPutTest(unittest.TestCase):
             "object": f"shelf/{both_id}.tar.zst.gpg",
             "date": "2026-12-30", "ts": "2026-12-30T01:01:00Z",
         })
+        aside_id = "work-20261230T010200Z-cafebabecafebabe"
+        st_obj.append_card({
+            "id": aside_id, "row": "work", "state": "aside",
+            "paths": [str(self.root / "root/workspace/work/orig-aside")],
+            "bytes": 5, "files": 1, "first_line": "", "list_sha256": "cc" * 32,
+            "object": f"shelf/{aside_id}.tar.zst.gpg",
+            "moves": [], "date": "2026-12-30", "ts": "2026-12-30T01:02:00Z",
+        })
         run_dt = datetime.datetime(2027, 1, 20, 15, 0, 0, tzinfo=datetime.timezone.utc)
         p1, p2, p3, p4 = self._fake_clock_patches(run_dt)
-        with p1, p2, p3, p4:
+        with p1, p2, p3, p4, mock.patch.object(self.shelf, "recover_state", return_value=(0, [])):
             rc, pout, _ = self._capture_call(self.shelf.main, ["pass"])
         self.assertEqual(rc, 0)
         ps = json.loads(pout.strip())
         self.assertIn("reasons", ps)
         self.assertEqual(ps["both"], [both_id])
         self.assertEqual(ps["deleting"], [del_id])
+        self.assertEqual(ps["aside"], [aside_id])
 
         with p1, p2, p3, p4:
             rc, rout, _ = self._capture_call(self.shelf.main, ["put", "--row", "work", "--apply"])
@@ -1370,6 +1380,339 @@ class ApShelfPutTest(unittest.TestCase):
         self.assertIn("reasons", rs)
         self.assertEqual(rs["both"], [both_id])
         self.assertEqual(rs["deleting"], [del_id])
+        self.assertIn("aside", rs)
+
+    # spec: specs/ap/shelf.md#R14
+    # spec: specs/ap/shelf.md#R22
+    def test_fresh_facts_per_group_and_during_upload(self):
+        # 1) Hold appears after group 1 -> group 1 goes, group 2 stays ("store")
+        u1 = self._make_work_unit("hf1", heading="HF1")
+        u2 = self._make_work_unit("hf2", heading="HF2")
+        held_dir = str(u2)
+        store_state = {"hold": False}
+
+        def dynamic_store():
+            if store_state["hold"]:
+                return {
+                    "ok": True, "excluded_dirs": {held_dir, self.shelf._logical_path(held_dir)},
+                    "effects": [], "unresolved_holds": [], "closed_units": set(),
+                    "held_units": set(), "unit_intent_dirs": {},
+                }
+            return {
+                "ok": True, "excluded_dirs": set(), "effects": [],
+                "unresolved_holds": [], "closed_units": set(),
+                "held_units": set(), "unit_intent_dirs": {},
+            }
+
+        orig_put_group = self.shelf._put_group
+
+        def hold_after_first(*args, **kwargs):
+            res = orig_put_group(*args, **kwargs)
+            store_state["hold"] = True
+            return res
+
+        p1, p2, p3, p4 = self._fake_clock_patches()
+        with (
+            p1, p2, p3, p4,
+            mock.patch.object(self.shelf, "PASS_GROUP_MAX_UNITS", 1),
+            mock.patch.object(self.shelf, "load_store_state", side_effect=dynamic_store),
+            mock.patch.object(self.shelf, "_put_group", side_effect=hold_after_first),
+        ):
+            rc, out, err = self._capture_call(self.shelf.main, ["put", "--row", "work", "--apply"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(u1.exists())
+        self.assertTrue(u2.exists())
+        self.assertGreaterEqual(json.loads(out.strip())["reasons"].get("store", 0), 1)
+
+        # 2) Hold appears during upload (after proof, before first rename) on u3 while u4 in same group goes
+        for p in list((self.root / "root/workspace/work").iterdir()):
+            shutil.rmtree(p)
+        u3 = self._make_work_unit("up1", heading="UP1")
+        u4 = self._make_work_unit("up2", heading="UP2")
+        held_during = {"on": False}
+        orig_stream = self.shelf.stream_upload
+
+        def hold_during_upload(*args, **kwargs):
+            res = orig_stream(*args, **kwargs)
+            held_during["on"] = True
+            return res
+
+        def dynamic_store_during():
+            if held_during["on"]:
+                return {
+                    "ok": True, "excluded_dirs": {str(u3), self.shelf._logical_path(str(u3))},
+                    "effects": [], "unresolved_holds": [], "closed_units": set(),
+                    "held_units": set(), "unit_intent_dirs": {},
+                }
+            return {
+                "ok": True, "excluded_dirs": set(), "effects": [],
+                "unresolved_holds": [], "closed_units": set(),
+                "held_units": set(), "unit_intent_dirs": {},
+            }
+
+        with (
+            p1, p2, p3, p4,
+            mock.patch.object(self.shelf, "load_store_state", side_effect=dynamic_store_during),
+            mock.patch.object(self.shelf, "stream_upload", side_effect=hold_during_upload),
+        ):
+            rc, out, err = self._capture_call(self.shelf.main, ["put", str(u3), str(u4), "--apply"])
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(u3.exists())
+        self.assertFalse(u4.exists())
+        summary = json.loads(out.strip())
+        self.assertEqual(summary["units"], 1)
+        self.assertGreaterEqual(summary["reasons"].get("store", 0), 1)
+
+    # spec: specs/ap/shelf.md#R13
+    # spec: specs/ap/shelf.md#R21
+    def test_sigkill_during_read_back_and_concurrent_get_sweep(self):
+        u = self._make_work_unit("sigkill-unit", heading="SigkillTest", age_days=15)
+        marker = self.tmp / "in-rclone-cat-kill"
+        shm_dir = self.tmp / "shm"
+        slow_bin = self.tmp / "slow-bin-kill"
+        slow_bin.mkdir()
+        rclone_p = slow_bin / "rclone"
+        rclone_p.write_text(
+            FAKE_RCLONE.replace(
+                '  cat)\n    if [ -n "${RCLONE_FAIL_CAT:-}" ]; then exit 7; fi',
+                f'  cat)\n    touch "{marker}"\n    sleep 30\n    if [ -n "${{RCLONE_FAIL_CAT:-}}" ]; then exit 7; fi',
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(rclone_p, 0o755)
+        env = dict(self.env)
+        env["PATH"] = f"{slow_bin}:{env['PATH']}"
+        proc = subprocess.Popen(
+            ["python3", str(SCRIPT), "put", str(u), "--by-mtime", "--apply"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 20.0
+            while not marker.exists() and time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    self.fail(f"process exited early: rc={proc.returncode} err={proc.stderr.read()}")
+                time.sleep(0.05)
+            self.assertTrue(marker.exists(), "rclone cat never started")
+            live_entries = sorted(p.name for p in shm_dir.iterdir())
+            self.assertTrue(live_entries, "expected locked shm dirs during read_back")
+            # A concurrent get sweep takes nothing away from the living put
+            self.shelf.sweep_prove_shm(str(shm_dir))
+            self.assertEqual(sorted(p.name for p in shm_dir.iterdir()), live_entries)
+            # Now SIGKILL the put process
+            proc.send_signal(signal.SIGKILL)
+            proc.wait(timeout=15)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertTrue(list(shm_dir.iterdir()), "SIGKILL leaves shm dirs behind")
+        # Next run (put --apply) sweeps unlocked stale dirs and leaves base empty
+        time.sleep(1.1)
+        r2 = self._run_cli("put", str(u), "--by-mtime", "--apply")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(list(shm_dir.iterdir()), [])
+
+    # spec: specs/ap/shelf.md#R13
+    def test_cards_torn_last_line_and_bad_nonlast_line(self):
+        st = self.shelf.ShelfState(str(self.state))
+        good_card = {
+            "id": "work-20261230T010000Z-1111111111111111", "row": "work", "state": "gone",
+            "paths": ["/root/workspace/work/good-one"], "bytes": 1, "files": 1,
+            "first_line": "goodline", "date": "2026-12-30", "ts": "2026-12-30T01:00:00Z",
+        }
+        valid_torn = {
+            "id": "work-20261230T010001Z-2222222222222222", "row": "work", "state": "gone",
+            "paths": ["/root/workspace/work/valid-torn"], "bytes": 2, "files": 1,
+            "first_line": "validtorn", "date": "2026-12-30", "ts": "2026-12-30T01:00:01Z",
+        }
+        # 1) Torn last line that parses: reader ignores + warns; writer adds newline
+        (self.state / "cards.jsonl").write_text(
+            json.dumps(good_card) + "\n" + json.dumps(valid_torn), encoding="utf-8"
+        )
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            rc, out, err = self._capture_call(self.shelf.main, ["find", "good-one"])
+        self.assertEqual(rc, 0)
+        self.assertIn(good_card["id"], out)
+        self.assertIn("torn last line", err)
+        st.lock()
+        try:
+            st.mend_cards_tail()
+        finally:
+            st.unlock()
+        self.assertTrue((self.state / "cards.jsonl").read_bytes().endswith(b"\n"))
+        self.assertIn(valid_torn["id"], st.read_cards()[0])
+
+        # 2) Torn last line that does not parse: reader ignores + warns; writer truncates into cards.torn
+        broken_tail = '{"id":"work-20261230T010002Z-333'
+        (self.state / "cards.jsonl").write_text(
+            json.dumps(good_card) + "\n" + broken_tail, encoding="utf-8"
+        )
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            rc, out, err = self._capture_call(self.shelf.main, ["find", "good-one"])
+        self.assertEqual(rc, 0)
+        self.assertIn("torn last line", err)
+        st._tail_mended = False
+        st.lock()
+        try:
+            st.mend_cards_tail()
+        finally:
+            st.unlock()
+        self.assertIn(broken_tail, (self.state / "cards.torn").read_text(encoding="utf-8"))
+        self.assertEqual(list(st.read_cards()[0].keys()), [good_card["id"]])
+
+        # 3) Bad non-last line: find skips + warns; put and pass fail with cards_invalid
+        (self.state / "cards.jsonl").write_text(
+            "{bad-nonlast\n" + json.dumps(good_card) + "\n", encoding="utf-8"
+        )
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            rc, out, err = self._capture_call(self.shelf.main, ["find", "good-one"])
+        self.assertEqual(rc, 0)
+        self.assertIn(good_card["id"], out)
+        self.assertIn("skipped bad line", err)
+
+        run_dt = datetime.datetime(2027, 1, 20, 15, 0, 0, tzinfo=datetime.timezone.utc)
+        p1, p2, p3, p4 = self._fake_clock_patches(run_dt)
+        with p1, p2, p3, p4:
+            rc_put, _, err_put = self._capture_call(self.shelf.main, ["put", "--row", "work", "--apply"])
+            rc_pass, _, err_pass = self._capture_call(self.shelf.main, ["pass"])
+        self.assertEqual(rc_put, 3)
+        self.assertIn("cards_invalid", err_put)
+        self.assertEqual(rc_pass, 3)
+        self.assertIn("cards_invalid", err_pass)
+
+        # 4) _summary_state_ids never turns an unreadable file into empty lists
+        with self.assertRaises(self.shelf.ShelfError):
+            self.shelf._summary_state_ids(st)
+
+    # spec: specs/ap/shelf.md#R21
+    def test_get_fchown_before_fchmod_for_files(self):
+        rel = "root/workspace/work/suid-unit/bin"
+        data = b"ELF"
+        entries = [{
+            "path": rel, "type": "file", "mode": 0o4755, "uid": 0, "gid": 0,
+            "mtime_ns": 1700000000_000000000, "size": len(data), "link_target": None,
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }]
+        manifest = self.shelf.canonical_list_bytes(entries)
+        msha = hashlib.sha256(manifest).hexdigest()
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+            ti = tarfile.TarInfo(self.shelf.MANIFEST_MEMBER)
+            ti.size, ti.mode = len(manifest), 0o600
+            tf.addfile(ti, io.BytesIO(manifest))
+            ti2 = tarfile.TarInfo(rel)
+            ti2.size, ti2.mode, ti2.uid, ti2.gid = len(data), 0o4755, 0, 0
+            tf.addfile(ti2, io.BytesIO(data))
+        calls = []
+        staging = self.tmp / "suid-staging"
+        staging.mkdir()
+        with (
+            mock.patch("os.geteuid", return_value=0),
+            mock.patch("os.fchown", side_effect=lambda *a: calls.append(("fchown", a[1], a[2]))),
+            mock.patch("os.fchmod", side_effect=lambda *a: calls.append(("fchmod", a[1]))),
+        ):
+            res = self.shelf._extract_shelf_stream(io.BytesIO(buf.getvalue()), msha, ["/" + rel], str(staging))
+        self.assertTrue(res)
+        self.assertEqual(calls, [("fchown", 0, 0), ("fchmod", 0o4755)])
+
+    # spec: specs/ap/shelf.md#R14
+    # spec: specs/ap/shelf.md#R22
+    def test_cards_backup_sent_ten_groups_zst_and_failure(self):
+        # 1) zst.gpg created and cards.sent written; unchanged size skips start backup
+        u1 = self._make_work_unit("bk1", heading="BK1")
+        p1, p2, p3, p4 = self._fake_clock_patches()
+        with p1, p2, p3, p4:
+            rc, _, err = self._capture_call(self.shelf.main, ["put", str(u1), "--apply"])
+        self.assertEqual(rc, 0, err)
+        cards_dir = self.remote / "r" / "shelf" / "cards"
+        backups = sorted(p.name for p in cards_dir.iterdir())
+        self.assertTrue(any(n.endswith(".zst.gpg") for n in backups), backups)
+        sent_size = int((self.state / "cards.sent").read_text(encoding="ascii").strip())
+        self.assertEqual(sent_size, (self.state / "cards.jsonl").stat().st_size)
+        # Verify backup decompresses with gpg --decrypt | zstd -d
+        bk_file = cards_dir / backups[0]
+        gp = subprocess.run(["gpg", "--decrypt"], input=bk_file.read_bytes(), stdout=subprocess.PIPE, env=self.env, check=True)
+        zd = subprocess.run(["zstd", "-d", "-q", "-c"], input=gp.stdout, stdout=subprocess.PIPE, env=self.env, check=True)
+        self.assertEqual(zd.stdout, (self.state / "cards.jsonl").read_bytes())
+
+        # Unchanged cards.jsonl skips start backup
+        with mock.patch.object(self.shelf, "upload_encrypted_file") as mock_up:
+            self.shelf._backup_cards(self.shelf.ShelfState(str(self.state)), str(self.tmp / "recipient.pub"), "r", datetime.datetime(2027, 1, 20, 15, 0, 0, tzinfo=datetime.timezone.utc), only_if_grown=True)
+            mock_up.assert_not_called()
+
+        # 2) Listing failure during _backup_cards counts cards_backup_failed and returns exit 3
+        with p1, p2, p3, p4, mock.patch.object(self.shelf, "_remote_find_object", return_value=("error", None)):
+            rc, out, _ = self._capture_call(self.shelf.main, ["pass"])
+        self.assertEqual(rc, 3)
+        self.assertGreaterEqual(json.loads(out.strip())["reasons"].get("cards_backup_failed", 0), 1)
+
+        # 3) Every 10 groups triggers backup (11 single-unit groups -> backup after group 10 and at end)
+        for i in range(11):
+            self._make_work_unit(f"ten-{i:02d}", heading=f"T{i}")
+        bk_calls = []
+        with (
+            p1, p2, p3, p4,
+            mock.patch.object(self.shelf, "PASS_GROUP_MAX_UNITS", 1),
+            mock.patch.object(self.shelf, "_backup_cards", side_effect=lambda *a, **kw: bk_calls.append(kw.get("only_if_grown"))),
+        ):
+            rc, _, err = self._capture_call(self.shelf.main, ["put", "--row", "work", "--apply"])
+        self.assertEqual(rc, 0, err)
+        # start (True) + after 10th group (False) + end (False)
+        self.assertEqual(bk_calls, [True, False, False])
+
+    # spec: specs/ap/shelf.md#R14
+    def test_put_row_quiet_hours_explicit_not(self):
+        u_row = self._make_work_unit("qh-row", heading="QHRow")
+        u_exp = self._make_work_unit("qh-exp", heading="QHExp")
+        quiet_dt = datetime.datetime(2027, 1, 20, 5, 0, 0, tzinfo=datetime.timezone.utc)
+        p1, p2, p3, p4 = self._fake_clock_patches(quiet_dt)
+        with p1, p2, p3, p4:
+            rc, out, err = self._capture_call(self.shelf.main, ["put", "--row", "work", "--apply"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("quiet", out)
+        self.assertTrue(u_row.exists())
+        # Explicit path ignores quiet hours
+        with p1, p2, p3, p4:
+            rc, _, err = self._capture_call(self.shelf.main, ["put", str(u_exp), "--apply"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(u_exp.exists())
+
+    # spec: specs/ap/shelf.md#R15
+    def test_by_mtime_counts_ctime_for_gone_card(self):
+        u = self._make_work_unit("fetched-back", heading="FetchedBack", age_days=10)
+        hl = u / "temp-link"
+        os.link(u / "START.md", hl)
+        os.unlink(hl)
+        _set_old(u, age_days=10)
+        st = self.shelf.ShelfState(str(self.state))
+        st.append_card({
+            "id": "work-20261201T000000Z-aaaabbbbccccdddd", "row": "work", "state": "gone",
+            "paths": [str(u)], "bytes": 10, "files": 1, "date": "2026-12-01", "ts": "2026-12-01T00:00:00Z",
+        })
+        r = self._run_cli("put", str(u), "--by-mtime", "--apply")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('"used"', r.stderr)
+        self.assertTrue(u.exists())
+
+    # spec: specs/ap/shelf.md#R22
+    def test_group_units_budget_pass_over_and_oversize_alone(self):
+        row = {"name": "work", "units": "work", "idle_days": 7}
+        mk = lambda name, b: (row, {"paths": [f"/w/{name}"]}, {"bytes": b})
+        # Unit over remaining budget is passed over (reason budget), smaller later unit still goes
+        reasons = {}
+        groups = self.shelf._group_units([mk("a", 60), mk("b", 50), mk("c", 30)], budget_bytes=100, reasons=reasons)
+        self.assertEqual([[x[1]["paths"][0] for x in g] for g in groups], [["/w/a", "/w/c"]])
+        self.assertEqual(reasons, {"budget": 1})
+        # Unit over daily limit goes alone when nothing went yet today
+        r2 = {}
+        g_alone = self.shelf._group_units([mk("big", 200), mk("small", 10)], budget_bytes=100, reasons=r2, allow_oversize_alone=True)
+        self.assertEqual([[x[1]["paths"][0] for x in g] for g in g_alone], [["/w/big"]])
+        self.assertEqual(r2, {"budget": 1})
+        # When something already went today (allow_oversize_alone=False), big is passed over and small goes
+        r3 = {}
+        g_skip = self.shelf._group_units([mk("big", 200), mk("small", 10)], budget_bytes=100, reasons=r3, allow_oversize_alone=False)
+        self.assertEqual([[x[1]["paths"][0] for x in g] for g in g_skip], [["/w/small"]])
+        self.assertEqual(r3, {"budget": 1})
 
 
 if __name__ == "__main__":
