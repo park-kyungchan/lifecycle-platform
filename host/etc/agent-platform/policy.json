@@ -103,6 +103,9 @@
     },
     "park-kyungchan/studio": {
       "clone": "/root/workspace/platforms/studio"
+    },
+    "park-kyungchan/phone-harness-workspace": {
+      "clone": "/root/workspace/platforms/phone-harness-workspace"
     }
   },
   "reviews": {
