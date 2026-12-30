@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One mail each morning for the owner (specs/ap/morning.md): this file reads, scripts/ap_morning_words.py says it in
 Korean, scripts/ap-login-alarm carries it. Prints the reading; --text prints the mail; --send sends it once a day."""
-import argparse, importlib.machinery, importlib.util, json, os, re, socket, subprocess, sys, time, urllib.error
+import argparse, fcntl, importlib.machinery, importlib.util, json, os, re, socket, subprocess, sys, time, urllib.error
 import datetime as dt
 from pathlib import Path
 
@@ -13,7 +13,8 @@ COST = "/var/lib/agent-platform/cloud-cost/watch-state.json"
 ROSTER = "/var/lib/agent-platform/private/pupil-terms/roster.json"
 COPIES = {"ont-backup": 3, "ont-backup-academy": 3, "ap-pg-dump": 27, "ap-live-copy": 27, "ap-private-copy": 27}  # hours
 FIRST_MORNINGS = 3  # mornings on which the mail asks whether it is read
-UNSAFE = re.compile(r"@|://|[A-Za-z0-9_+/=-]{20,}|\d{2,4}[- ]?\d{3,4}[- ]?\d{4}|\d원|\d만")
+# An address, a link, a token, seven digits however they are parted, money; a harmless sentence that looks like one is not said either.
+UNSAFE = re.compile(r"@|://|[A-Za-z0-9]\.[A-Za-z]|[A-Za-z0-9_+/=-]{20,}|(?:\d\D*){7}|\d[\d,.]{4}|\d\s*[천만억]|[\d십백천만억]\s*원|[₩$]|달러")
 
 def load(name):
     loader = importlib.machinery.SourceFileLoader(re.sub(r"\W", "_", name), str(HERE / name))
@@ -154,6 +155,12 @@ def read_all(args, now, state):
         "always": None if questions is None else [
             {"key": q["key"], "say": own_words(q["text"], guard)} for q in questions if q["class"] == "reminder"]}
 
+def surely_not_left(e):
+    """The faults of the sending call after which no mail can have left (R1); every other one is unclear."""
+    if isinstance(e, urllib.error.HTTPError):
+        return 400 <= e.code < 500
+    return bool(re.fullmatch(r"send_email_status_4\d\d", str(e))) or isinstance(getattr(e, "reason", None), (ConnectionRefusedError, socket.gaierror))
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="ap-morning")
     mail = load("ap-login-alarm")
@@ -162,8 +169,19 @@ def main(argv=None):
         ap.add_argument(flag, default=value)
     for flag in ("--text", "--send"):
         ap.add_argument(flag, action="store_true")
-    args, now = ap.parse_args(argv), int(time.time())
-    path = Path(args.state_dir) / "state.json"
+    args = ap.parse_args(argv)
+    if not args.send:
+        return run(args, mail)
+    os.makedirs(args.state_dir, mode=0o700, exist_ok=True)
+    lock = os.open(args.state_dir, os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # a second run waits here, and then finds the day sent
+        return run(args, mail)
+    finally:
+        os.close(lock)
+
+def run(args, mail):
+    now, path = int(time.time()), Path(args.state_dir) / "state.json"
     state = json.loads(path.read_text()) if path.exists() else {}
     today = dt.datetime.fromtimestamp(now, KST).date().isoformat()
     if args.send and (args.reading or today in (state.get("day"), state.get("unclear"))):
@@ -177,16 +195,14 @@ def main(argv=None):
         return 0
 
     def keep(new):
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         mail._atomic_write(str(path), json.dumps(new).encode())
     try:
         cfg, token, _ = mail.read_config(args.config)
         mail.send_mail({**cfg, "displayName": "아침 소식"}, token, args.mcp_url, subject, text,
                        lambda: keep({**state, "unclear": today}))  # a run that dies after this is not repeated blindly
-    except Exception as e:  # sure: the mail did not leave, so a second try is safe
+    except Exception as e:
         begun = path.exists() and json.loads(path.read_text()).get("unclear") == today
-        sure = not begun or (e.code < 500 if isinstance(e, urllib.error.HTTPError) else not re.search(r"sse|_status_(?!4\d\d$)", str(e))
-                             if isinstance(e, RuntimeError) else isinstance(getattr(e, "reason", None), (ConnectionRefusedError, socket.gaierror)))
+        sure = not begun or surely_not_left(e)  # then a second try is safe
         if sure and begun:
             keep(state)
         print(json.dumps({"mail": "failed" if sure else "unclear", "code": mail._err(e), "errors": reading["errors"]}))

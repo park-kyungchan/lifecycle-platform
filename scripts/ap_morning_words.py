@@ -48,19 +48,16 @@ QUESTIONS = {
         ("크레딧이 끝난 뒤에 요금이 나갈 수 있는 구멍은 아직 다 막지 못했습니다.", ""),
 }
 
-# What went wrong, by the program that found it, the worst first. The last one takes everything else.
-TROUBLES = (
-    ("watch:delivery", "고친 것이 서버에 설치되지 않음"),
-    ("watch:services", "정해진 시간에 할 일이 실패함"),
-    ("watch:transcripts", "비밀번호 같은 글이 작업 기록에 남음"),
-    ("watch:triage", "비밀번호 같은 글이 작업 기록에 남음"),
-    ("watch:compliance", "AI가 허락받지 않은 설정으로 일함"),
-    ("watch:storage", "자료 보관이 느리거나 밀림"),
-    ("watch:drift", "서버 설정이 정한 것과 달라짐"),
-    ("watch:ci", "고친 것이 검사에서 떨어짐"),
-    ("watch:checks", "고친 것이 검사에서 떨어짐"),
-    ("", "에이전트가 스스로 찾은 결함"),
-)
+# Where the trouble is, by the program that found it: one program finds many kinds, so the name says the place and
+# never what happened there. One that is not here is called unknown.
+TROUBLES = {
+    "watch:login": "서버 로그인 설정", "watch:delivery": "고친 것을 설치하는 일", "watch:services": "정해진 시간에 하는 일",
+    "watch:host": "서버 상태", "watch:records": "기록 사본", "watch:accounts": "AI 계정 로그인", "watch:runtimes": "AI 프로그램",
+    "watch:checks": "프로그램 검사", "watch:ci": "프로그램 검사", "watch:drift": "서버 설정", "watch:storage": "자료 보관",
+    "watch:transcripts": "비밀번호 노출 점검", "watch:triage": "비밀번호 노출 점검", "watch:compliance": "AI 사용 규칙",
+    "watch:holds": "오래 멈춰 둔 일", "watch:bypass-audit": "변경 검사 규칙",
+}
+UNKNOWN = "종류를 모르는 문제"
 
 COPIES = {
     "ont-backup": "할 일 목록", "ont-backup-academy": "수업 기록", "ap-pg-dump": "저장소 전체",
@@ -69,7 +66,7 @@ COPIES = {
 
 
 def trouble_name(detector):
-    return next(name for prefix, name in TROUBLES if detector.startswith(prefix))
+    return TROUBLES.get(detector) or ("에이전트가 찾은 문제" if detector.startswith("lead") else UNKNOWN)
 
 
 def _date(day):
@@ -121,12 +118,25 @@ def _new(r, span):
     return out
 
 
+def _fresh(r):
+    """What is new and wrong, for subject and text alike. A failed copy or a told mistake may stand among the counted
+    rows too, so nothing is added up: a number stands only where the rows are all there is."""
+    t, c = r.get("trouble"), r.get("copies")
+    if (c and c["bad"]) or (t and t["told"]):
+        return "있음"
+    if t is None or (not t["new"] and (c is None or c["unknown"])):
+        return "못 읽음"
+    return t["new"]
+
+
 def _trouble(r, span):
     out, t, c = [], r.get("trouble"), r.get("copies")
     if c is None:
         out.append((0, "밤사이 사본을 떴는지 읽지 못했습니다."))
     elif c["bad"]:
         out.append((0, f"자료 사본 뜨기가 실패했습니다: {_names(c['bad'])}."))
+    if c and c["unknown"]:
+        out.append((1, f"사본을 떴다는 기록이 없는 것: {_names(c['unknown'])}."))
     if t is None:
         out.append((0, "다른 문제가 있었는지는 읽지 못했습니다."))
     else:
@@ -134,6 +144,8 @@ def _trouble(r, span):
         if t["new"]:
             fixed = f"{t['fixed']}건 고침" if t["fixed"] else "고친 것 없음"
             out.append((0, f"{span} 새 문제 {t['new']}건({fixed}), 못 고친 문제 모두 {t['open']}건."))
+            if any(d == "watch:login" for d, _ in t["kinds"]):
+                out.append((0, "서버 로그인 설정이 바뀌었거나, 그대로인지 확인하지 못했습니다."))
             sums = {}
             for detector, n in t["kinds"]:
                 sums[trouble_name(detector)] = sums.get(trouble_name(detector), 0) + n
@@ -141,10 +153,9 @@ def _trouble(r, span):
             if top:
                 out.append((3, "많은 것부터: " + ", ".join(f"{name} {n}건" for name, n in top) + "."))
         else:
-            out.append((0, f"{span} 새로 생긴 문제는 없습니다." + (f" 전부터 못 고친 문제는 {t['open']}건입니다." if t["open"] else "")))
-    if c and c["unknown"]:
-        out.append((1, f"사본을 떴다는 기록이 없는 것: {_names(c['unknown'])}."))
-    elif c and not c["bad"]:
+            rest = "그 밖에 " if _fresh(r) else ""
+            out.append((0, f"{rest}{span} 새로 생긴 문제는 없습니다." + (f" 전부터 못 고친 문제는 {t['open']}건입니다." if t["open"] else "")))
+    if c and not c["bad"] and not c["unknown"]:
         out.append((1, "자료 사본은 모두 떠 두었습니다."))
     return out
 
@@ -199,6 +210,5 @@ def render(r):
         lines = [lines for _, lines in parts if any(p == worst for p, _ in lines)][-1]
         del lines[max(i for i, (p, _) in enumerate(lines) if p == worst)]
         cut += 1
-    t, left, bad = r.get("trouble"), r.get("left"), len((r.get("copies") or {}).get("bad", ()))
-    wrong = "못 읽음" if t is None else max(t["new"], bad)
-    return f"하실 일 {todo} · 새 문제 {wrong} · 남은 일 {left['total'] if left else '못 읽음'}", text
+    left = r.get("left")
+    return f"하실 일 {todo} · 새 문제 {_fresh(r)} · 남은 일 {left['total'] if left else '못 읽음'}", text

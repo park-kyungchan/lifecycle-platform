@@ -8,8 +8,10 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -102,8 +104,9 @@ class Morning(unittest.TestCase):
         (self.dir / name).write_text(json.dumps(value))
         (self.dir / name).chmod(0o600)
 
-    def run_it(self, *flags):
+    def run_it(self, *flags, runs=1):
         self.put("store.json", self.store)
+        codes = []
         real, out = os.fstat, io.StringIO()
 
         def as_root(fd):
@@ -111,10 +114,16 @@ class Morning(unittest.TestCase):
             return os.stat_result(st[:4] + [0] + st[5:])
         env = {"PATH": f"{self.dir}:{os.environ['PATH']}", "FAKE_DIR": str(self.dir)}
         with mock.patch.dict(os.environ, env), mock.patch.object(os, "fstat", as_root), contextlib.redirect_stdout(out):
-            code = load(SCRIPT).main(["--config", str(self.dir / "config.json"), "--mcp-url", self.url, "--state-dir", str(self.dir / "state"),
-                                      "--usage", str(self.dir / "usage.json"), "--cost", str(self.dir / "cost.json"),
-                                      "--roster", str(self.dir / "roster.json"), *flags])
-        return code, out.getvalue()
+            argv = ["--config", str(self.dir / "config.json"), "--mcp-url", self.url, "--state-dir", str(self.dir / "state"),
+                    "--usage", str(self.dir / "usage.json"), "--cost", str(self.dir / "cost.json"), "--roster", str(self.dir / "roster.json"), *flags]
+            if runs == 1:
+                return load(SCRIPT).main(argv), out.getvalue()
+            threads = [threading.Thread(target=lambda: codes.append(load(SCRIPT).main(argv))) for _ in range(runs)]
+            for each in threads:
+                each.start()
+            for each in threads:
+                each.join()
+        return codes, out.getvalue()
 
     def reading(self):
         return json.loads(self.run_it()[1])
@@ -153,6 +162,28 @@ class Morning(unittest.TestCase):
             self.assertEqual(self.run_it("--send"), (3, '{"mail": "none", "code": "unclear_read_the_mailbox"}\n'))
             self.assertEqual(len(self.mails()), n)
             (self.dir / "state" / "state.json").unlink()
+
+    # spec: specs/ap/morning.md#R1
+    def test_an_answer_that_is_no_refusal_is_never_a_second_mail(self):
+        at_send = lambda s: s.calls[-1].get("params", {}).get("name") == "send_email"
+        real = json.dumps
+
+        def error_answer(o, **kw):  # the server took the call and answers with an error, or with nothing in it
+            return real({k: v for k, v in o.items() if k != "result"} | self.answer if "jsonrpc" in o and at_send(self.mcp) else o, **kw)
+        faults = [mock.patch.object(type(self.mcp), "redirect_code", property(lambda s: 303 if at_send(s) else 0), create=True)]
+        faults += [mock.patch.object(alarm.json, "dumps", error_answer)] * 3
+        answers = [{}, {"error": {"code": -32603}}, {}, {"result": {"isError": True, "content": []}}]
+        for n, (fault, self.answer) in enumerate(zip(faults, answers), 1):
+            with self.subTest(n), fault:
+                self.assertEqual(self.run_it("--send")[0], 3)
+            self.assertEqual(self.run_it("--send"), (3, '{"mail": "none", "code": "unclear_read_the_mailbox"}\n'))
+            self.assertEqual(len(self.mails()), n)
+            (self.dir / "state" / "state.json").unlink()
+
+    # spec: specs/ap/morning.md#R1
+    def test_two_runs_at_once_send_one_mail(self):
+        codes, out = self.run_it("--send", runs=2)
+        self.assertEqual((codes, len(self.mails())), ([0, 0], 1), out)
 
     def morning(self, day):
         with mock.patch.object(time, "time", lambda: dt.datetime.fromisoformat(day + "T22:00:05+00:00").timestamp()):
@@ -211,12 +242,14 @@ class Morning(unittest.TestCase):
     def test_only_a_safe_korean_sentence_is_said(self):
         good = "동생분이 요일을 바꾸면 차량 명단도 함께 바뀝니다."
         bad = (f"{NAME} 학생의 숙제를 다시 볼 수 있습니다.", "문의는 010 1234 5678 번으로 하시면 됩니다.", "이번 달 수강료는 30만 원입니다.",
-               "This page is ready.", "주소는 https://x.y 입니다 여기를 누르시면 됩니다.", "길다 " * 40)
+               "This page is ready.", "주소는 https://x.y 입니다 여기를 누르시면 됩니다.", "길다 " * 40,
+               "이번 달 수강료는 300,000 원입니다.", "교재 값은 한 권에 5천 원입니다.", "수강료가 삼십만 원으로 바뀝니다.", "이번 달에 낼 돈은 30 만입니다.",
+               "문의는 010.1234.5678 번으로 하시면 됩니다.", "문의는 010 - 1234 - 5678 번입니다.", "자세한 것은 example.com 에서 보시면 됩니다.")
         self.store["finding"] += [self.finding(f"n{i}", "owner:new", 1, "open", s, "info") for i, s in enumerate((good, *bad))]
         self.assertEqual(self.reading()["new"], [good] + [None] * len(bad))
         text = self.run_it("--text")[1]
         self.assertIn(good, text)
-        self.assertIn("그 밖에 6가지", text)
+        self.assertIn(f"그 밖에 {len(bad)}가지", text)
         (self.dir / "roster.json").unlink()
         self.assertNotIn(good, self.run_it("--text")[1])
 
@@ -247,8 +280,43 @@ class Morning(unittest.TestCase):
         self.assertLessEqual(len(text), words.LIMIT)
         for must in ("→ 그렇게 해", "사본 뜨기가 실패했습니다", "새 문제 40건", "맡기신 일 25가지", "줄을 뺐습니다"):
             self.assertIn(must, text)
-        self.assertEqual(subject, "하실 일 1 · 새 문제 40 · 남은 일 25")
-        self.assertEqual(words.render({**r, "ask": None, "always": None})[0], "하실 일 못 읽음 · 새 문제 40 · 남은 일 25")
+        self.assertEqual(subject, "하실 일 1 · 새 문제 있음 · 남은 일 25")
+        self.assertEqual(words.render({**r, "ask": None, "always": None})[0], "하실 일 못 읽음 · 새 문제 있음 · 남은 일 25")
+
+    # spec: specs/ap/morning.md#R5
+    def test_subject_and_body_agree_on_what_is_new(self):
+        words, quiet = load(WORDS), {"new": 0, "fixed": 0, "open": 3, "kinds": [], "told": []}
+        fine, told = {"ok": list(words.COPIES), "bad": [], "unknown": []}, "어제 저녁 수업 화면이 이십 분 동안 열리지 않았습니다."
+        bad, lost = {**fine, "bad": ["ap-live-copy"]}, {**fine, "unknown": ["ap-pg-dump"]}
+        none, rest = "\n지난 하루 새로 생긴 문제는 없습니다.", "\n그 밖에 지난 하루 새로 생긴 문제는 없습니다."
+        for trouble, copies, subject, line in ((quiet, fine, "0", none), (quiet, bad, "있음", rest), ({**quiet, "told": [told]}, fine, "있음", rest),
+                                               ({**quiet, "told": [None]}, fine, "있음", rest), (quiet, None, "못 읽음", rest), (quiet, lost, "못 읽음", rest),
+                                               ({**quiet, "new": 2}, fine, "2", "새 문제 2건"), ({**quiet, "new": 2}, bad, "있음", "새 문제 2건"),
+                                               (None, bad, "있음", "다른 문제가 있었는지는 읽지 못했습니다."), (None, fine, "못 읽음", "읽지 못했습니다.")):
+            with self.subTest(trouble=trouble, copies=copies):
+                head, text = words.render({"hours": 24, "trouble": trouble, "copies": copies})
+                self.assertIn(f" · 새 문제 {subject} · ", head)
+                self.assertIn(line, text)
+
+    # spec: specs/ap/morning.md#R5
+    def test_a_problem_is_named_as_what_it_is_or_as_unknown(self):
+        words = load(WORDS)
+        found = re.findall(r"DETECTORS: .*?= \[(.*?)\];|PASS_ORDER: .*?= \[(.*?)\];", (REPO / "crates/ap/src/watch.rs").read_text(), re.S)
+        names = re.findall(r'"([a-z]+)"', "".join(a + b for a, b in found))
+        self.assertIn("holds", names)
+        for name in names:
+            self.assertNotIn(words.trouble_name(f"watch:{name}"), (words.UNKNOWN, words.trouble_name("lead")), name)
+        for other in ("watch:newcomer", "page writer x", "ap-unit"):
+            self.assertEqual(words.trouble_name(other), words.UNKNOWN)
+
+    # spec: specs/ap/morning.md#R5
+    def test_a_changed_login_is_said_on_the_fullest_morning(self):
+        words, long = load(WORDS), "가나다라마바사아자차 " * 8
+        kinds = [["lead", 9], ["watch:checks", 8], ["watch:drift", 7], ["watch:login", 1]]
+        text = words.render({"hours": 24, "new": [long] * 5, "copies": None, "always": [{"key": str(i), "say": long} for i in range(5)],
+                             "trouble": {"new": 25, "fixed": 0, "open": 90, "kinds": kinds, "told": [long] * 3}})[1]
+        self.assertIn("줄을 뺐습니다", text)
+        self.assertIn("서버 로그인 설정이 바뀌었거나", text)
 
 
 if __name__ == "__main__":

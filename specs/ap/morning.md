@@ -5,10 +5,10 @@ Purpose: `scripts/ap-morning`, started once a day at 22:00 UTC (07:00 in Korea) 
 ## Requirements
 
 - R1: Once a day, and never in silence.
-  `--send` sends at most one mail for each day of Korea and keeps that day in `<state-dir>/state.json` (mode `0600`);
+  `--send` sends at most one mail for each day of Korea, holds a lock on the state directory from the look at the state to the end, and keeps that day in `<state-dir>/state.json` (mode `0600`);
   a second `--send` of the same day sends nothing and exits `0` with `already_sent`.
-  A mail that surely did not leave exits `1`, and the next `--send` tries again: every fault before the call `send_email`, and in that call a refused connection, a name not found, a status `4xx` or a refusal of the tool.
-  Any other fault in that call leaves unknown whether the mail left: it exits `3`, and each further `--send` of that day exits `3` with `unclear_read_the_mailbox` and sends nothing.
+  A mail that surely did not leave exits `1`, and the next `--send` tries again: every fault before the call `send_email`, and in that call only a refused connection, a name not found, or a status `4xx`, of the server or in the tool's answer.
+  Any other fault in that call, an error that the tool or the protocol answers included, leaves unknown whether the mail left: it exits `3`, and each further `--send` of that day exits `3` with `unclear_read_the_mailbox` and sends nothing.
   A mail that left although a source could not be read exits `2`, so that `ap watch` sees the unit fail.
 - R2: The reading.
   Without `--text` or `--send` the program prints the reading, one JSON object, and each part of it that is `null` was not read:
@@ -28,7 +28,7 @@ Purpose: `scripts/ap-morning`, started once a day at 22:00 UTC (07:00 in Korea) 
   detector `owner:told` is the same for a mistake that he must hear of.
   A question to the user carries its Korean sentence as `text` and the line that he types as `command`;
   a reminder that he ordered is a question of class `reminder`, and it returns each morning until it is answered or withdrawn.
-  Such a sentence is said only when it has at most 90 characters, at least half of them Korean, and holds no name or number of the pupils' rosters, no address, link, long token, telephone number or sum of money;
+  Such a sentence is said only when it has at most 90 characters, at least half of them Korean, and holds no name or number of the pupils' rosters, no address, link, long token, telephone number or sum of money, nor what looks like one (seven digits however parted, a number before `원`);
   any other, and each one while the rosters cannot be read, is counted in the mail and not said.
 - R4: The one thing to do.
   At most one thing is asked, with one short line to type to any agent, never a link or a button.
@@ -38,7 +38,9 @@ Purpose: `scripts/ap-morning`, started once a day at 22:00 UTC (07:00 in Korea) 
 - R5: The words.
   `scripts/ap_morning_words.py` holds every word of the mail, the plain names of works, and the Korean of rows that stand in English.
   The text has at most 600 characters: the least needed lines go first, and the mail says how many went.
-  The thing to do, a failed copy, the count of new problems, the count of what is left and each part that could not be read are never left out, but for `usage`, whose line is then missing.
+  The thing to do, a failed copy, a login path that changed or could not be read, the count of new problems, the count of what is left and each part that could not be read are never left out, but for `usage`, whose line is then missing.
+  Subject and text take what is new from one function: a failed copy or a told mistake makes the subject say `있음` (there is), and an unread or missing copy never lets it say `0`.
+  A problem is named by the place where its detector looks, never by what happened there, and one of no known detector is called unknown.
   Nothing is called used, installed or copied without the row that shows it.
 - R6: Nothing private leaves.
   Output, log, state and exit messages hold no sentence of a row, no address and no token;
