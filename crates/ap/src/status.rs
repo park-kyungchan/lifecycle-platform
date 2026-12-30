@@ -486,7 +486,54 @@ pub(crate) fn delivery_files(s: &impl System) -> DeliveryFiles {
 fn delivery(s: &impl System) -> Option<Value> {
     let record = delivery_files(s).record?;
     let at = |k: &str| record[k].clone();
-    Some(json!({"at": at("at"), "end": at("end"), "tip": at("tip"), "target": at("target")}))
+    let mut out =
+        json!({"at": at("at"), "end": at("end"), "tip": at("tip"), "target": at("target")});
+    let stayed: Vec<String> = record["checkouts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let res = c["result"].as_str().unwrap_or("git_failed");
+            if matches!(res, "forwarded" | "current") {
+                return None;
+            }
+            let name = c["path"]
+                .as_str()
+                .unwrap_or("")
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("?");
+            Some(format!("{} {}", one(res), one(name)))
+        })
+        .collect();
+    if !stayed.is_empty() {
+        out["stayed"] = json!(stayed);
+    }
+    Some(out)
+}
+/// The short delivery line for `--brief` (`max_bytes: Some`) and `--all --text` (`None`).
+fn format_delivery(d: &Value, prefix: &str, max_bytes: Option<usize>) -> String {
+    let get = |k: &str| one(d[k].as_str().unwrap_or("-"));
+    let (at, end, tip, target) = (get("at"), get("end"), get("tip"), get("target"));
+    let stayed: Vec<String> = d["stayed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(one)
+        .collect();
+    if stayed.is_empty() {
+        return format!("{prefix}{at} {end} tip {tip} target {target}");
+    }
+    let tail = stayed.join(" ");
+    let full = format!("{prefix}{at} {end} tip {tip} target {target} {tail}");
+    if max_bytes.is_none_or(|m| full.len() <= m) {
+        return full;
+    }
+    let short_tip = cut(&tip, 7).0;
+    format!("{prefix}{at} {end} tip {short_tip} {tail}")
 }
 
 fn overview(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
@@ -1087,13 +1134,7 @@ fn brief_block(
     let holds = sectioned("hold", held, elsewhere, CAP_HOLDS);
 
     let last = vec![match &facts.delivered {
-        Some(d) => format!(
-            "delivery {} {} tip {} target {}",
-            value(&d["at"]),
-            value(&d["end"]),
-            value(&d["tip"]),
-            value(&d["target"])
-        ),
+        Some(d) => format_delivery(d, "delivery ", Some(BRIEF_BYTES - 1)),
         None => "delivery unreadable".to_owned(),
     }];
     debug_assert!(
@@ -2687,13 +2728,7 @@ fn overview_text(v: &Value) -> String {
     }
     out.push("DELIVERY".into());
     out.push(match v["delivery"].is_object() {
-        true => format!(
-            "{} {} tip {} target {}",
-            g(&v["delivery"], "at"),
-            g(&v["delivery"], "end"),
-            g(&v["delivery"], "tip"),
-            g(&v["delivery"], "target")
-        ),
+        true => format_delivery(&v["delivery"], "", None),
         false => "unreadable".into(),
     });
     out.join("\n") + "\n"

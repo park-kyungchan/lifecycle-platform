@@ -1441,6 +1441,47 @@ fn r11_delivery_is_the_last_record_where_the_request_of_delivery_names_it() {
     }
 }
 
+// spec: specs/ap/status.md#R11
+#[test]
+fn r11_delivery_shows_checkouts_that_stayed() {
+    let mut f = fixture();
+    let tip = "a".repeat(40);
+    f.files.insert(
+        LAST.into(),
+        json!({
+            "at": "2026-11-17T11:30:00Z",
+            "end": "current",
+            "tip": tip,
+            "target": "/usr/local/bin/ap",
+            "checkouts": [
+                {"path": "/root/workspace/platforms/lifecycle-platform", "result": "forwarded"},
+                {"path": "/root/workspace/platforms/academy-platform", "result": "not_accepted", "detail": "1234567"},
+                {"path": "/root/workspace/external/reference-docs", "result": "store_unreadable"}
+            ]
+        })
+        .to_string(),
+    );
+    let v = run(&mut f, &Call::Overview);
+    assert_eq!(
+        v["delivery"]["stayed"],
+        json!([
+            "not_accepted academy-platform",
+            "store_unreadable reference-docs"
+        ])
+    );
+    let text = text_of(&Call::Overview, &v);
+    assert!(
+        text.contains("not_accepted academy-platform store_unreadable reference-docs\n"),
+        "{text}"
+    );
+    let last = brief(&mut f, "alpha-report").pop().unwrap();
+    assert!(last.len() < 120, "{last}");
+    assert!(
+        last.ends_with("not_accepted academy-platform store_unreadable reference-docs"),
+        "{last}"
+    );
+}
+
 // spec: specs/ap/status.md#R12
 #[test]
 fn r12_what_the_lead_acts_on_first_comes_in_a_fixed_order() {
