@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""ap-place: lets a worktree go whose work has landed, and lists what is half done, foreign or without a copy (specs/ap/place.md).
+
+Usage:
+  ap-place [--json]                 print the list; writes nothing
+  ap-place pass --from YYYY-MM-DD   write the list, and from that day on remove what may go
+
+It removes only with "git worktree remove", never with --force, and it moves nothing. AP_SHELF_ROOT prefixes every path (tests).
+"""
+import argparse
+import datetime as dt
+import fcntl
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+
+
+def load(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), os.path.join(os.path.dirname(os.path.abspath(__file__)), name))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+S = load("ap-shelf")  # its guards: held paths, protected worktrees, named paths, processes, the store
+SPACE = S._prefixed("/root/workspace")
+WORK = SPACE + "/work"
+STATE = S._prefixed("/var/lib/agent-platform/place")
+PROGRAMS = (S._prefixed("/etc/agent-platform/programs.json"), os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + "/host/programs.json")
+MAIN = "refs/remotes/origin/main"
+DAY = 86400
+SEEN_BEFORE = 20 * 3600  # the pass of the day before, whatever minute it ran
+BESIDE = {"AGENTS.md", "lead"}  # what stands in work/ and is no program
+# What a linked worktree keeps in its own Git directory when nothing is half done there.
+GIT_DIR = {"HEAD", "ORIG_HEAD", "FETCH_HEAD", "AUTO_MERGE", "COMMIT_EDITMSG", "commondir", "gitdir", "index", "gc.log", "logs", "refs", "info", "config.worktree"}
+SHA = re.compile(r"\b[0-9a-f]{40}\b")
+
+
+class Unread(Exception):
+    """Something could not be read, so nothing is concluded from it."""
+
+
+def git(at, *args, ok=(0,), feed=None):
+    r = subprocess.run(["git", "-C", at, "-c", "core.fsmonitor=false", *args], input=feed, stdin=None if feed is not None else subprocess.DEVNULL,
+                       capture_output=True, text=True, errors="surrogateescape", env=S._git_env(), timeout=600)
+    if r.returncode not in ok:
+        raise Unread(f"git {args[0]} ended {r.returncode}")
+    return r
+
+
+def out(at, *args, **kw):
+    return git(at, *args, **kw).stdout.strip()
+
+
+def below(path, top):
+    return path == top or path.startswith(top + "/")
+
+
+def unpublished(at, linked=True):
+    """(files that no commit holds, targets of its links). In a worktree ignored files count too, since they go with it."""
+    files, links = [], []
+    said = git(at, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=none", *(["--ignored=matching"] if linked else [])).stdout
+    for entry in filter(None, said.split("\0")):
+        path = os.path.join(at, entry[3:].rstrip("/"))
+        if os.path.islink(path):
+            links.append(os.path.realpath(path))
+        made_again = os.path.basename(path) == "node_modules" or (os.path.basename(path) == "__pycache__" and entry.endswith("/"))
+        if not (entry[:2] == "!!" and made_again):
+            files.append(entry[3:])
+    for entry in filter(None, git(at, "ls-files", "-v", "-z").stdout.split("\0")):  # "status" is silent about these
+        if entry[0].islower() or (entry[0] == "S" and os.path.lexists(os.path.join(at, entry[2:]))):
+            files.append(entry[2:])
+    return files, links
+
+
+def landed(at, head, line):
+    """'landed', 'empty' (it stands on main's own line, so it never had a commit of its own) or None."""
+    if head in line:
+        return "empty"
+    base = out(at, "merge-base", MAIN, head, ok=(0, 1))
+    if base == head:
+        return "landed"
+    if not base:
+        return None
+    main, mine, before = out(at, "rev-parse", *(x + "^{tree}" for x in (MAIN, head, base))).split()
+    if mine == before:
+        return None  # commits that change nothing together: no work that could have landed
+    merged = git(at, "merge-tree", "--write-tree", MAIN, head, ok=(0, 1))  # squashed or picked: a merge would bring main nothing
+    return "landed" if merged.returncode == 0 and merged.stdout.strip() == main else None
+
+
+def git_dir_keeps(at, repo, head):
+    """What lies in the worktree's own Git directory and nowhere else: an act half done, a ref, a commit that only its reflog knows."""
+    own, common = (out(at, "rev-parse", "--path-format=absolute", x) for x in ("--git-dir", "--git-common-dir"))
+    odd = sorted(set(os.listdir(own)) - GIT_DIR)
+    odd += [f for sub, may in (("refs", ()), ("logs", ("HEAD",)), ("info", ("sparse-checkout",)))
+            for d, _, fs in os.walk(os.path.join(own, sub)) for f in fs if f not in may]
+    if os.path.exists(own + "/config.worktree"):
+        odd += [k for k in out(at, "config", "--worktree", "--name-only", "--list").split() if not k.startswith("core.sparsecheckout")]
+    if odd:
+        return "its Git directory holds " + ", ".join(odd[:3])
+
+    def shas(*files):
+        text = " ".join(open(f, errors="replace").read() for f in files if os.path.isfile(f))
+        have = out(repo, "cat-file", "--batch-check=%(objectname) %(objecttype)", feed="\n".join(sorted(set(SHA.findall(text)))) + "\n") if SHA.search(text) else ""
+        return {line.split()[0] for line in have.splitlines() if line.endswith(" commit")}
+    mine = shas(own + "/logs/HEAD", own + "/ORIG_HEAD") | {head}
+    stay = shas(*(f for f in glob.glob(common + "/logs/refs/**", recursive=True)))
+    lost = out(repo, "rev-list", "--count", "--stdin", "--not", "--glob=refs/*", feed="\n".join([*mine, *("^" + s for s in stay)]) + "\n")
+    return None if lost == "0" else f"{lost} commits that no branch holds"
+
+
+def tree_keeps(at, now):
+    """What a walk through the whole tree finds: use in the last day, a repository inside, a mount, a process."""
+    with open(S._prefixed("/proc/self/mountinfo")) as f:
+        if any(below(line.split()[4].encode().decode("unicode_escape"), at) for line in f):
+            return "something is mounted in it"
+
+    def stop(e):
+        raise e
+    newest, inodes = 0, set()
+    for d, ds, fs in os.walk(at, onerror=stop):
+        for name in [".", *ds, *fs]:
+            st = os.lstat(os.path.join(d, name))
+            newest = max(newest, st.st_mtime)
+            inodes.add((st.st_dev, st.st_ino))
+        if d != at and ".git" in ds + fs:
+            return "another repository stands in it"
+        if os.path.basename(d) == "__pycache__" and (ds or not all(f.endswith(".pyc") for f in fs)):
+            return "its __pycache__ holds other files"
+    own = out(at, "rev-parse", "--path-format=absolute", "--git-dir")
+    newest = max([newest] + [os.lstat(f).st_mtime for f in (own + "/HEAD", own + "/logs/HEAD") if os.path.exists(f)])
+    if now - newest < DAY:
+        return "used in the last day"
+    proc = S.scan_proc()
+    if not proc["ok"]:
+        return "the processes could not be read"
+    if inodes & proc["open_inos"] or any(below(p, at) for p in proc["cwds"] | proc["map_paths"]):
+        return "a process is in it"
+    return None
+
+
+class Guards:
+    """What forbids a removal from outside the worktree. Whatever cannot be read forbids all of them."""
+
+    def __init__(self):
+        self.held, held_ok = S.load_held_paths()
+        self.protected, protected_ok = S.load_protected_worktrees()
+        self.named = S.scan_named()
+        holds, holds_ok = S.ont_search_all("hold")
+        self.effects, bare = [], False
+        for h in holds:
+            if S.head_field(h, "status") == "active":
+                effect, subject = S.head_field(h, "effect"), S.head_field(h, "subject")
+                self.effects.append(effect or "")
+                bare = bare or not (effect or "").strip() or (subject is not None and subject.get("object_type") != "host")
+        self.unread = [n for n, ok in (("held-paths", held_ok), ("protected-worktrees", protected_ok), ("named", self.named["ok"]), ("store", holds_ok)) if not ok]
+        self.all = "could not be read: " + ", ".join(self.unread) if self.unread else "a hold names no path" if bare else None
+
+    def keeps(self, at):
+        if self.all:
+            return self.all
+        if S._path_matches_held(at, self.held, {}, include_ancestors=True) or S._path_matches_worktrees(at, self.protected, include_ancestors=True):
+            return "a held path"
+        if S.is_named([at], self.named):
+            return "a unit, a cron file or an installed link names it"
+        up, tops = at, []
+        while up != WORK:
+            tops.append(up)
+            up = os.path.dirname(up)
+        if S.effect_matches(os.path.basename(at), at, self.effects) or any(v in e for t in tops for v in S._path_variants(t) for e in self.effects):
+            return "a hold names it"
+        return None
+
+
+def repositories():
+    """Main checkouts and clones, each Git directory once."""
+    seen = {}
+    for pattern in ("platforms/*", "projects/*", "external/*", "work/*", "work/*/*", "work/*/*/*"):
+        for g in sorted(glob.glob(f"{SPACE}/{pattern}/.git")):
+            if os.path.isdir(g):
+                seen.setdefault(os.path.realpath(g), os.path.dirname(os.path.realpath(g)))
+    return sorted(seen.values())
+
+
+def look(repo):
+    """Every linked worktree of a repository as a row, with the targets of its links; and what the repository alone holds."""
+    rows, links = [], []
+    entries = [dict((x.split(" ", 1) + [""])[:2] for x in e.split("\0") if x) for e in git(repo, "worktree", "list", "--porcelain", "-z").stdout.split("\0\0") if e.strip("\0")]
+    line = set(out(repo, "rev-list", "--first-parent", MAIN, ok=(0, 128)).split())  # none without an origin/main
+    for w in entries[1:]:
+        at, head = w["worktree"], w.get("HEAD", "")
+        row = {"kind": "half", "path": at, "why": "", "repository": repo, "branch": w.get("branch", "").removeprefix("refs/heads/"), "head": head}
+        rows.append(row)
+        try:
+            if not below(at, WORK):
+                row.update(kind="foreign", why="a worktree outside work/")
+            elif not os.path.isdir(at):
+                row["why"] = "its directory is not there"
+            else:
+                files, to = unpublished(at)
+                links += [(at, t) for t in to]
+                state = landed(at, head, line) if line else None
+                here = out(at, "rev-list", "--count", head, "--not", "--remotes")
+                why = [f"{len(files)} files in no commit"] * bool(files) + [f"{here} commits only here"] * (here != "0" and not state)
+                row["why"] = "; ".join(why) or "not landed"
+                if not files and state:
+                    row.update(kind=state, why="nothing of its own" if state == "empty" else "locked" if "locked" in w else "")
+        except (Unread, OSError, subprocess.SubprocessError) as e:
+            row.update(kind="half", why=f"could not be read: {e}")
+    try:
+        files, _ = unpublished(repo, linked=False)
+        if files:
+            rows.append({"kind": "half", "path": repo, "why": f"{len(files)} files in no commit"})
+        alone = set(out(repo, "rev-list", "--branches", "--not", "--remotes").split())
+        count = sum(tip in alone for tip in out(repo, "for-each-ref", "--format=%(objectname)", "refs/heads").split())
+        stashes = len(out(repo, "stash", "list").splitlines())
+        why = [f"{count} branches with commits only here"] * bool(count) + [f"{stashes} stashes"] * bool(stashes)
+        if why:
+            rows.append({"kind": "no_copy", "path": repo, "why": ", ".join(why)})
+    except (Unread, OSError, subprocess.SubprocessError) as e:
+        rows.append({"kind": "half", "path": repo, "why": f"could not be read: {e}"})
+    return rows, links
+
+
+def strangers():
+    """Names in work/ that the table of programs does not know."""
+    table = json.load(open(next(p for p in PROGRAMS if os.path.exists(p)), encoding="utf-8"))
+    known = set(BESIDE)
+    for p in table:
+        for d in (p["directory"], *p.get("also", ())):
+            d = S._prefixed(d)
+            if below(d, WORK) and d != WORK:
+                known.add(d[len(WORK) + 1:].split("/")[0])
+    return [{"kind": "foreign", "path": f"{WORK}/{n}", "why": "no program owns it"} for n in sorted(os.listdir(WORK)) if n not in known]
+
+
+def without_copy():
+    """The gaps that the last nightly run of ap-private-copy named itself."""
+    said = subprocess.run(["journalctl", "-q", "--no-pager", "-o", "cat", "-u", "ap-private-copy.service", "--since", "-26h"],
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True).stdout
+    if "private-copy: " not in said and " files equal" not in said:
+        raise Unread("no nightly copy in the last 26 hours")
+    named = re.findall(r"^private-copy: gap \d+ uncovered: (.+)$", said, re.M)
+    return [{"kind": "no_copy", "path": g, "why": "in no nightly copy"} for g in (named[-1].split(", ") if named else ())]
+
+
+def survey(before, now, may_remove):
+    """(rows, sources not read, whether a removal failed)."""
+    rows, links, unread, failed = [], [], [], False
+    for repo in repositories():
+        try:
+            r, l = look(repo)
+            rows, links = rows + r, links + l
+        except (Unread, OSError, subprocess.SubprocessError):
+            unread.append(repo)
+    for name, read in (("programs", strangers), ("copies", without_copy)):
+        try:
+            rows += read()
+        except Exception:  # the list says what it does not know; it never stops the rest
+            unread.append(name)
+    guards = Guards()
+    since = {(r["path"], r["head"]): r["since"] for r in before.get("rows", ()) if r.get("since")}
+    for r in rows:
+        if r["kind"] == "landed":
+            r["since"] = since.get((r["path"], r["head"]), now)
+            try:
+                r["why"] = r["why"] or stays(r, guards, links, now) or ""
+                if may_remove and not r["why"] and not failed:  # at once: what was just looked at is seconds old
+                    failed = not remove(r, now)
+            except (Unread, OSError, subprocess.SubprocessError) as e:
+                r["why"] = f"could not be read: {e}"
+    return rows, unread + guards.unread, failed
+
+
+def stays(r, guards, links, now):
+    """The first reason why a landed worktree stays, or None."""
+    at = r["path"]
+    if os.path.realpath(at) != at or not os.path.isfile(at + "/.git"):
+        return "it is no plain worktree"
+    if any(below(to, at) and not below(who, at) for who, to in links):
+        return "a link of another worktree points into it"
+    return (guards.keeps(at) or git_dir_keeps(at, r["repository"], r["head"]) or tree_keeps(at, now)
+            or ("seen landed for less than a day" if now - r["since"] < SEEN_BEFORE else None))
+
+
+def note(line):
+    with open(STATE + "/gone.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(line) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def remove(r, now):
+    """Looks once more, writes the way back down, removes. False when Git did not do it."""
+    at, repo = r["path"], r["repository"]
+    if out(at, "rev-parse", "HEAD") != r["head"] or unpublished(at)[0]:
+        r["why"] = "changed while it was looked at"
+        return True
+    line = {"at": stamp(now), "act": "going", "path": at, "head": r["head"], "branch": r["branch"],
+            "undo": f"git -C {repo} worktree add " + (f"{at} {r['branch']}" if r["branch"] else f"--detach {at} {r['head']}")}
+    note(line)
+    done = subprocess.run(["git", "-C", repo, "worktree", "remove", at], stdin=subprocess.DEVNULL, capture_output=True, env=S._git_env()).returncode == 0 and not os.path.lexists(at)
+    note({**line, "act": "gone" if done else "failed"})
+    r["why"] = "gone" if done else "git worktree remove failed"
+    return done
+
+
+def stamp(t):
+    return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+TITLES = (("half", "half done"), ("no_copy", "not on GitHub, or in no nightly copy"), ("foreign", "foreign"), ("empty", "worktrees without work of their own"), ("landed", "landed"))
+
+
+def text(found):
+    lines = []
+    for kind, title in TITLES:
+        rows = [r for r in found["rows"] if r["kind"] == kind]
+        if rows:
+            lines += [f"{title}: {len(rows)}"] + [f"  {r['path'].removeprefix(WORK + '/')}: {r['why'] or 'may go'}" for r in rows]
+    return "\n".join(lines + ["not read: " + ", ".join(found["unread"])] * bool(found["unread"]))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ap-place")
+    ap.add_argument("act", nargs="?", choices=["pass"])
+    ap.add_argument("--from", dest="first", type=dt.date.fromisoformat)
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    if bool(args.act) != bool(args.first):
+        ap.error("pass and --from go together")
+    now, path = dt.datetime.now(dt.timezone.utc).timestamp(), STATE + "/list.json"
+    if args.act:
+        os.makedirs(STATE, mode=0o700, exist_ok=True)
+        lock = os.open(STATE, os.O_RDONLY)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    before = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
+    rows, unread, failed = survey(before, now, bool(args.act) and dt.datetime.fromtimestamp(now, dt.timezone.utc).date() >= args.first)
+    found = {"at": stamp(now), "removes_from": args.first.isoformat() if args.first else before.get("removes_from"), "unread": unread, "rows": rows}
+    if args.act:
+        with open(path + ".new", "w", encoding="utf-8") as f:
+            json.dump(found, f, indent=1)
+        os.replace(path + ".new", path)
+        print(json.dumps({k: sum(r["kind"] == k for r in rows) for k, _ in TITLES} | {"gone": sum(r["why"] == "gone" for r in rows), "unread": unread}))
+        return 1 if failed or unread else 0
+    print(json.dumps(found, indent=1) if args.json else text(found))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
