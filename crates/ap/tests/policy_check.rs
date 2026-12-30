@@ -2164,6 +2164,7 @@ fn r26_a_guarded_list_changes_only_with_its_citations() {
         ("routing.map", ["routing", "map"]),
         ("quota_routing.tiers", ["quota_routing", "tiers"]),
         ("reviews.models", ["reviews", "models"]),
+        ("reviews.advice", ["reviews", "advice"]),
         ("reviews.rank", ["reviews", "rank"]),
         (
             "reviews.same_family_pairs",

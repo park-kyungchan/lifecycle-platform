@@ -1539,12 +1539,13 @@ pub fn train_release(policy: &Value) -> Result<bool, Failure> {
 /// The path of the host's policy file in this repository (R27, R28).
 pub const POLICY_SOURCE: &str = "host/etc/agent-platform/policy.json";
 /// The owner lists: a change needs an owner request (R26).
-const OWNER_LISTS: [&str; 8] = [
+const OWNER_LISTS: [&str; 9] = [
     "models.allowed",
     "models.never",
     "routing.map",
     "quota_routing.tiers",
     "reviews.models",
+    "reviews.advice",
     "reviews.rank",
     "reviews.same_family_pairs",
     "front_end",
