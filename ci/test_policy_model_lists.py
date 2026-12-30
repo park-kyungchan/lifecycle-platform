@@ -75,6 +75,7 @@ class Files(unittest.TestCase):
             ("routing.map", {"routing": {"map": {}}}),
             ("quota_routing.tiers", {"quota_routing": {"tiers": {"large": []}}}),
             ("reviews.models", {"reviews": {"models": ["opus"]}}),
+            ("reviews.advice", {"reviews": {"advice": ["gemini-helium-*"]}}),
             ("reviews.rank", {"reviews": {"rank": [["opus"]]}}),
             ("reviews.same_family_pairs", {"reviews": {"same_family_pairs": [["opus", "opus"]]}}),
             ("front_end", {"front_end": {"writers": ["opus"], "paths": ["**/*.css"]}}),

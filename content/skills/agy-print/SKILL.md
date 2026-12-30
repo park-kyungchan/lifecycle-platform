@@ -9,7 +9,7 @@ One prompt, one Antigravity run that is not interactive, one file as the answer.
 
 ## Choose the model and the account
 
-`scripts/agy-pick --task <extract|bounded|debug>` prints one JSON line with the model, the effort and the account home. `extract`, `bounded` and `debug` go to helium; reviews go only to a fresh Opus 5.6 run, and no design, proposal or counsel goes to Gemini (skill [lead](../lead/SKILL.md)). `--family helium|carbon`, `--effort`, `--floor` and `--account` override it. The policy file decides which models are admitted and how much quota must stay; the script refuses the rest and never takes a weaker model silently. With `exhausted` (exit 3) no account has room.
+`scripts/agy-pick --task <extract|bounded|debug>` prints one JSON line with the model, the effort and the account home. `extract`, `bounded` and `debug` default to helium; `--family neon` selects neon for backend work. Reviews go only to a fresh Opus 5.6 run, and no design, proposal or counsel goes to Gemini (skill [lead](../lead/SKILL.md)). `--family helium|neon|carbon`, `--effort`, `--floor` and `--account` override it. The policy file decides which models are admitted and how much quota must stay; the script refuses the rest and never takes a weaker model silently. With `exhausted` (exit 3) no account has room.
 
 ## Run it
 

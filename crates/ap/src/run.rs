@@ -1209,6 +1209,10 @@ pub(crate) struct Policy {
     pc: Option<crate::check::Pc>,
     /// `stage_tokens`: the token ceiling of a stage's role (`specs/ap/policy.md` R29).
     stage_tokens: Vec<(String, u64)>,
+    /// `reviews.models`, read when `reviews.advice` is present (`specs/ap/policy.md` R5).
+    review_models: Vec<String>,
+    /// `reviews.advice`: model patterns allowed for advice in role `reviewer` (`specs/ap/policy.md` R5).
+    review_advice: Option<Vec<String>>,
     /// `front_end`: writers and default front-end globs (`specs/ap/policy.md` R31).
     front_end: Option<crate::policy::FrontEnd>,
 }
@@ -1238,12 +1242,14 @@ fn names(
         .collect::<Option<_>>()
         .ok_or_else(|| invalid(member, "holds an entry of the wrong form"))
 }
-/// The policy file the host names, read once at admission. None: no path or no such file.
+/// The policy file the host names, read once at admission for `ap policy check`'s `models` reader
+/// (leaving `reviews` to the `reviews` reader). None: no path or no such file.
 pub(crate) fn policy(s: &impl System) -> Result<Option<Policy>, Failure> {
-    policy_for(s, false)
+    policy_for(s, false, false)
 }
-/// The policy, with `hosts.pc` read by the reader of `ap check` when the request has `host` `pc`.
-fn policy_for(s: &impl System, hosts: bool) -> Result<Option<Policy>, Failure> {
+/// The policy, with `hosts.pc` read when `hosts` is true (`host` `pc`) and `reviews.advice` /
+/// `reviews.models` read when `reviews` is true (`ap run`).
+fn policy_for(s: &impl System, hosts: bool, reviews: bool) -> Result<Option<Policy>, Failure> {
     let Some(file) = s.policy_file() else {
         return Ok(None);
     };
@@ -1314,6 +1320,27 @@ fn policy_for(s: &impl System, hosts: bool) -> Result<Option<Policy>, Failure> {
     } else {
         None
     };
+    let (review_models, review_advice) = if !reviews {
+        (vec![], None)
+    } else {
+        match object.get("reviews") {
+            None => (vec![], None),
+            Some(r) => {
+                let Some(r) = r.as_object() else {
+                    return Err(invalid("reviews", "is not an object"));
+                };
+                let advice = match r.get("advice") {
+                    None => None,
+                    Some(v) => Some(crate::policy::parse_review_advice(v)?),
+                };
+                let models = match (advice.is_some(), r.get("models")) {
+                    (true, Some(v)) => crate::policy::parse_review_models(v)?,
+                    _ => vec![],
+                };
+                (models, advice)
+            }
+        }
+    };
     let stage_tokens = crate::policy::stage_tokens(&value)?;
     let front_end = crate::policy::front_end(&value)?;
     Ok(Some(Policy {
@@ -1326,6 +1353,8 @@ fn policy_for(s: &impl System, hosts: bool) -> Result<Option<Policy>, Failure> {
         batch_key_file,
         pc,
         stage_tokens,
+        review_models,
+        review_advice,
         front_end,
     }))
 }
@@ -1398,6 +1427,13 @@ impl Policy {
                 || scoped_composite.as_deref().is_some_and(hit)
         });
         require!(named && !barred => "model_not_allowed", "model");
+        if role == "reviewer"
+            && let Some(advice) = &self.review_advice
+        {
+            let ok = self.review_models.iter().any(|m| m == model)
+                || advice.iter().any(|p| glob(p, model));
+            require!(ok => "model_not_reviewer", "model");
+        }
         let keys = [
             format!("{word}/{role}"),
             format!("{word}/{model}"),
@@ -1876,7 +1912,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
     // The host's policy is the last check of admission: after every refusal `ap run` had before it,
     // the checks of the host's state included, and before any effect. A resumed call's record
     // account is one of `accounts` (`resume_account_differs`).
-    let policy = policy_for(s, host)?;
+    let policy = policy_for(s, host, true)?;
     if let Some(p) = &policy {
         p.admit(runtime, role, &model, &effort, &accounts)?;
     }

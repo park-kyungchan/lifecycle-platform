@@ -53,8 +53,8 @@ A step that ended as planned is no reason to ask. While you wait, park the act i
 | --- | --- | --- |
 | His words, intent, criteria, design, plan, orders, judging results | you | server |
 | What a person sees or handles, its words and pictures included | Opus 5.6 only (skill [front-end](../front-end/SKILL.md)) | drawing on gce-checks ([BUILD-AND-DELIVERY.md](../../runtime-references/BUILD-AND-DELIVERY.md)) |
-| Building where the way is known and a test decides, also over many files | Helium, medium or high effort, several orders at once | PC |
-| A goal without a known way that a design rests on | one fresh Opus first; Helium then runs the variants | server, then PC |
+| Building where the way is known and a test decides, also over many files | Helium, medium or high effort, several orders at once; Neon for a complex backend | PC |
+| A goal without a known way that a design rests on | one fresh Opus first; Helium or Neon then runs the variants | server, then PC |
 | Long reading, extraction, checking facts | Helium (skill [agy-print](../agy-print/SKILL.md)): it returns places, and you open those a decision rests on | server |
 | Collecting facts for lessons and documents | light Claude | beside their tools |
 | Counsel, attack, review | a fresh Opus 5.6 that did not write it | server |
