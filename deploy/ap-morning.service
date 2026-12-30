@@ -1,0 +1,39 @@
+[Unit]
+Description=Send the daily morning mail to the owner
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/morning.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=2400
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-morning --send
+Restart=on-failure
+RestartSec=120
+RestartPreventExitStatus=2 3
+Slice=agents.slice
+Nice=5
+CPUQuota=50%
+MemoryMax=256M
+TimeoutStartSec=360
+UMask=0077
+Environment=TZ=UTC
+Environment=HOME=/root
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=ONT_ROLE=verifier
+StateDirectory=agent-platform/morning
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/agent-platform/morning
