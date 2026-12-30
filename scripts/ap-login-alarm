@@ -3,7 +3,7 @@
 import argparse, datetime as dt, hashlib, hmac, ipaddress, json, os, re, stat, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 DEF_CFG, DEF_TOK = "/root/.config/hostinger-mail/config.json", "/root/.config/hostinger-mail/token"
 DEF_STATE, DEF_MCP = "/var/lib/agent-platform/login-alarm", "https://mcp.mail.hostinger.com/mcp"
-WATCH_FILES = ("/etc/shadow", "/etc/passwd", "/root/.ssh/authorized_keys", "/etc/pam.d/login", "/etc/pam.d/sshd", "/etc/sudoers")
+WATCH_FILES = {"/etc/shadow": "계정 비밀번호(shadow)", "/etc/passwd": "계정 목록(passwd)", "/root/.ssh/authorized_keys": "SSH 접속 열쇠(authorized_keys)", "/etc/pam.d/login": "콘솔 로그인 규칙(pam login)", "/etc/pam.d/sshd": "SSH 로그인 규칙(pam sshd)", "/etc/sudoers": "관리자 권한 규칙(sudoers)"}  # the name the mail says: its service refuses a body with the path of the first two
 KST = dt.timezone(dt.timedelta(hours=9))
 LOGIN_RE = re.compile(r"^ROOT\s+LOGIN(?:\s+ON\s+(\S+))?(?:\s+FROM\s+(\S+))?\s*$", re.IGNORECASE)
 SSH_FROM_RE = re.compile(r"\s+from\s+(\S+)(?=\s+port\s+\d+(?:\s|$)|\s*$)")
@@ -106,11 +106,11 @@ def read_files(state_dir, prev, root, first, prev_i, cur_i, errs):
             with open(real, "rb") as f: data = f.read()
         except FileNotFoundError: cur_i.discard(ikey); cur[name] = "absent"
         except OSError:
-            _issue(ikey, f"파일 읽기 실패: {name}", f"files:{ikey}", prev_i, cur_i, ev, errs)
+            _issue(ikey, f"파일 읽기 실패: {WATCH_FILES[name]}", f"files:{ikey}", prev_i, cur_i, ev, errs)
             if prev is not None and name in prev: cur[name] = prev[name]
             continue
         else: cur_i.discard(ikey); cur[name] = "hmac-sha256:" + hmac.new(key, data, "sha256").hexdigest() if name == "/etc/shadow" else "sha256:" + hashlib.sha256(data).hexdigest()
-        if prev is not None and prev.get(name) != cur[name]: ev.append(f"파일 {'없음' if cur[name] == 'absent' else '변경'}: {name}")
+        if prev is not None and prev.get(name) != cur[name]: ev.append(f"파일 {'없음' if cur[name] == 'absent' else '변경'}: {WATCH_FILES[name]}")
     return ev, [], {"files": cur}
 def read_tailnet(prev_nodes, prev_lock, prev_i, cur_i, errs):
     ev, patch = [], {}
