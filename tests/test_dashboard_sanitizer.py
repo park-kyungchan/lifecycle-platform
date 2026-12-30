@@ -253,12 +253,51 @@ class TestDashboardSanitizer(unittest.TestCase):
             snap_file.write_text(json.dumps(valid_snapshot()), encoding="utf-8")
             with (
                 mock.patch.dict(feed.os.environ, env),
-                mock.patch.object(feed.urllib.request, "urlopen", side_effect=urlopen),
+                mock.patch.object(feed.urllib.request, "build_opener", return_value=mock.Mock(open=urlopen)),
                 mock.patch.object(sys, "argv", [str(FEED_PATH), "--input-json", str(snap_file)]),
                 mock.patch.object(sys, "stdout", io.StringIO()),
             ):
                 self.assertEqual([feed.main(), feed.main()], [0, 0])
         self.assertEqual(len(posts), 2)
+
+    def test_push_refuses_redirect_without_contacting_target(self) -> None:
+        import http.server
+        hits: list[str] = []
+
+        class Target(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_GET(self): hits.append(self.path); self.send_response(200); self.end_headers()
+            do_POST = do_GET
+
+        tgt = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
+        threading.Thread(target=tgt.serve_forever, daemon=True).start()
+
+        class Redir(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(302); self.send_header("Location", f"http://127.0.0.1:{tgt.server_port}/steal"); self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redir)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            env = {
+                "KCPALANTIR_INGEST_URL": f"http://127.0.0.1:{srv.server_port}/ingest",
+                "INGEST_HMAC_SECRET": "test-hmac",
+                "CF_ACCESS_CLIENT_ID": "test-id",
+                "CF_ACCESS_CLIENT_SECRET": "test-sec",
+            }
+            with tempfile.TemporaryDirectory() as td:
+                snap_file = pathlib.Path(td) / "snap.json"
+                snap_file.write_text(json.dumps(valid_snapshot()), encoding="utf-8")
+                err = io.StringIO()
+                with mock.patch.dict(feed.os.environ, env), \
+                     mock.patch.object(sys, "argv", [str(FEED_PATH), "--input-json", str(snap_file)]), \
+                     mock.patch.object(sys, "stderr", err):
+                    rc = feed.main()
+            self.assertEqual((rc, json.loads(err.getvalue().splitlines()[0]), hits), (4, {"status": "push_failed", "http_status": 302}, []))
+        finally:
+            srv.shutdown(); srv.server_close(); tgt.shutdown(); tgt.server_close()
 
     def _alerts(self, doc: object, now: int = 1797676800) -> object:
         with tempfile.TemporaryDirectory() as td:

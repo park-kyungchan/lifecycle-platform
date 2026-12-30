@@ -662,6 +662,9 @@ class _TrackedHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(conn, req, context=self._context)
 
 
+_NO_REDIRECT = type("_NoRedirect", (urllib.request.HTTPRedirectHandler,), dict.fromkeys(("redirect_request", *(f"http_error_{c}" for c in (301, 302, 303, 307, 308))), lambda *a: None))
+
+
 def api_request(
     method: str,
     url: str,
@@ -682,7 +685,7 @@ def api_request(
     else:
         data = None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    opener = urllib.request.build_opener(_TrackedHTTPHandler(phase), _TrackedHTTPSHandler(phase))
+    opener = urllib.request.build_opener(_TrackedHTTPHandler(phase), _TrackedHTTPSHandler(phase), _NO_REDIRECT)
     try:
         with opener.open(req, timeout=timeout) as resp:
             return resp.status, resp.read()
@@ -1094,7 +1097,7 @@ def cmd_collect(args: argparse.Namespace) -> None:
     results_url = batch.get("results_url")
     if not results_url:
         fail("results_url_missing", args.batch_id, exit_code=3)
-    _, raw_jsonl = api_ok("GET", results_url, key, timeout=180)
+    _, raw_jsonl = api_ok("GET", f"{API_BASE}/messages/batches/{urllib.parse.quote(args.batch_id, safe='')}/results", key, timeout=180)
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
