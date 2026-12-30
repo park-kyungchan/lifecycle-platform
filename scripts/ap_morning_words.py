@@ -85,13 +85,13 @@ def _ask(r):
         return 1, [(0, "서버에 적어 둔 할 일 목록이 열리지 않습니다. 아무 에이전트에게나 이렇게 써 주십시오."), (0, "→ 할 일 목록 고쳐")]
     a = r.get("ask")
     if a is None:
-        return 0, [(0, "여쭐 것이 있는지 오늘은 읽지 못했습니다.")]
+        return "못 읽음", [(0, "여쭐 것이 있는지 오늘은 읽지 못했습니다.")]
     if not a["waiting"]:
         return 0, [(0, "없습니다.")]
     say, reply = QUESTIONS.get(a.get("key")) or (a.get("say"), a.get("reply"))
     if not say:
-        say, reply = f"답을 기다리는 질문이 {a['waiting']}개 있습니다. 이렇게 쓰시면 에이전트가 쉬운 말로 여쭙니다.", "질문 보여줘"
-    more = [(3, f"다른 질문 {a['waiting'] - 1}개는 하루에 하나씩 여쭙겠습니다.")] if a["waiting"] > 1 else []
+        return 1, [(0, f"답을 기다리는 질문이 {a['waiting']}개 있습니다. 이렇게 쓰시면 에이전트가 쉬운 말로 여쭙니다."), (0, "→ 질문 보여줘")]
+    more = [(3, f"답을 기다리는 질문이 {a['waiting'] - 1}개 더 있습니다.")] if a["waiting"] > 1 else []
     return 1, [(0, say), (0, f"→ {reply}")] + more
 
 
@@ -117,7 +117,7 @@ def _new(r, span):
         if fixed:
             out.append((2, f"{span} 고쳐서 설치한 것: {', '.join(fixed)}."))
         if loose:
-            out.append((3, f"고쳤지만 설치한 기록이 없는 것: {', '.join(loose)}."))
+            out.append((3, f"고쳤지만 설치됐는지는 기록이 없어 모르는 것: {', '.join(loose)}."))
     return out
 
 

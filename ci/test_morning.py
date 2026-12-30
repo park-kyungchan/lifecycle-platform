@@ -83,7 +83,8 @@ class Morning(unittest.TestCase):
                       {"key": "m2", "repository": "o/studio", "outcome": "landed", "closed_at": ago(2)},
                       {"key": "m3", "repository": "o/studio", "outcome": "conflict", "closed_at": ago(2)}],
             "finding": [self.finding("f1", "watch:services", 2, "open"), self.finding("f2", "watch:services", 2, "closed"),
-                        self.finding("f3", "lead", 200, "open"), self.finding("f4", "lead", 2, "dismissed")],
+                        self.finding("f3", "lead", 200, "open"), self.finding("f4", "lead", 2, "dismissed"),
+                        self.finding("f5", "lead", 200, "planned")],
             "question": [{"key": "q-cap-1", "state": "open", "to": "user", "class": "decision", "text": "confirm", "asked_at": ago(9)}],
         }
         self.mcp = alarm._FakeMcpState()
@@ -136,12 +137,48 @@ class Morning(unittest.TestCase):
         for text in (out, kept):
             for private in ("tok-synthetic", "owner-box-dest", "하실"):
                 self.assertNotIn(private, text)
-        (self.dir / "state" / "state.json").unlink()
-        self.mcp.fail_code = 502
-        self.assertEqual(self.run_it("--send")[0], 3)
+
+    # spec: specs/ap/morning.md#R1
+    def test_only_a_fault_in_the_sending_call_is_unclear(self):
+        self.mcp.fail_code = 502  # at the first call: nothing has left
+        self.assertEqual(self.run_it("--send")[0], 1)
         self.mcp.fail_code = 0
-        self.assertEqual(self.run_it("--send"), (3, '{"mail": "none", "code": "unclear_read_the_mailbox"}\n'))
-        self.assertEqual(len(self.mails()), 1)
+        self.mcp.send_email_wrapped = {"status": 422, "body": {}}
+        self.assertEqual(self.run_it("--send")[0], 1)
+        at_send = property(lambda s: 502 if s.calls[-1].get("params", {}).get("name") == "send_email" else 0)
+        for n, fault in enumerate((mock.patch.object(type(self.mcp), "fail_code", at_send, create=True),
+                                   mock.patch.object(self.mcp, "send_email_wrapped", {"status": 502, "body": {}})), 2):
+            with fault:
+                self.assertEqual(self.run_it("--send")[0], 3)
+            self.assertEqual(self.run_it("--send"), (3, '{"mail": "none", "code": "unclear_read_the_mailbox"}\n'))
+            self.assertEqual(len(self.mails()), n)
+            (self.dir / "state" / "state.json").unlink()
+
+    def morning(self, day):
+        with mock.patch.object(time, "time", lambda: dt.datetime.fromisoformat(day + "T22:00:05+00:00").timestamp()):
+            self.run_it("--send")
+        return self.mails()[-1]["text"]
+
+    # spec: specs/ap/morning.md#R4
+    def test_his_word_before_nine_in_korea_is_heard(self):
+        self.store["request"].append({"key": "old", "words": "메일 봤어", "said_at": "2026-12-30T14:59:00Z"})
+        self.assertIn("→ 메일 봤어", self.morning("2026-12-30"))
+        self.store["request"].append({"key": "r3", "words": "메일 봤어", "said_at": "2026-12-30T22:30:00Z"})
+        self.assertNotIn("메일 봤어", self.morning("2026-12-31"))
+
+    # spec: specs/ap/morning.md#R2
+    def test_what_a_silent_morning_missed_comes_in_the_next_mail(self):
+        self.morning("2026-12-30")
+        told = "어제 저녁 수업 화면이 이십 분 동안 열리지 않았습니다."
+        row = {**self.finding("t1", "owner:told", 0, "open", told, "info"), "first_seen_at": "2026-12-31T10:00:00Z"}
+        store, self.store = self.store, None
+        self.assertIn("읽지 못했습니다", self.morning("2026-12-31"))
+        self.store = {**store, "finding": [row]}
+        (self.dir / "roster.json").rename(self.dir / "away")
+        self.assertIn("그 밖에 1가지", self.morning("2027-01-01"))
+        (self.dir / "away").rename(self.dir / "roster.json")
+        self.assertIn(told, self.morning("2027-01-02"))
+        self.assertNotIn(told, self.morning("2027-01-03"))  # the bill, unread on each of these days, holds nothing back
 
     # spec: specs/ap/morning.md#R2
     def test_the_reading_counts_what_the_rows_say(self):
@@ -150,7 +187,7 @@ class Morning(unittest.TestCase):
         self.assertEqual(r["errors"], [])
         self.assertEqual(r["left"], {"total": 3, "done": 1, "dropped": 0, "areas": {"lesson": 1, "server": 1, "studio": 1},
                                      "oldest": {"key": "host-user-cleanup", "since": "2026-12-10"}})
-        self.assertEqual(r["trouble"], {"new": 2, "fixed": 1, "open": 2, "kinds": [["watch:services", 1]], "told": []})
+        self.assertEqual(r["trouble"], {"new": 2, "fixed": 1, "open": 3, "kinds": [["watch:services", 1]], "told": []})
         self.assertEqual(r["landed"], {"lesson": [1, 0], "studio": [0, 1]})
         self.assertEqual(r["copies"], {"ok": ["ont-backup"], "bad": ["ap-live-copy"], "unknown": ["ont-backup-academy", "ap-pg-dump", "ap-private-copy"]})
         self.assertEqual(r["usage"], {"pct": 12, "before": None})
@@ -211,6 +248,7 @@ class Morning(unittest.TestCase):
         for must in ("→ 그렇게 해", "사본 뜨기가 실패했습니다", "새 문제 40건", "맡기신 일 25가지", "줄을 뺐습니다"):
             self.assertIn(must, text)
         self.assertEqual(subject, "하실 일 1 · 새 문제 40 · 남은 일 25")
+        self.assertEqual(words.render({**r, "ask": None, "always": None})[0], "하실 일 못 읽음 · 새 문제 40 · 남은 일 25")
 
 
 if __name__ == "__main__":

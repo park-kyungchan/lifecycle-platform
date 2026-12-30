@@ -41,8 +41,7 @@ def rows(verb, request):
                 value = field.get("value")
                 one[name] = value["native_key"] if isinstance(value, dict) and "native_key" in value else value
             out.append(one)
-        more = res.get("continuation")
-        if not more:
+        if not (more := res.get("continuation")):
             return out
 
 def search(kind, *where):
@@ -88,7 +87,7 @@ def read_trouble(since, guard):
     bad = {"in": ["severity", ["act", "urgent"]]}
     seen = [f for f in search("finding", {"ge": ["first_seen_at", since]}, bad) if f["state"] != "dismissed"]
     live = [f["detector"] for f in seen if f["state"] != "closed"]
-    return {"new": len(seen), "fixed": len(seen) - len(live), "open": len(search("finding", {"eq": ["state", "open"]}, bad)),
+    return {"new": len(seen), "fixed": len(seen) - len(live), "open": len(search("finding", {"in": ["state", ["open", "planned"]]}, bad)),
             "kinds": [[d, live.count(d)] for d in sorted(set(live))], "told": read_told(since, guard, "owner:told")}
 
 def read_told(since, guard, detector):
@@ -103,7 +102,7 @@ def read_cost(path, now):
 
 def pick_ask(questions, known, guard, day, soon, first_day):
     if first_day and (day - first_day).days < FIRST_MORNINGS and not any(
-            q["said_at"] >= first_day.isoformat() for q in search("request", {"prefix": ["words", "메일 봤"]})):
+            q["said_at"] >= utc(dt.datetime.combine(first_day, dt.time(), KST).timestamp()) for q in search("request", {"prefix": ["words", "메일 봤"]})):
         return {"waiting": 1, "key": "first-mail"}
     asks = sorted((q for q in questions if q["class"] != "reminder"), key=lambda q: (q["asked_at"], q["key"]))
     fit = [{"key": q["key"], "say": own_words(q["text"], guard), "reply": own_words(q.get("command"), guard), "due": q.get("due_at")} for q in asks]
@@ -128,8 +127,7 @@ def read_usage(path, now, state, day):
     if not seen or seen[0][0] > now - 86400 + 2700 or seen[-1][0] < now - 3 * 3600:
         return None
     used = sum(max(0, b[1] - a[1]) for a, b in zip(seen, seen[1:]))
-    yesterday = (day - dt.timedelta(days=1)).isoformat()
-    return {"pct": round(used), "before": state.get("pct") if state.get("day") == yesterday else None}
+    return {"pct": round(used), "before": state.get("pct") if state.get("day") == (day - dt.timedelta(days=1)).isoformat() else None}
 
 def read_all(args, now, state):
     day, errors = dt.datetime.fromtimestamp(now, KST).date(), []
@@ -183,16 +181,18 @@ def main(argv=None):
         mail._atomic_write(str(path), json.dumps(new).encode())
     try:
         cfg, token, _ = mail.read_config(args.config)
-        keep({**state, "unclear": today})  # before the act: a run that dies here is not repeated blindly
-        mail.send_mail({**cfg, "displayName": "아침 소식"}, token, args.mcp_url, subject, text)
+        mail.send_mail({**cfg, "displayName": "아침 소식"}, token, args.mcp_url, subject, text,
+                       lambda: keep({**state, "unclear": today}))  # a run that dies after this is not repeated blindly
     except Exception as e:  # sure: the mail did not leave, so a second try is safe
-        sure = e.code < 500 if isinstance(e, urllib.error.HTTPError) else "sse" not in str(e) if isinstance(e, RuntimeError) \
-            else isinstance(e, FileNotFoundError) or isinstance(getattr(e, "reason", None), (ConnectionRefusedError, socket.gaierror))
-        if sure and path.exists():
+        begun = path.exists() and json.loads(path.read_text()).get("unclear") == today
+        sure = not begun or (e.code < 500 if isinstance(e, urllib.error.HTTPError) else not re.search(r"sse|_status_(?!4\d\d$)", str(e))
+                             if isinstance(e, RuntimeError) else isinstance(getattr(e, "reason", None), (ConnectionRefusedError, socket.gaierror)))
+        if sure and begun:
             keep(state)
         print(json.dumps({"mail": "failed" if sure else "unclear", "code": mail._err(e), "errors": reading["errors"]}))
         return 1 if sure else 3
-    keep({"first": state.get("first", today), "day": today, "at": now, "pct": (reading["usage"] or {}).get("pct")})
+    unread = {e.split(":")[0] for e in reading["errors"]} & {"roster", "new", "landed", "trouble", "left"}  # the next mail reads these hours again
+    keep({"first": state.get("first", today), "day": today, "at": state.get("at", now - 86400) if unread else now, "pct": (reading["usage"] or {}).get("pct")})
     print(json.dumps({"mail": "sent", "characters": len(text), "errors": reading["errors"]}))
     return 2 if reading["errors"] else 0
 

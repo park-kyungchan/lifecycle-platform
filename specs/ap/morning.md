@@ -7,16 +7,16 @@ Purpose: `scripts/ap-morning`, started once a day at 22:00 UTC (07:00 in Korea) 
 - R1: Once a day, and never in silence.
   `--send` sends at most one mail for each day of Korea and keeps that day in `<state-dir>/state.json` (mode `0600`);
   a second `--send` of the same day sends nothing and exits `0` with `already_sent`.
-  A mail that surely did not leave (no or bad config, a refused connection, a name not found, an answer below `500`, a refusal of the tool) exits `1`, and the next `--send` tries again;
-  one of which it is not known whether it left exits `3`, and each further `--send` of that day exits `3` with `unclear_read_the_mailbox` and sends nothing.
+  A mail that surely did not leave exits `1`, and the next `--send` tries again: every fault before the call `send_email`, and in that call a refused connection, a name not found, a status `4xx` or a refusal of the tool.
+  Any other fault in that call leaves unknown whether the mail left: it exits `3`, and each further `--send` of that day exits `3` with `unclear_read_the_mailbox` and sends nothing.
   A mail that left although a source could not be read exits `2`, so that `ap watch` sees the unit fail.
 - R2: The reading.
   Without `--text` or `--send` the program prints the reading, one JSON object, and each part of it that is `null` was not read:
-  `day`, `hours` (since the last mail, else 24, at most seven days), `errors` (part and class of the error);
+  `day`, `hours` (since the last mail whose roster, `new`, `landed`, `trouble` and `left` were all read, else 24, at most seven days; so what a silent morning missed comes in the next mail), `errors` (part and class of the error);
   `ask` (`waiting`, and of one question `key`, `say`, `reply`);
   `new` and `trouble.told` (sentences of the rows of R3);
   `landed` (for each area the merges that landed, first those with an installation on record, then those without);
-  `trouble` (`new`: findings of severity `act` or `urgent` first seen in the time and not dismissed, `fixed`: those of them that are closed, `kinds`: the others by detector, `open`: every such finding in state `open`);
+  `trouble` (`new`: findings of severity `act` or `urgent` first seen in the time and not dismissed, `fixed`: those of them that are closed, `kinds`: the others by detector, `open`: every such finding in state `open` or `planned`);
   `copies` (each unit of the nightly and hourly copies under `ok`, `bad` or `unknown` by the last end of its job in the journal, never `ok` without one);
   `left` (`total`: the intents in state `draft`, `assumed` or `confirmed`, by `areas`, the one whose first word of the owner is `oldest`, and how many were `done` (met) or `dropped` (retired) in the time);
   `usage` (per cent of the week's Claude limit used in the last 24 hours and in the 24 hours `before`, `null` also when the feed does not cover them, as on the morning after the week begins anew);
@@ -33,7 +33,7 @@ Purpose: `scripts/ap-morning`, started once a day at 22:00 UTC (07:00 in Korea) 
 - R4: The one thing to do.
   At most one thing is asked, with one short line to type to any agent, never a link or a button.
   Questions whose key begins with `q-cap-` never appear.
-  On the first three mornings the mail asks for the word `메일 봤어` until a request in the store begins with `메일 봤`;
+  On the first three mornings the mail asks for the word `메일 봤어` until a request in the store, said since midnight in Korea of the first of them, begins with `메일 봤`;
   then the question that is due within a day, else one of the waiting questions in turn, a day each.
 - R5: The words.
   `scripts/ap_morning_words.py` holds every word of the mail, the plain names of works, and the Korean of rows that stand in English.
