@@ -887,6 +887,20 @@ class LoginAlarmTest(unittest.TestCase):
             target_srv.shutdown()
             target_srv.server_close()
 
+    # spec: specs/ap/login-alarm.md#R3
+    def test_send_mail_refuses_userinfo_url_before_socket(self) -> None:
+        with mock.patch("socket.create_connection", side_effect=AssertionError("socket opened")) as sock:
+            for url in (
+                "http://127.0.0.1:80@example.com/mcp",
+                "http://user:pw@127.0.0.1:8080/mcp",
+                "http://@127.0.0.1:8080/mcp",
+                "https://user@mcp.mail.hostinger.com/mcp",
+                "http://localhost:8080/mcp",
+            ):
+                with self.assertRaisesRegex(RuntimeError, "^bad_mcp_url$"):
+                    self.mod.send_mail({}, "tok", url, "s", "b")
+        sock.assert_not_called()
+
     # spec: specs/ap/login-alarm.md#R4
     def test_config_and_token_privacy_refused(self) -> None:
         os.chmod(self.tok_path, 0o644)

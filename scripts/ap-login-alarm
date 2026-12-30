@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Alert the owner in Korean on root logins, failures, auth file edits, and tailnet changes."""
-import argparse, datetime as dt, hashlib, hmac, ipaddress, json, os, re, stat, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import argparse, datetime as dt, hashlib, hmac, ipaddress, json, os, re, stat, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 DEF_CFG, DEF_TOK = "/root/.config/hostinger-mail/config.json", "/root/.config/hostinger-mail/token"
 DEF_STATE, DEF_MCP = "/var/lib/agent-platform/login-alarm", "https://mcp.mail.hostinger.com/mcp"
 WATCH_FILES = ("/etc/shadow", "/etc/passwd", "/root/.ssh/authorized_keys", "/etc/pam.d/login", "/etc/pam.d/sshd", "/etc/sudoers")
@@ -141,7 +141,7 @@ def read_tailnet(prev_nodes, prev_lock, prev_i, cur_i, errs):
     except (RuntimeError, ValueError) as e: _issue("tailnet:lock_failed", "테일넷 신뢰 키 상태 읽기 실패", f"tailnet:lock:{_err(e)}", prev_i, cur_i, ev, errs)
     return ev, [], patch
 def send_mail(cfg, tok, url, subject, body, leaving=lambda: None):  # leaving() runs just before the one call that lets the mail go
-    _need(url.startswith(("https://", "http://127.0.0.1:", "http://[::1]:")), "bad_mcp_url"); sid = []; op = urllib.request.build_opener(type("_NoRedirect", (urllib.request.HTTPRedirectHandler,), dict.fromkeys(("redirect_request", *(f"http_error_{c}" for c in (301, 302, 303, 307, 308))), lambda *a: None)))
+    u = urllib.parse.urlsplit(url); _need(u.username is None and u.password is None and "@" not in u.netloc and bool(u.hostname) and (u.scheme == "https" or (u.scheme == "http" and u.hostname in ("127.0.0.1", "::1"))), "bad_mcp_url"); sid = []; op = urllib.request.build_opener(type("_NoRedirect", (urllib.request.HTTPRedirectHandler,), dict.fromkeys(("redirect_request", *(f"http_error_{c}" for c in (301, 302, 303, 307, 308))), lambda *a: None)))
     def rpc(i, method, params):
         h = {"Authorization": "Bearer " + tok, "Content-Type": "application/json", "User-Agent": "ap-login-alarm/1",
              "Accept": "application/json, text/event-stream", **({"Mcp-Session-Id": sid[0]} if sid else {})}

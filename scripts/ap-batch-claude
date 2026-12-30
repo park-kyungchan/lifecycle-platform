@@ -662,6 +662,9 @@ class _TrackedHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(conn, req, context=self._context)
 
 
+_NO_REDIRECT = type("_NoRedirect", (urllib.request.HTTPRedirectHandler,), dict.fromkeys(("redirect_request", *(f"http_error_{c}" for c in (301, 302, 303, 307, 308))), lambda *a: None))
+
+
 def api_request(
     method: str,
     url: str,
@@ -682,7 +685,7 @@ def api_request(
     else:
         data = None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    opener = urllib.request.build_opener(_TrackedHTTPHandler(phase), _TrackedHTTPSHandler(phase))
+    opener = urllib.request.build_opener(_TrackedHTTPHandler(phase), _TrackedHTTPSHandler(phase), _NO_REDIRECT)
     try:
         with opener.open(req, timeout=timeout) as resp:
             return resp.status, resp.read()

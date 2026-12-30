@@ -1357,6 +1357,36 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         self.assertIn("2026-12", out["detail"])
         self.assertEqual(len(mod.reconcile_ledger(self.ledger_rows())[1]), 2)
 
+    def test_submit_refuses_redirect_and_keeps_reservation(self) -> None:
+        import http.server, threading
+        mod = load_claude()
+        hits: list[str] = []
+
+        class Target(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_GET(self): hits.append(self.path); self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+            do_POST = do_GET
+
+        tgt = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
+        threading.Thread(target=tgt.serve_forever, daemon=True).start()
+
+        class Redir(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(302); self.send_header("Location", f"http://127.0.0.1:{tgt.server_port}/steal"); self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redir)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{srv.server_port}/v1"):
+                code, out = self.run_in_process(mod, dry_run=False)
+        finally:
+            srv.shutdown(); srv.server_close(); tgt.shutdown(); tgt.server_close()
+        self.assertEqual((code, out["code"], hits), (3, "batch_submit_unknown", []))
+        self.assertIn("HTTP 302", out["detail"])
+        self.assertEqual(len(mod.reconcile_ledger(self.ledger_rows())[1]), 1)
+
 
 class TestVertexBatchRunner(unittest.TestCase):
     NOW = "2026-12-13T12:00:00Z"
@@ -3320,6 +3350,50 @@ class TestVertexBatchRunner(unittest.TestCase):
             ans4["finding"],
             {"status": "failed", "key": f"vertex-over-reserve-{rid4}", "code": "ont_unavailable"},
         )
+
+    def test_http_json_and_submit_refuse_redirect(self) -> None:
+        import http.server, threading
+        vx = load_vertex()
+        hits: list[str] = []
+
+        class Target(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_GET(self): hits.append(self.path); self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+            do_POST = do_GET
+
+        tgt = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
+        threading.Thread(target=tgt.serve_forever, daemon=True).start()
+
+        class Redir(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_GET(self):
+                self.send_response(302); self.send_header("Location", f"http://127.0.0.1:{tgt.server_port}/steal"); self.end_headers()
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.do_GET()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redir)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_port}/v1"
+            self.assertEqual(vx.http_json("GET", url, "tok", "proj")[0], 302)
+            req = self.request_file(lines=[{"request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}}])
+            env = self.vertex_env()
+            real_http = vx.http_json
+            with mock.patch.dict(os.environ, env), mock.patch.object(vx, "adc_token", lambda: "fake-tok"), \
+                 mock.patch.object(vx, "vertex_endpoint", lambda _loc: url), \
+                 mock.patch.object(vx, "http_json", side_effect=lambda m, u, *a, **kw: real_http(m, u, *a, **kw) if "batchPredictionJobs" in u else (200, b"{}")):
+                buf = io.StringIO()
+                args = vx.build_parser().parse_args(["submit", "--model", "gemini-helium", "--requests", str(req)])
+                with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                    args.func(args)
+            self.assertEqual((int(ctx.exception.code), json.loads(buf.getvalue())["code"]), (3, "vertex_batch_submit_failed"))
+            self.assertIn("HTTP 302", json.loads(buf.getvalue())["detail"])
+            rows = [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([r["event"] for r in rows], ["reserve"])
+            self.assertEqual(hits, [])
+        finally:
+            srv.shutdown(); srv.server_close(); tgt.shutdown(); tgt.server_close()
 
 
 class TestBatchInputScan(unittest.TestCase):
