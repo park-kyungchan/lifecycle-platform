@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """road: runs the road (references/road/README.md) in a directory that holds words.md, people.md and sealed.md.
 
-road waves DIR [--third-arm]   waves 1 to 3: drafts, wishes, judge, prices, one architecture (and the cheap rival)
+road prompts DIR               writes the prompts of drafts A and B and of the wishes, and runs nothing: read them once
+road waves DIR [--third-arm]     waves 1 to 3: drafts, wishes, judge, prices, one architecture (and the cheap rival)
 road below DIR                 the level below, from architecture.md and pair.json (one_system, other_system, settled, own_rows, other_rows)
 
-Each filled prompt and answer stays in DIR/run/. An answer that stands is not run again: to repeat one, take its .out.md away.
+Each filled prompt and answer stays in DIR/run/. An answer is not run again while its prompt is the same; when a text or an
+earlier answer changed, what follows from it is run anew and the old answer kept as .out.before.md.
 """
 import concurrent.futures as cf
 import hashlib
@@ -46,10 +48,14 @@ class Road:
     def run(self, name, prompt, effort="medium"):
         stem = os.path.join(self.out, name)
         if os.path.exists(stem + ".out.md") and os.path.getsize(stem + ".out.md") > 400:
-            return rd(stem + ".out.md")
+            if os.path.exists(stem + ".prompt.md") and rd(stem + ".prompt.md") == prompt:
+                return rd(stem + ".out.md")
+            os.replace(stem + ".out.md", stem + ".out.before.md")
         with open(stem + ".prompt.md", "w", encoding="utf-8") as f:
             f.write(prompt)
-        trace = re.sub(r"[^A-Za-z0-9._-]", "-", "-".join(self.base.split("/")[-2:]))[:90] + "-" + name
+        # The hash of the whole path keeps two programs apart whose directories have the same name.
+        mark = hashlib.sha256((self.base + prompt).encode()).hexdigest()[:8]
+        trace = "-".join([re.sub(r"[^A-Za-z0-9._-]", "-", os.path.basename(self.base))[:60], mark, name])
         call = [RUNNER, "--runtime", "claude", "--model", "opus", "--effort", effort, "--task", "design", "--role", "counsel",
                 "--timeout", "1500", "--trace-id", trace, "--prompt-file", stem + ".prompt.md", "--out", stem + ".out.md"]
         done = subprocess.run(call, capture_output=True, text=True, cwd=self.out, env={**os.environ, "AP_REQUEST_SKIP": "1"})
@@ -63,13 +69,21 @@ class Road:
             return [f.result() for f in [pool.submit(self.run, *c) for c in calls]]
 
 
-def waves(road, third):
+def first(road):
+    """The prompts of the first wave, refused when what the Lead expects stands in one of the drafts."""
     order = road.slots["order"] = road.fill("draft-a", "draft-a")
     second = road.fill("draft-b", "draft-b")
-    for line in rd(os.path.join(road.base, "sealed.md")).splitlines():
+    sealed = rd(os.path.join(road.base, "sealed.md"))
+    if len(sealed.strip()) < 60:
+        raise SystemExit("road: sealed.md is empty: write what you expect before the first run")
+    for line in sealed.splitlines():
         if len(line) > 60 and (line in order or line in second):
             raise SystemExit("road: a line of sealed.md stands in the prompt of a draft: " + line[:60])
-    a, b, wishes = road.together(("draft-a", order), ("draft-b", second), ("wishes", road.fill("late-wishes", "wishes")))
+    return [("draft-a", order), ("draft-b", second), ("wishes", road.fill("late-wishes", "wishes"))]
+
+
+def waves(road, third):
+    a, b, wishes = road.together(*first(road))
     b_first = hashlib.sha256(road.base.encode()).digest()[0] % 2 == 0
     one, two = (b, a) if b_first else (a, b)
     with open(os.path.join(road.out, "who.txt"), "w", encoding="utf-8") as f:
@@ -105,7 +119,13 @@ def below(road):
 
 
 def main(args):
-    if len(args) == 2 and args[0] == "below":
+    if len(args) == 2 and args[0] == "prompts":
+        road = Road(args[1])
+        for name, prompt in first(road):
+            with open(os.path.join(road.out, name + ".prompt.md"), "w", encoding="utf-8") as f:
+                f.write(prompt)
+            print(os.path.join(road.out, name + ".prompt.md"))
+    elif len(args) == 2 and args[0] == "below":
         below(Road(args[1]))
     elif 2 <= len(args) <= 3 and args[0] == "waves" and args[2:] in ([], ["--third-arm"]):
         waves(Road(args[1]), bool(args[2:]))

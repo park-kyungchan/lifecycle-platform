@@ -37,6 +37,10 @@ class RoadTest(unittest.TestCase):
         with open(os.path.join(self.dir, "run", name + ".prompt.md"), encoding="utf-8") as f:
             return f.read()
 
+    def calls(self, name):
+        with open(os.path.join(self.dir, "run", name + ".out.md.calls"), encoding="utf-8") as f:
+            return f.read()
+
     def road(self, *args):
         return subprocess.run([sys.executable, "-I", ROAD, args[0], self.dir, *args[1:]], capture_output=True, text=True,
                               env={**os.environ, "ROAD_RUNNER": self.runner})
@@ -68,8 +72,19 @@ class RoadTest(unittest.TestCase):
         self.assertIn("judge brought no answer (exit 3)", broken.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.dir, "run", "one-architecture.out.md")))
         self.road("waves")
-        with open(os.path.join(self.dir, "run", "draft-a.out.md.calls"), encoding="utf-8") as f:
-            self.assertEqual(f.read(), "x")
+        self.assertEqual(self.calls("draft-a"), "x")
+        self.put("words.md", "OTHER-WORDS")
+        self.put("people.md", "THE-PEOPLE")
+        self.assertEqual(self.road("waves").returncode, 0)
+        self.assertEqual(self.calls("draft-a"), "xx", "an answer to a prompt that changed is not kept")
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "run", "draft-a.out.before.md")))
+
+    def test_the_prompts_can_be_read_before_anything_runs(self):
+        done = self.road("prompts")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dir, "run"))), ["draft-a.prompt.md", "draft-b.prompt.md", "wishes.prompt.md"])
+        self.put("sealed.md", "")
+        self.assertIn("sealed.md is empty", self.road("prompts").stderr)
 
     def test_a_sealed_line_in_a_draft_ends_the_run(self):
         with open(os.path.join(self.dir, "sealed.md"), encoding="utf-8") as f:
