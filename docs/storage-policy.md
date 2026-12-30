@@ -7,15 +7,15 @@ This page is the written storage policy of the platform's host: for each kind of
 1. Can Git, a registry or a build make it again? Delete it; never archive it.
 2. Is it live (database, open file, worktree, session under 7 days except Gemini conversations 1 day after they ended (`agy-sessions`, R63), open unit, held path)? It stays.
 3. Everything else that is closed and over 7 days old (or 1 day after they ended for Gemini conversations, `agy-sessions`, R63) may move to Drive.
-4. Move only through a class of `ap-archive`. No class: it stays; propose one.
+4. Move only through `ap-shelf` (the rows and ages of `scripts/ap-shelf.json`, `specs/ap/shelf.md`) or a class of `ap-archive`. No row and no class: it stays; propose one.
 5. Never archive a home, a credential file or a raw database directory. Dump a database first.
 6. `edu-*` and `phone-*` stay until the owner names them.
 7. Archive a class only when it holds 512 MiB or more.
 8. States: `verified` = uploaded. `restorable` = downloaded, decrypted, every file hash equal. Only `restorable` permits deletion.
 9. Prove with `ap-archive prove <id>` (which runs `check-restore`) on this host. The key lives in `/dev/shm` for that run only. Never print it.
-10. Delete archived data only with `ap-archive prune`, never `rm`. It needs the owner's word naming `ap-archive:<class>:<id>`. One word, one archive.
+10. Delete archived data only with `ap-shelf put`, `ap-shelf pass` or `ap-archive prune`, never `rm`. `ap-shelf` deletes a unit in the same run that proved its copy equal, without a day of waiting and without a word for each unit: the owner's words of 2026-12-27, 2026-12-30T08:12Z, 09:30Z and 09:35Z cover its rows. `ap-archive prune` needs the owner's word naming `ap-archive:<class>:<id>` (one word, one archive) or a standing policy.
 11. A directory goes whole or not at all.
-12. If the data exists nowhere else, a second encrypted copy outside this Drive account comes first, unless the owner waives it.
+12. If the data exists nowhere else, a second encrypted copy outside this Drive account comes first, unless the owner waives it. He waived it on 2026-12-27 for conversations, sessions, database dumps and past work, evaluation and review records.
 13. After each pass, copy the index and manifests, encrypted, to Drive.
 14. On any error keep the local file, report the code, do not repeat.
 15. Never delete on Drive.

@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -372,6 +373,7 @@ class ApShelfPutTest(unittest.TestCase):
         states = [c["state"] for c in cards]
         self.assertEqual(states, ["sending", "proved", "aside", "deleting", "gone"])
         cid = cards[-1]["id"]
+        self.assertRegex(cid, r"^work-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$")
         self.assertEqual(cards[-1]["first_line"], "한글 Alpha Project")
         self.assertEqual(len(self._drive_objects()), 1)
 
@@ -447,7 +449,7 @@ class ApShelfPutTest(unittest.TestCase):
         with p1, p2, p3, p4:
             rows = self.shelf.load_table()
             row = next(r for r in rows if r["name"] == "work")
-            pr = self.shelf._prepare_unit(row, {"kind": "work", "root": str(self.root / "root/workspace/work"), "paths": [str(u2)]}, self.shelf._date_compact(self.shelf._utc_now()))
+            pr = self.shelf._prepare_unit(row, {"kind": "work", "root": str(self.root / "root/workspace/work"), "paths": [str(u2)]}, self.shelf._stamp_compact(self.shelf._utc_now()))
             obj_file = self.remote / "r" / "shelf" / f"{pr['id']}.tar.zst.gpg"
             obj_file.parent.mkdir(parents=True, exist_ok=True)
             obj_file.write_bytes(b"EXISTING-OBJECT")
@@ -470,7 +472,7 @@ class ApShelfPutTest(unittest.TestCase):
                     (u / "data.txt").write_text("payload\n", encoding="utf-8")
                     snap = _tree_snapshot(u)
 
-                    cid = f"work-20261230-11223344"
+                    cid = "work-20261230T010000Z-1122334455667788"
                     obj_name = f"{cid}.tar.zst.gpg"
                     obj_path = f"shelf/{obj_name}"
                     obj_bytes = b"FAKE-OBJECT-DATA"
@@ -654,15 +656,15 @@ class ApShelfPutTest(unittest.TestCase):
         case_tmp = Path(tempfile.mkdtemp(prefix="ap-shelf-delmiss-"))
         try:
             root, state, _, env = _make_fake_env(case_tmp)
-            aside = root / "root/workspace/work/.shelf-work-20261230-aabbccdd-0"
+            aside = root / "root/workspace/work/.shelf-work-20261230T010000Z-aabbccddeeff0011-0"
             aside.mkdir(parents=True)
             (aside / "keep.txt").write_text("safe\n", encoding="utf-8")
             st_obj = self.shelf.ShelfState(str(state))
             st_obj.append_card({
-                "id": "work-20261230-aabbccdd", "row": "work", "state": "deleting",
+                "id": "work-20261230T010000Z-aabbccddeeff0011", "row": "work", "state": "deleting",
                 "paths": [str(root / "root/workspace/work/orig")],
                 "bytes": 5, "files": 1, "first_line": "", "list_sha256": "aa" * 32,
-                "object": "shelf/work-20261230-aabbccdd.tar.zst.gpg",
+                "object": "shelf/work-20261230T010000Z-aabbccddeeff0011.tar.zst.gpg",
                 "object_id": "id-missing", "object_size": 100, "object_md5": "00" * 16,
                 "moves": [{"old": str(root / "root/workspace/work/orig"), "new": str(aside)}],
                 "date": "2026-12-30", "ts": "2026-12-30T01:00:00Z",
@@ -671,7 +673,7 @@ class ApShelfPutTest(unittest.TestCase):
                 _, errs = self.shelf.recover_state(st_obj, remote="r")
             self.assertEqual(len(errs), 1)
             self.assertTrue((aside / "keep.txt").exists())
-            self.assertEqual(st_obj.read_cards()[0]["work-20261230-aabbccdd"]["state"], "deleting")
+            self.assertEqual(st_obj.read_cards()[0]["work-20261230T010000Z-aabbccddeeff0011"]["state"], "deleting")
         finally:
             shutil.rmtree(case_tmp, ignore_errors=True)
 
@@ -687,7 +689,9 @@ class ApShelfPutTest(unittest.TestCase):
         self.assertTrue(u.exists())
         self.assertEqual(_tree_snapshot(u), snap)
 
-        with p1, p2, p3, p4, mock.patch.dict(os.environ, {"RCLONE_FAIL_LSJSON": "1"}, clear=False):
+        dt2 = datetime.datetime.fromtimestamp(self.now_future_s + 1, tz=datetime.timezone.utc)
+        q1, q2, q3, q4 = self._fake_clock_patches(dt2)
+        with q1, q2, q3, q4, mock.patch.dict(os.environ, {"RCLONE_FAIL_LSJSON": "1"}, clear=False):
             rc, _, err = self._capture_call(self.shelf.main, ["put", str(u), "--apply"])
         self.assertEqual(rc, 3)
         self.assertIn("remote_failed", err)
@@ -822,7 +826,7 @@ class ApShelfPutTest(unittest.TestCase):
                         else:
                             ti.size = len(data)
                             tf.addfile(ti, io.BytesIO(data))
-                cid = f"work-20261230-000000{len(label):02x}"
+                cid = f"work-20261230T010000Z-00000000000000{len(label):02x}"
                 obj_name = f"{cid}.tar.zst.gpg"
                 osize, omd5 = self._write_encrypted_raw(obj_name, buf.getvalue())
                 st_obj = self.shelf.ShelfState(str(self.state))
@@ -925,23 +929,43 @@ class ApShelfPutTest(unittest.TestCase):
         ]
         sess.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-        # Helium fixture with title and without title
+        # Helium fixture: DB title is ignored; transcript.jsonl USER_INPUT is used
+        self.assertFalse(hasattr(self.shelf, "_extract_helium_title"))
         cli = self.root / "root/.agy-accounts/acct1/.gemini/antigravity-cli"
-        db_titled = cli / "conversations/22222222-2222-4222-8222-222222222222.db"
+        sid_ok = "22222222-2222-4222-8222-222222222222"
+        db_titled = cli / f"conversations/{sid_ok}.db"
         db_titled.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(db_titled))
         conn.execute("CREATE TABLE meta (key TEXT, value TEXT)")
-        conn.execute("INSERT INTO meta VALUES ('title', 'Helium Sample Title')")
+        conn.execute("INSERT INTO meta VALUES ('title', 'Helium DB Title Ignored')")
         conn.commit()
         conn.close()
-        self.assertEqual(self.shelf._extract_helium_title(str(db_titled)), "Helium Sample Title")
+        t_ok = cli / f"brain/{sid_ok}/.system_generated/logs/transcript.jsonl"
+        t_ok.parent.mkdir(parents=True, exist_ok=True)
+        t_ok.write_text(
+            "not json\n"
+            + json.dumps({"type": "MODEL_OUTPUT", "content": "skip"}) + "\n"
+            + json.dumps({"type": "USER_INPUT", "content": ["non-text"]}) + "\n"
+            + json.dumps({"type": "USER_INPUT", "content": "  Helium First\n  Prompt  "}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self.shelf.extract_first_line({"kind": "helium", "cli_root": str(cli), "sid": sid_ok, "db_abs": str(db_titled), "paths": [str(db_titled)]}),
+            "Helium First Prompt",
+        )
 
-        db_empty = cli / "conversations/33333333-3333-4333-8333-333333333333.db"
-        conn = sqlite3.connect(str(db_empty))
-        conn.execute("CREATE TABLE trajectory_metadata_blob (data BLOB)")
-        conn.commit()
-        conn.close()
-        self.assertEqual(self.shelf._extract_helium_title(str(db_empty)), "")
+        sid_empty = "33333333-3333-4333-8333-333333333333"
+        t_late = cli / f"brain/{sid_empty}/.system_generated/logs/transcript.jsonl"
+        t_late.parent.mkdir(parents=True, exist_ok=True)
+        t_late.write_text(
+            (json.dumps({"type": "MODEL_OUTPUT", "content": "x"}) + "\n") * 200
+            + json.dumps({"type": "USER_INPUT", "content": "too late"}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self.shelf.extract_first_line({"kind": "helium", "cli_root": str(cli), "sid": sid_empty, "db_abs": None, "paths": []}),
+            "",
+        )
 
         # Run put, get, find with key and passphrase sentinels in environment
         extra = {"FAKE_KEY_BODY": KEY_SENTINEL, "GPG_PASSPHRASE": PASS_SENTINEL}
@@ -968,7 +992,7 @@ class ApShelfPutTest(unittest.TestCase):
         st_obj = self.shelf.ShelfState(str(self.state))
         for i in range(25):
             st_obj.append_card({
-                "id": f"work-20261230-000000{i:02x}", "row": "work", "state": "gone",
+                "id": f"work-20261230T00{i:02d}00Z-00000000000000{i:02x}", "row": "work", "state": "gone",
                 "paths": [f"/root/workspace/work/bulk-{i}"], "bytes": i, "files": 1,
                 "first_line": f"bulk entry {i}", "date": "2026-12-30",
                 "ts": f"2026-12-30T00:{i:02d}:00Z",
@@ -995,6 +1019,357 @@ class ApShelfPutTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         res = json.loads(out.strip())
         self.assertEqual(res["units"], 1)
+        self.assertIn("reasons", res)
+        self.assertIn("both", res)
+        self.assertIn("deleting", res)
+
+    # spec: specs/ap/shelf.md#R13
+    # spec: specs/ap/shelf.md#R16
+    def test_sigterm_during_read_back_cleans_shm_and_keeps_unit(self):
+        u = self._make_work_unit("sigterm-unit", heading="SigtermTest", age_days=15)
+        orig_snap = _tree_snapshot(u)
+        marker = self.tmp / "in-rclone-cat"
+        shm_dir = self.tmp / "shm"
+        slow_bin = self.tmp / "slow-bin"
+        slow_bin.mkdir()
+        rclone_p = slow_bin / "rclone"
+        rclone_p.write_text(
+            FAKE_RCLONE.replace(
+                '  cat)\n    if [ -n "${RCLONE_FAIL_CAT:-}" ]; then exit 7; fi',
+                f'  cat)\n    touch "{marker}"\n    sleep 30\n    if [ -n "${{RCLONE_FAIL_CAT:-}}" ]; then exit 7; fi',
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(rclone_p, 0o755)
+        env = dict(self.env)
+        env["PATH"] = f"{slow_bin}:{env['PATH']}"
+        proc = subprocess.Popen(
+            ["python3", str(SCRIPT), "put", str(u), "--by-mtime", "--apply"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 20.0
+            while not marker.exists() and time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    self.fail(f"process exited early: rc={proc.returncode} err={proc.stderr.read()}")
+                time.sleep(0.05)
+            self.assertTrue(marker.exists(), "rclone cat never started")
+            # Confirm key/gnupg home actually exists in shm while reading back
+            self.assertTrue(list(shm_dir.iterdir()), "expected shm dir to hold ephemeral gpg home/key")
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=15)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 143)
+        self.assertEqual(list(shm_dir.iterdir()), [], "shm base must be empty after SIGTERM")
+        self.assertTrue(u.exists())
+        self.assertEqual(_tree_snapshot(u), orig_snap)
+        # Next run (in the next UTC second) recovers sending->abandoned and completes with a new id
+        time.sleep(1.1)
+        r2 = self._run_cli("put", str(u), "--by-mtime", "--apply")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertFalse(u.exists())
+        states = {c["state"] for c in self._latest_cards().values()}
+        self.assertEqual(states, {"abandoned", "gone"})
+
+    # spec: specs/ap/shelf.md#R16
+    def test_card_id_new_form_same_day_retry_and_collision_refused(self):
+        u = self._make_work_unit("retry-unit", heading="Retry")
+        t1 = datetime.datetime(2027, 2, 10, 15, 0, 1, tzinfo=datetime.timezone.utc)
+        t2 = datetime.datetime(2027, 2, 10, 15, 0, 2, tzinfo=datetime.timezone.utc)
+        # Simulate earlier interrupted attempt on same day 1 second earlier
+        rows = self.shelf.load_table()
+        row = next(r for r in rows if r["name"] == "work")
+        pr1 = self.shelf._prepare_unit(row, {"kind": "work", "root": str(self.root / "root/workspace/work"), "paths": [str(u)]}, self.shelf._stamp_compact(t1))
+        self.assertRegex(pr1["id"], r"^work-20270210T150001Z-[0-9a-f]{16}$")
+        obj1 = self.remote / "r" / "shelf" / f"{pr1['id']}.tar.zst.gpg"
+        obj1.parent.mkdir(parents=True, exist_ok=True)
+        obj1.write_bytes(b"EARLIER-INTERRUPTED")
+        st_obj = self.shelf.ShelfState(str(self.state))
+        st_obj.append_card({"id": pr1["id"], "row": "work", "state": "abandoned", "paths": [str(u)], "bytes": 0, "files": 1, "date": "2027-02-10", "ts": "2027-02-10T15:00:01Z"})
+
+        # Retry 1 second later on the same day succeeds with a new id and keeps earlier object
+        p1, p2, p3, p4 = self._fake_clock_patches(t2)
+        with p1, p2, p3, p4:
+            rc, out, err = self._capture_call(self.shelf.main, ["put", str(u), "--apply"])
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(obj1.exists())
+        self.assertEqual(obj1.read_bytes(), b"EARLIER-INTERRUPTED")
+        self.assertEqual(len(self._drive_objects()), 2)
+
+        # Collision with an existing card id for another unit is refused before upload
+        u_col = self._make_work_unit("col-unit", heading="Collision")
+        t3 = datetime.datetime(2027, 2, 10, 15, 5, 0, tzinfo=datetime.timezone.utc)
+        pr_col = self.shelf._prepare_unit(row, {"kind": "work", "root": str(self.root / "root/workspace/work"), "paths": [str(u_col)]}, self.shelf._stamp_compact(t3))
+        st_obj.append_card({"id": pr_col["id"], "row": "work", "state": "gone", "paths": ["/root/workspace/work/other-unit"], "bytes": 1, "files": 1, "date": "2027-02-10", "ts": "2027-02-10T15:04:00Z"})
+        before_objs = len(self._drive_objects())
+        p1, p2, p3, p4 = self._fake_clock_patches(t3)
+        with p1, p2, p3, p4:
+            rc, _, err = self._capture_call(self.shelf.main, ["put", str(u_col), "--apply"])
+        self.assertEqual(rc, 3)
+        self.assertIn("card_exists", err)
+        self.assertEqual(len(self._drive_objects()), before_objs)
+        self.assertTrue(u_col.exists())
+        self.assertEqual(st_obj.read_cards()[0][pr_col["id"]]["paths"], ["/root/workspace/work/other-unit"])
+
+    # spec: specs/ap/shelf.md#R14
+    # spec: specs/ap/shelf.md#R22
+    def test_put_row_and_pass_continue_stop_and_three_failures(self):
+        # 1) put --row skips a unit no longer go and a unit whose list fails; other unit in same group goes
+        u_used = self._make_work_unit("u-used", heading="U1")
+        u_listfail = self._make_work_unit("u-listfail", heading="U2")
+        u_ok = self._make_work_unit("u-ok", heading="U3")
+        orig_eval = self.shelf.evaluate_unit
+        orig_prep = self.shelf._prepare_unit
+        eval_calls = {}
+
+        def fake_eval(row, unit, ctx, now_ns, by_mtime=False):
+            name = os.path.basename(unit["paths"][0])
+            eval_calls[name] = eval_calls.get(name, 0) + 1
+            if name == "u-used" and eval_calls[name] >= 2:
+                v = orig_eval(row, unit, ctx, now_ns, by_mtime=by_mtime)
+                v["go"] = False
+                v["reason"] = "used"
+                return v
+            return orig_eval(row, unit, ctx, now_ns, by_mtime=by_mtime)
+
+        def fake_prep(row, unit, stamp):
+            if os.path.basename(unit["paths"][0]) == "u-listfail":
+                raise self.shelf.ShelfError("unsupported_type", 2)
+            return orig_prep(row, unit, stamp)
+
+        p1, p2, p3, p4 = self._fake_clock_patches()
+        with (
+            p1, p2, p3, p4,
+            mock.patch.object(self.shelf, "evaluate_unit", side_effect=fake_eval),
+            mock.patch.object(self.shelf, "_prepare_unit", side_effect=fake_prep),
+        ):
+            rc, out, err = self._capture_call(self.shelf.main, ["put", "--row", "work", "--apply"])
+        self.assertEqual(rc, 0, err)
+        res = json.loads(out.strip())
+        self.assertEqual(res["units"], 1)
+        self.assertTrue(u_used.exists())
+        self.assertTrue(u_listfail.exists())
+        self.assertFalse(u_ok.exists())
+        self.assertGreaterEqual(res["reasons"].get("used", 0), 1)
+        self.assertGreaterEqual(res["reasons"].get("unsupported_type", 0), 1)
+
+        # 2) put --row checks STOP before each group
+        for p in list((self.root / "root/workspace/work").iterdir()):
+            shutil.rmtree(p)
+        s1 = self._make_work_unit("stop1", heading="S1")
+        s2 = self._make_work_unit("stop2", heading="S2")
+        orig_pg = self.shelf._put_group
+
+        def stop_after_first(*args, **kwargs):
+            r = orig_pg(*args, **kwargs)
+            (self.state / "STOP").write_text("", encoding="utf-8")
+            return r
+
+        with (
+            p1, p2, p3, p4,
+            mock.patch.object(self.shelf, "PASS_GROUP_MAX_UNITS", 1),
+            mock.patch.object(self.shelf, "_put_group", side_effect=stop_after_first),
+        ):
+            rc, out, err = self._capture_call(self.shelf.main, ["put", "--row", "work", "--apply"])
+        self.assertEqual(rc, 0, err)
+        res = json.loads(out.strip())
+        self.assertEqual(res["units"], 1)
+        self.assertGreaterEqual(res["reasons"].get("stopped", 0), 1)
+        (self.state / "STOP").unlink()
+
+        # 3) put --row continues after group failure, stops after 3 consecutive failures
+        for p in list((self.root / "root/workspace/work").iterdir()):
+            shutil.rmtree(p)
+        for i in range(4):
+            self._make_work_unit(f"fail-{i}", heading=f"F{i}")
+        fail_attempts = []
+
+        def always_fail(*args, **kwargs):
+            fail_attempts.append(1)
+            raise self.shelf.ShelfError("remote_failed", 3)
+
+        with (
+            p1, p2, p3, p4,
+            mock.patch.object(self.shelf, "PASS_GROUP_MAX_UNITS", 1),
+            mock.patch.object(self.shelf, "_put_group", side_effect=always_fail),
+        ):
+            rc, out, err = self._capture_call(self.shelf.main, ["put", "--row", "work", "--apply"])
+        self.assertEqual(rc, 3)
+        self.assertEqual(len(fail_attempts), 3)
+        res = json.loads(out.strip())
+        self.assertEqual(res["reasons"].get("remote_failed"), 3)
+
+        # 4) pass skips unit whose _prepare_unit fails while others in group go
+        run_dt = datetime.datetime(2027, 1, 20, 15, 0, 0, tzinfo=datetime.timezone.utc)
+        for p in list((self.root / "root/workspace/work").iterdir()):
+            shutil.rmtree(p)
+        pu_bad = self._make_work_unit("pass-bad", heading="PB")
+        pu_good = self._make_work_unit("pass-good", heading="PG")
+
+        def prep_fail_bad(row, unit, stamp):
+            if os.path.basename(unit["paths"][0]) == "pass-bad":
+                raise self.shelf.ShelfError("unsupported_type", 2)
+            return orig_prep(row, unit, stamp)
+
+        pp1, pp2, pp3, pp4 = self._fake_clock_patches(run_dt)
+        with (
+            pp1, pp2, pp3, pp4,
+            mock.patch.object(self.shelf, "_prepare_unit", side_effect=prep_fail_bad),
+        ):
+            rc, out, err = self._capture_call(self.shelf.main, ["pass"])
+        self.assertEqual(rc, 0, err)
+        ps = json.loads(out.strip())
+        self.assertEqual(ps["units"], 1)
+        self.assertTrue(pu_bad.exists())
+        self.assertFalse(pu_good.exists())
+        self.assertEqual(ps["reasons"].get("unsupported_type"), 1)
+
+    # spec: specs/ap/shelf.md#R14
+    # spec: specs/ap/shelf.md#R22
+    def test_rescan_proc_before_each_group(self):
+        u1 = self._make_work_unit("scan1", heading="Scan1")
+        u2 = self._make_work_unit("scan2", heading="Scan2")
+        st2 = os.lstat(u2 / "START.md")
+        scan_count = [0]
+
+        def dynamic_scan():
+            scan_count[0] += 1
+            # Initial discovery (1), group 1 gate (2), group 1 aside recheck (3), group 2 gate (4)
+            if scan_count[0] >= 4:
+                return {"ok": True, "open_inos": {(st2.st_dev, st2.st_ino)}, "cwds": set(), "map_paths": set(), "active_agy_ids": set()}
+            return {"ok": True, "open_inos": set(), "cwds": set(), "map_paths": set(), "active_agy_ids": set()}
+
+        p1, p2, p3, p4 = self._fake_clock_patches()
+        with (
+            p1, p2, p3, p4,
+            mock.patch.object(self.shelf, "PASS_GROUP_MAX_UNITS", 1),
+            mock.patch.object(self.shelf, "scan_proc", side_effect=dynamic_scan),
+        ):
+            rc, out, err = self._capture_call(self.shelf.main, ["put", "--row", "work", "--apply"])
+        self.assertEqual(rc, 0, err)
+        self.assertGreaterEqual(scan_count[0], 4)
+        self.assertFalse(u1.exists())
+        self.assertTrue(u2.exists())
+        res = json.loads(out.strip())
+        self.assertEqual(res["units"], 1)
+        self.assertGreaterEqual(res["reasons"].get("open", 0), 1)
+
+    # spec: specs/ap/shelf.md#R19
+    # spec: specs/ap/shelf.md#R21
+    def test_get_no_lock_no_recovery_and_busy_back(self):
+        u = self._make_work_unit("get-nolock", heading="NoLock")
+        orig_snap = _tree_snapshot(u)
+        p1, p2, p3, p4 = self._fake_clock_patches()
+        with p1, p2, p3, p4:
+            rc, _, err = self._capture_call(self.shelf.main, ["put", str(u), "--apply"])
+        self.assertEqual(rc, 0, err)
+        base_card = list(self._latest_cards().values())[0]
+        cid = base_card["id"]
+        st_obj = self.shelf.ShelfState(str(self.state))
+        # Append an 'aside' state keeping object_id
+        aside_card = dict(base_card, state="aside", ts="2027-02-10T16:00:00Z")
+        st_obj.append_card(aside_card)
+
+        # Hold exclusive lock simulating an 83-minute pass
+        lock_fd = os.open(self.state / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with p1, p2, p3, p4, mock.patch.object(self.shelf, "recover_state", side_effect=AssertionError("get must not recover")):
+                # get --into succeeds even with lock held and state == aside
+                into_dir = self.tmp / "nolock-out"
+                rc, _, gerr = self._capture_call(self.shelf.main, ["get", cid, "--into", str(into_dir)])
+                self.assertEqual(rc, 0, gerr)
+                self.assertEqual(_tree_snapshot(into_dir / str(u).lstrip("/")), orig_snap)
+                # Card state was NOT altered by get
+                self.assertEqual(st_obj.read_cards()[0][cid]["state"], "aside")
+
+                # get --back refused with busy for sending, proved, aside, deleting
+                for busy_state in ("sending", "proved", "aside", "deleting"):
+                    bc = dict(base_card, state=busy_state, ts=f"2027-02-10T16:01:0{('sending','proved','aside','deleting').index(busy_state)}Z")
+                    st_obj.append_card(bc)
+                    rc, _, berr = self._capture_call(self.shelf.main, ["get", cid, "--back"])
+                    self.assertEqual(rc, 2, f"expected rc 2 for {busy_state}: {berr}")
+                    self.assertIn('"busy"', berr, f"expected busy for {busy_state}: {berr}")
+        finally:
+            os.close(lock_fd)
+
+    # spec: specs/ap/shelf.md#R20
+    def test_find_hides_abandoned_and_stayed_unless_all(self):
+        st_obj = self.shelf.ShelfState(str(self.state))
+        for idx, state_name in enumerate(("gone", "abandoned", "stayed", "both", "deleting")):
+            st_obj.append_card({
+                "id": f"work-20261230T010{idx}00Z-000000000000000{idx}",
+                "row": "work", "state": state_name,
+                "paths": [f"/root/workspace/work/findword-dir-{state_name}"],
+                "bytes": idx + 1, "files": 1, "first_line": f"item {state_name}",
+                "date": "2026-12-30", "ts": f"2026-12-30T01:0{idx}:00Z",
+            })
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            rc, out, err = self._capture_call(self.shelf.main, ["find", "findword"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("gone", out)
+            self.assertIn("both", out)
+            self.assertIn("deleting", out)
+            self.assertNotIn("abandoned", out)
+            self.assertNotIn("stayed", out)
+
+            rc, out_j, _ = self._capture_call(self.shelf.main, ["find", "findword", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out_j)["total"], 3)
+
+            rc, out_all, _ = self._capture_call(self.shelf.main, ["find", "findword-dir-abandoned", "--all"])
+            self.assertEqual(rc, 0)
+            self.assertIn("abandoned", out_all)
+
+            rc, out_all_j, _ = self._capture_call(self.shelf.main, ["find", "findword", "--all", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out_all_j)["total"], 5)
+
+    # spec: specs/ap/shelf.md#R14
+    # spec: specs/ap/shelf.md#R22
+    def test_summary_includes_reasons_both_and_deleting_ids(self):
+        st_obj = self.shelf.ShelfState(str(self.state))
+        del_id = "work-20261230T010000Z-deadbeefdeadbeef"
+        aside_dir = self.root / "root/workspace/work" / f".shelf-{del_id}-0"
+        aside_dir.mkdir(parents=True)
+        (aside_dir / "keep.txt").write_text("safe\n", encoding="utf-8")
+        st_obj.append_card({
+            "id": del_id, "row": "work", "state": "deleting",
+            "paths": [str(self.root / "root/workspace/work/orig-del")],
+            "bytes": 5, "files": 1, "first_line": "", "list_sha256": "dd" * 32,
+            "object": f"shelf/{del_id}.tar.zst.gpg",
+            "object_id": "id-missing", "object_size": 100, "object_md5": "00" * 16,
+            "moves": [{"old": str(self.root / "root/workspace/work/orig-del"), "new": str(aside_dir)}],
+            "date": "2026-12-30", "ts": "2026-12-30T01:00:00Z",
+        })
+        both_id = "work-20261230T010100Z-beefdeadbeefdead"
+        st_obj.append_card({
+            "id": both_id, "row": "work", "state": "both",
+            "paths": [str(self.root / "root/workspace/work/orig-both")],
+            "bytes": 5, "files": 1, "first_line": "", "list_sha256": "bb" * 32,
+            "object": f"shelf/{both_id}.tar.zst.gpg",
+            "date": "2026-12-30", "ts": "2026-12-30T01:01:00Z",
+        })
+        run_dt = datetime.datetime(2027, 1, 20, 15, 0, 0, tzinfo=datetime.timezone.utc)
+        p1, p2, p3, p4 = self._fake_clock_patches(run_dt)
+        with p1, p2, p3, p4:
+            rc, pout, _ = self._capture_call(self.shelf.main, ["pass"])
+        self.assertEqual(rc, 0)
+        ps = json.loads(pout.strip())
+        self.assertIn("reasons", ps)
+        self.assertEqual(ps["both"], [both_id])
+        self.assertEqual(ps["deleting"], [del_id])
+
+        with p1, p2, p3, p4:
+            rc, rout, _ = self._capture_call(self.shelf.main, ["put", "--row", "work", "--apply"])
+        self.assertEqual(rc, 3)
+        rs = json.loads(rout.strip())
+        self.assertIn("reasons", rs)
+        self.assertEqual(rs["both"], [both_id])
+        self.assertEqual(rs["deleting"], [del_id])
 
 
 if __name__ == "__main__":

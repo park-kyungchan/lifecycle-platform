@@ -4,7 +4,7 @@
 Usage:
   ap-shelf plan [--row NAME] [--json]
   ap-shelf put (<path>... | --row NAME) [--limit-bytes N] [--by-mtime] [--apply]
-  ap-shelf find <words>... [--json]
+  ap-shelf find <words>... [--all] [--json]
   ap-shelf get <id> [--into DIR | --back]
   ap-shelf pass
 
@@ -2186,10 +2186,11 @@ PASS_MAX_FAILURES = 3
 QUIET_HOURS = frozenset(range(4, 14))  # 04:00 to 13:59 UTC
 FIND_LIMIT = 20
 FIRST_LINE_MAX = 160
+HELIUM_FIRST_LINE_MAX_LINES = 200
 AT_FDCWD = -100
 RENAME_NOREPLACE = 1
 _SYS_RENAMEAT2 = {"x86_64": 316, "aarch64": 276}
-CARD_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+-[0-9]{8}-[0-9a-f]{8}$")
+CARD_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$")
 
 
 class ShelfError(Exception):
@@ -2217,10 +2218,10 @@ def _iso_utc(dt=None):
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _date_compact(dt=None):
+def _stamp_compact(dt=None):
     if dt is None:
         dt = _utc_now()
-    return dt.strftime("%Y%m%d")
+    return dt.strftime("%Y%m%dT%H%M%SZ")
 
 
 def _date_iso(dt=None):
@@ -3103,32 +3104,35 @@ def _content_to_text(content):
     return ""
 
 
-def _extract_helium_title(db_abs):
-    if not db_abs:
+def _extract_helium_first_line(brain_dir):
+    """First object with type USER_INPUT and a text content in <brain dir>/.system_generated/logs/transcript.jsonl."""
+    if not brain_dir:
         return ""
-    uri = "file:" + urllib.parse.quote(db_abs, safe="/") + "?mode=ro&immutable=1"
-    conn = None
+    transcript_path = os.path.join(brain_dir, ".system_generated", "logs", "transcript.jsonl")
+    state, info = _open_regular_nofollow_abs(transcript_path)
+    if state != "ok":
+        return ""
+    fd, _ = info
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=5)
-        tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
-        for tbl in tables:
-            cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
-            if "title" in cols:
-                row = conn.execute(f'SELECT title FROM "{tbl}" WHERE title IS NOT NULL AND title != "" LIMIT 1').fetchone()
-                if row and isinstance(row[0], str) and row[0].strip():
-                    return _clean_first_line(row[0])
-            if "key" in cols and "value" in cols:
-                row = conn.execute(f'SELECT value FROM "{tbl}" WHERE key = "title" LIMIT 1').fetchone()
-                if row and isinstance(row[0], str) and row[0].strip():
-                    return _clean_first_line(row[0])
-    except (sqlite3.Error, OSError, ValueError):
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+            for idx, line in enumerate(f):
+                if idx >= HELIUM_FIRST_LINE_MAX_LINES:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("type") == "USER_INPUT":
+                    content = obj.get("content")
+                    if isinstance(content, str) and content.strip():
+                        return _clean_first_line(content)
+    except OSError:
         return ""
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
     return ""
 
 
@@ -3157,7 +3161,10 @@ def extract_first_line(unit):
     if kind == "claude":
         return _extract_claude_first_line(unit["jsonl_path"])
     if kind == "helium":
-        return _extract_helium_title(unit.get("db_abs"))
+        cli_root = unit.get("cli_root")
+        sid = unit.get("sid")
+        brain_dir = os.path.join(cli_root, "brain", sid) if cli_root and sid else None
+        return _extract_helium_first_line(brain_dir)
     if kind in ("work", "runs"):
         for p in unit["paths"]:
             if os.path.isdir(p) and not os.path.islink(p):
@@ -3654,7 +3661,7 @@ def _rollback_moves(state, card, moves):
 
 
 def recover_state(state, remote=None):
-    """Recover incomplete cards under lock at start of put, get, and pass.
+    """Recover incomplete cards under lock at start of put --apply and pass.
     Returns `(recovered_count, errors)`."""
     latest, _ = state.read_cards()
     recovered = 0
@@ -3705,11 +3712,11 @@ def recover_state(state, remote=None):
     return recovered, errors
 
 
-def _make_card_id(row_name, date_compact, list_sha):
-    return f"{row_name}-{date_compact}-{list_sha[:8]}"
+def _make_card_id(row_name, stamp_compact, list_sha):
+    return f"{row_name}-{stamp_compact}-{list_sha[:16]}"
 
 
-def _prepare_unit(row, unit, date_compact):
+def _prepare_unit(row, unit, stamp_compact):
     try:
         root_dev = os.lstat(unit["root"]).st_dev
     except OSError:
@@ -3717,7 +3724,7 @@ def _prepare_unit(row, unit, date_compact):
     entries, live_map = build_entry_list([(p, p) for p in unit["paths"]], expected_dev=root_dev)
     list_bytes = canonical_list_bytes(entries)
     list_sha = hashlib.sha256(list_bytes).hexdigest()
-    cid = _make_card_id(row["name"], date_compact, list_sha)
+    cid = _make_card_id(row["name"], stamp_compact, list_sha)
     first_line = extract_first_line(unit)
     total_bytes = sum(e["size"] for e in entries if e["type"] == "file")
     total_files = sum(1 for e in entries if e["type"] == "file")
@@ -3741,7 +3748,7 @@ def _put_group(state, recipient, remote, preps, now_dt=None):
     Returns list of `(card_id, outcome, bytes_freed, err_code)`."""
     if now_dt is None:
         now_dt = _utc_now()
-    date_compact = _date_compact(now_dt)
+    stamp_compact = _stamp_compact(now_dt)
     row_name = preps[0]["row"]["name"]
 
     if len(preps) == 1:
@@ -3759,7 +3766,16 @@ def _put_group(state, recipient, remote, preps, now_dt=None):
         combined_entries.sort(key=lambda e: e["path"])
         manifest_bytes = canonical_list_bytes(combined_entries)
         manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
-        obj_id = _make_card_id(row_name, date_compact, manifest_sha)
+        obj_id = _make_card_id(row_name, stamp_compact, manifest_sha)
+
+    # Never reuse an existing card id (refuse before upload)
+    existing_cards, _ = state.read_cards()
+    seen_ids = set()
+    for pr in preps:
+        cid = pr["id"]
+        if cid in seen_ids or cid in existing_cards:
+            raise ShelfError("card_exists", 3, cid)
+        seen_ids.add(cid)
 
     obj_name = f"{obj_id}.tar.zst.gpg"
     obj_path = f"{SHELF_REMOTE_DIR}/{obj_name}"
@@ -3987,13 +4003,30 @@ def _freed_bytes_today(latest_cards, today_iso):
     return total
 
 
+def _summary_state_ids(state):
+    """Return sorted (both_ids, deleting_ids) from cards.jsonl."""
+    try:
+        latest, _ = state.read_cards()
+    except (OSError, ValueError, ShelfError):
+        return [], []
+    both_ids = sorted(cid for cid, c in latest.items() if c.get("state") == "both")
+    deleting_ids = sorted(cid for cid, c in latest.items() if c.get("state") == "deleting")
+    return both_ids, deleting_ids
+
+
 # ---- CLI verbs: put, find, get, pass ----
 
 def cmd_put(paths, row_name, limit_bytes, by_mtime, apply_flag):
     rows = load_table()
+    reasons = {}
     if row_name is not None:
         pairs, ctx, now_ns = _discover_all_with_plan(rows, row_filter=row_name, by_mtime=by_mtime)
-        selected = [p for p in pairs if p[2]["go"]]
+        selected = []
+        for pair in pairs:
+            r = pair[2]["reason"]
+            reasons[r] = reasons.get(r, 0) + 1
+            if pair[2]["go"]:
+                selected.append(pair)
     else:
         pairs, ctx, now_ns = _discover_all_with_plan(rows, row_filter=None, by_mtime=by_mtime)
         wanted = [os.path.normpath(p) for p in paths]
@@ -4048,45 +4081,125 @@ def cmd_put(paths, row_name, limit_bytes, by_mtime, apply_flag):
     try:
         _, rec_errors = recover_state(state, remote=remote)
         if any(e.get("code") == "both" for e in rec_errors):
+            reasons["both"] = reasons.get("both", 0) + sum(1 for e in rec_errors if e.get("code") == "both")
+            both_ids, deleting_ids = _summary_state_ids(state)
+            sys.stdout.write(dumps({
+                "units": 0, "bytes": 0, "results": [],
+                "reasons": reasons, "both": both_ids, "deleting": deleting_ids,
+            }) + "\n")
             raise ShelfError("both", 3)
         if rec_errors:
-            raise ShelfError(rec_errors[0]["code"], 3)
+            code = rec_errors[0]["code"]
+            for e in rec_errors:
+                ec = e.get("code", "io_error")
+                reasons[ec] = reasons.get(ec, 0) + 1
+            both_ids, deleting_ids = _summary_state_ids(state)
+            sys.stdout.write(dumps({
+                "units": 0, "bytes": 0, "results": [],
+                "reasons": reasons, "both": both_ids, "deleting": deleting_ids,
+            }) + "\n")
+            raise ShelfError(code, 3)
         if not selected:
-            sys.stdout.write(dumps({"units": 0, "bytes": 0, "results": []}) + "\n")
+            both_ids, deleting_ids = _summary_state_ids(state)
+            sys.stdout.write(dumps({
+                "units": 0, "bytes": 0, "results": [],
+                "reasons": reasons, "both": both_ids, "deleting": deleting_ids,
+            }) + "\n")
             return 0
-        groups = _group_units(selected)
+        groups = _group_units(selected, max_units=PASS_GROUP_MAX_UNITS, max_bytes=PASS_GROUP_BYTES)
         total_freed = 0
         total_units = 0
         all_results = []
         had_error = False
         first_err = None
+        consec_failures = 0
+        stop_early = False
+        row_mode = row_name is not None
         for grp in groups:
+            if stop_early:
+                break
+            if row_mode and state.stop_exists():
+                reasons["stopped"] = reasons.get("stopped", 0) + 1
+                break
+            ctx["proc"] = scan_proc()
             now_dt = _utc_now()
-            date_compact = _date_compact(now_dt)
+            stamp_compact = _stamp_compact(now_dt)
             preps = []
             for row, unit, verdict in grp:
                 # Step a: re-run gate right before moving
                 fresh_v = evaluate_unit(row, unit, ctx, time.time_ns(), by_mtime=by_mtime)
                 if not fresh_v["go"]:
+                    if row_mode:
+                        r = fresh_v["reason"]
+                        reasons[r] = reasons.get(r, 0) + 1
+                        continue
                     raise ShelfError(fresh_v["reason"], 2, unit["paths"][0])
-                pr = _prepare_unit(row, unit, date_compact)
+                if row_mode:
+                    try:
+                        pr = _prepare_unit(row, unit, stamp_compact)
+                    except ShelfError as exc:
+                        reasons[exc.code] = reasons.get(exc.code, 0) + 1
+                        continue
+                    except OSError:
+                        reasons["io_error"] = reasons.get("io_error", 0) + 1
+                        continue
+                else:
+                    pr = _prepare_unit(row, unit, stamp_compact)
                 pr["newest"] = fresh_v["newest"]
                 preps.append(pr)
-            outcomes = _put_group(state, recipient, remote, preps, now_dt=now_dt)
+            if not preps:
+                continue
+            if row_mode:
+                try:
+                    outcomes = _put_group(state, recipient, remote, preps, now_dt=now_dt)
+                except ShelfError as exc:
+                    reasons[exc.code] = reasons.get(exc.code, 0) + 1
+                    had_error = True
+                    if first_err is None:
+                        first_err = exc.code
+                    consec_failures += 1
+                    if consec_failures >= PASS_MAX_FAILURES:
+                        break
+                    continue
+                except OSError:
+                    reasons["io_error"] = reasons.get("io_error", 0) + 1
+                    had_error = True
+                    if first_err is None:
+                        first_err = "io_error"
+                    consec_failures += 1
+                    if consec_failures >= PASS_MAX_FAILURES:
+                        break
+                    continue
+            else:
+                outcomes = _put_group(state, recipient, remote, preps, now_dt=now_dt)
             for cid, outcome, freed, code in outcomes:
                 all_results.append({"id": cid, "state": outcome, "bytes": freed, "reason": code})
                 if outcome == "gone":
                     total_freed += freed
                     total_units += 1
+                    consec_failures = 0
+                    reasons["gone"] = reasons.get("gone", 0) + 1
+                elif outcome == "both":
+                    reasons["both"] = reasons.get("both", 0) + 1
+                    had_error = True
+                    first_err = "both"
+                    stop_early = True
+                    break
                 else:
+                    reasons[code] = reasons.get(code, 0) + 1
                     had_error = True
                     if first_err is None:
                         first_err = code
-                    if outcome == "both":
-                        sys.stderr.write(_err_json("both", cid) + "\n")
-                        sys.stdout.write(dumps({"units": total_units, "bytes": total_freed, "results": all_results}) + "\n")
-                        return 3
-        sys.stdout.write(dumps({"units": total_units, "bytes": total_freed, "results": all_results}) + "\n")
+                    if row_mode:
+                        consec_failures += 1
+                        if consec_failures >= PASS_MAX_FAILURES:
+                            stop_early = True
+                            break
+        both_ids, deleting_ids = _summary_state_ids(state)
+        sys.stdout.write(dumps({
+            "units": total_units, "bytes": total_freed, "results": all_results,
+            "reasons": reasons, "both": both_ids, "deleting": deleting_ids,
+        }) + "\n")
         if had_error:
             sys.stderr.write(_err_json(first_err or "put_failed") + "\n")
             return 3
@@ -4095,12 +4208,14 @@ def cmd_put(paths, row_name, limit_bytes, by_mtime, apply_flag):
         state.unlock()
 
 
-def cmd_find(words, as_json):
+def cmd_find(words, as_json, include_all=False):
     state = ShelfState()
     latest, seq = state.read_cards()
     low_words = [w.lower() for w in words]
     matches = []
     for cid, card in latest.items():
+        if not include_all and card.get("state") in ("abandoned", "stayed"):
+            continue
         hay = " ".join(
             [cid] + [str(p) for p in (card.get("paths") or [])] + [str(card.get("first_line") or "")]
         ).lower()
@@ -4130,71 +4245,26 @@ def cmd_get(card_id, into_dir, back_flag):
         raise ShelfError("usage", 2)
     remote = _bind_remote()
     state = ShelfState()
-    state.lock()
-    try:
-        recover_state(state, remote=remote)
-        latest, _ = state.read_cards()
-        card = latest.get(card_id)
-        if card is None:
-            raise ShelfError("unknown_card", 2)
-        obj_path = card.get("object")
-        manifest_sha = card.get("manifest_sha256") or card.get("list_sha256")
-        unit_paths = card.get("paths") or []
-        if not obj_path or not manifest_sha or not card.get("object_id") or not unit_paths:
-            raise ShelfError("card_not_proved", 2)
+    latest, _ = state.read_cards()
+    card = latest.get(card_id)
+    if card is None:
+        raise ShelfError("unknown_card", 2)
+    if back_flag and card.get("state") in ("sending", "proved", "aside", "deleting"):
+        raise ShelfError("busy", 2, card.get("state"))
+    obj_path = card.get("object")
+    manifest_sha = card.get("manifest_sha256") or card.get("list_sha256")
+    unit_paths = card.get("paths") or []
+    if not obj_path or not manifest_sha or not card.get("object_id") or not unit_paths:
+        raise ShelfError("card_not_proved", 2)
 
-        if back_flag:
-            for p in unit_paths:
-                if os.path.lexists(p):
-                    raise ShelfError("target_exists", 2, p)
-            # Extract into staging dir per parent filesystem, then renameat2(RENAME_NOREPLACE)
-            parent_dir = os.path.dirname(os.path.normpath(unit_paths[0]))
-            os.makedirs(parent_dir, exist_ok=True)
-            staging = tempfile.mkdtemp(prefix=f".shelf-get-{card_id}-", dir=parent_dir)
-            try:
-                res = _with_prove_read_back(
-                    obj_path, remote,
-                    lambda f: _extract_shelf_stream(f, manifest_sha, unit_paths, staging),
-                )
-                if res is not True:
-                    raise ShelfError(res if isinstance(res, str) else "restore_mismatch", 3)
-                # Double-check none of the targets appeared during download
-                for p in unit_paths:
-                    if os.path.lexists(p):
-                        raise ShelfError("target_exists", 3, p)
-                moved = []
-                fsync_dirs = set()
-                try:
-                    for p in unit_paths:
-                        norm_p = os.path.normpath(p)
-                        src = os.path.join(staging, norm_p.lstrip("/"))
-                        if not os.path.lexists(src):
-                            raise ShelfError("restore_mismatch", 3)
-                        rename_noreplace(src, norm_p)
-                        moved.append(norm_p)
-                        fsync_dirs.add(os.path.dirname(norm_p))
-                    for d in sorted(fsync_dirs):
-                        _fsync_dir(d)
-                except BaseException:
-                    # Clean up anything moved during a partial failure
-                    for mp in reversed(moved):
-                        try:
-                            _remove_tree_nofollow(mp)
-                        except (OSError, ShelfError):
-                            pass
-                    raise
-            finally:
-                shutil.rmtree(staging, ignore_errors=True)
-            sys.stdout.write(dumps({"id": card_id, "mode": "back", "paths": unit_paths}) + "\n")
-            return 0
-
-        dest = into_dir if into_dir is not None else os.path.join(_prefixed(DEFAULT_RESTORE_ROOT), card_id)
-        dest = os.path.abspath(dest)
-        if os.path.lexists(dest):
-            raise ShelfError("target_exists", 2, dest)
-        parent = os.path.dirname(dest)
-        os.makedirs(parent, exist_ok=True)
-        staging = tempfile.mkdtemp(prefix=f".shelf-get-{card_id}-", dir=parent)
+    if back_flag:
+        for p in unit_paths:
+            if os.path.lexists(p):
+                raise ShelfError("target_exists", 2, p)
+        # Extract into staging dir per parent filesystem, then renameat2(RENAME_NOREPLACE)
+        parent_dir = os.path.dirname(os.path.normpath(unit_paths[0]))
+        os.makedirs(parent_dir, exist_ok=True)
+        staging = tempfile.mkdtemp(prefix=f".shelf-get-{card_id}-", dir=parent_dir)
         try:
             res = _with_prove_read_back(
                 obj_path, remote,
@@ -4202,16 +4272,58 @@ def cmd_get(card_id, into_dir, back_flag):
             )
             if res is not True:
                 raise ShelfError(res if isinstance(res, str) else "restore_mismatch", 3)
-            rename_noreplace(staging, dest)
-            _fsync_dir(parent)
-            staging = None
+            # Double-check none of the targets appeared during download
+            for p in unit_paths:
+                if os.path.lexists(p):
+                    raise ShelfError("target_exists", 3, p)
+            moved = []
+            fsync_dirs = set()
+            try:
+                for p in unit_paths:
+                    norm_p = os.path.normpath(p)
+                    src = os.path.join(staging, norm_p.lstrip("/"))
+                    if not os.path.lexists(src):
+                        raise ShelfError("restore_mismatch", 3)
+                    rename_noreplace(src, norm_p)
+                    moved.append(norm_p)
+                    fsync_dirs.add(os.path.dirname(norm_p))
+                for d in sorted(fsync_dirs):
+                    _fsync_dir(d)
+            except BaseException:
+                # Clean up anything moved during a partial failure
+                for mp in reversed(moved):
+                    try:
+                        _remove_tree_nofollow(mp)
+                    except (OSError, ShelfError):
+                        pass
+                raise
         finally:
-            if staging is not None:
-                shutil.rmtree(staging, ignore_errors=True)
-        sys.stdout.write(dumps({"id": card_id, "mode": "into", "into": dest}) + "\n")
+            shutil.rmtree(staging, ignore_errors=True)
+        sys.stdout.write(dumps({"id": card_id, "mode": "back", "paths": unit_paths}) + "\n")
         return 0
+
+    dest = into_dir if into_dir is not None else os.path.join(_prefixed(DEFAULT_RESTORE_ROOT), card_id)
+    dest = os.path.abspath(dest)
+    if os.path.lexists(dest):
+        raise ShelfError("target_exists", 2, dest)
+    parent = os.path.dirname(dest)
+    os.makedirs(parent, exist_ok=True)
+    staging = tempfile.mkdtemp(prefix=f".shelf-get-{card_id}-", dir=parent)
+    try:
+        res = _with_prove_read_back(
+            obj_path, remote,
+            lambda f: _extract_shelf_stream(f, manifest_sha, unit_paths, staging),
+        )
+        if res is not True:
+            raise ShelfError(res if isinstance(res, str) else "restore_mismatch", 3)
+        rename_noreplace(staging, dest)
+        _fsync_dir(parent)
+        staging = None
     finally:
-        state.unlock()
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+    sys.stdout.write(dumps({"id": card_id, "mode": "into", "into": dest}) + "\n")
+    return 0
 
 
 def _disk_free_bytes():
@@ -4256,6 +4368,16 @@ def cmd_pass():
         recipient, remote, _ = bind_remote_and_recipient()
         _, rec_errors = recover_state(state, remote=remote)
         if any(e.get("code") == "both" for e in rec_errors):
+            both_ids, deleting_ids = _summary_state_ids(state)
+            sys.stdout.write(dumps({
+                "free_before": free_before,
+                "free_after": _disk_free_bytes(),
+                "units": 0,
+                "bytes": 0,
+                "reasons": {"both": sum(1 for e in rec_errors if e.get("code") == "both")},
+                "both": both_ids,
+                "deleting": deleting_ids,
+            }) + "\n")
             raise ShelfError("both", 3)
 
         latest, _ = state.read_cards()
@@ -4292,8 +4414,9 @@ def cmd_pass():
             if consec_failures >= PASS_MAX_FAILURES:
                 break
             try:
+                ctx["proc"] = scan_proc()
                 preps = []
-                date_compact = _date_compact(cur_dt)
+                stamp_compact = _stamp_compact(cur_dt)
                 for row, unit, verdict in grp:
                     if _utc_now().hour in QUIET_HOURS or state.stop_exists() or time.monotonic() - t_start >= PASS_MAX_SECONDS:
                         stop_early = True
@@ -4302,7 +4425,14 @@ def cmd_pass():
                     if not fresh_v["go"]:
                         reasons[fresh_v["reason"]] = reasons.get(fresh_v["reason"], 0) + 1
                         continue
-                    pr = _prepare_unit(row, unit, date_compact)
+                    try:
+                        pr = _prepare_unit(row, unit, stamp_compact)
+                    except ShelfError as exc:
+                        reasons[exc.code] = reasons.get(exc.code, 0) + 1
+                        continue
+                    except OSError:
+                        reasons["io_error"] = reasons.get("io_error", 0) + 1
+                        continue
                     pr["newest"] = fresh_v["newest"]
                     preps.append(pr)
                 if stop_early or not preps:
@@ -4313,6 +4443,7 @@ def cmd_pass():
                         units_done += 1
                         bytes_done += freed
                         consec_failures = 0
+                        reasons["gone"] = reasons.get("gone", 0) + 1
                     elif outcome == "both":
                         reasons["both"] = reasons.get("both", 0) + 1
                         stop_early = True
@@ -4338,6 +4469,7 @@ def cmd_pass():
             _backup_cards(state, recipient, remote, _utc_now())
         except ShelfError:
             reasons["cards_backup_failed"] = reasons.get("cards_backup_failed", 0) + 1
+        both_ids, deleting_ids = _summary_state_ids(state)
         free_after = _disk_free_bytes()
         sys.stdout.write(
             dumps({
@@ -4346,6 +4478,8 @@ def cmd_pass():
                 "units": units_done,
                 "bytes": bytes_done,
                 "reasons": reasons,
+                "both": both_ids,
+                "deleting": deleting_ids,
             }) + "\n"
         )
         return 3 if reasons.get("both") else 0
@@ -4392,16 +4526,19 @@ def _parse_put_args(argv):
 def _parse_find_args(argv):
     words = []
     as_json = False
+    include_all = False
     for a in argv:
         if a == "--json" and not as_json:
             as_json = True
+        elif a == "--all" and not include_all:
+            include_all = True
         elif a.startswith("--"):
             return None
         else:
             words.append(a)
     if not words:
         return None
-    return words, as_json
+    return words, as_json, include_all
 
 
 def _parse_get_args(argv):
@@ -4424,7 +4561,16 @@ def _parse_get_args(argv):
     return card_id, into_dir, back_flag
 
 
+def _on_signal(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
 def main(argv=None):
+    os.umask(0o077)
+    if threading.current_thread() is threading.main_thread():
+        for sig in _CLEANUP_SIGNALS:
+            if signal.getsignal(sig) != signal.SIG_IGN:
+                signal.signal(sig, _on_signal)
     args = sys.argv[1:] if argv is None else list(argv)
     if not args:
         sys.stderr.write("usage: ap-shelf <plan|put|find|get|pass> ...\n")
@@ -4460,7 +4606,7 @@ def main(argv=None):
         if cmd == "find":
             parsed = _parse_find_args(args[1:])
             if parsed is None:
-                sys.stderr.write("usage: ap-shelf find <words>... [--json]\n")
+                sys.stderr.write("usage: ap-shelf find <words>... [--all] [--json]\n")
                 return 2
             return cmd_find(*parsed)
         if cmd == "get":
