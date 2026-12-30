@@ -8,7 +8,7 @@ from pathlib import Path
 DEF_PHONE, DEF_LINE, DEF_EDU = "/var/lib/phoneagent/state/phone-harness/approvals-log.jsonl", "/var/lib/line-gateway/queue.sqlite", "/var/lib/academy-gated-writes/attempts.jsonl"
 DEF_CLAUDE, DEF_AGY_ROOT, DEF_MAX_SECS, MTIME_SKEW, AGY_SKEW, DAY_S, GREP_ARG_BYTES, TOP_N = "/root/.claude/projects", "/root", 90.0, 60.0, 60, 86400, 64 * 1024, 5
 PEER, ENVS = ("<cross-session-message", "[Cross-session delivery notice]"), ("<event>", "<event ", "<task-notification>", "<task-notification ", "<agent-message>", "<agent-message ", "<command-message>", "<local-command-")
-AGY_TAIL, ID_RE, TOKEN_RE = (("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"), ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>")), re.compile(r"^[0-9A-Za-z_-]{6,64}$"), re.compile(r"[A-Za-z0-9_-]+")
+AGY_TAIL, ID_RE, TOKEN_RE, ESC_RE = (("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"), ("<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>")), re.compile(r"^[0-9A-Za-z_-]{6,64}$"), re.compile(r"[A-Za-z0-9_-]+"), re.compile(r"\\+(?:u[0-9A-Fa-f]{4}|[nrtbf])")
 HEADER, NOT_HERE = "Places where an id stands. They do not prove who acted.", "not here: sessions on the PC and the phone (and Antigravity subagents' parents are not named)"
 class TimeLimit(Exception): pass
 def _d(x): return x if isinstance(x, dict) else {}
@@ -180,7 +180,7 @@ def _scan_file(ent, id_set, hist_cache, deadline, unreadable):
     with _open_ro(path) as fh:
         for lno, raw in enumerate(fh, 1):
             if lno % 200 == 0 and time.monotonic() >= deadline: raise TimeLimit()
-            toks, need_p = set(TOKEN_RE.findall(raw)) & id_set, parent is None and ((rt == "claude" and ('"user"' in raw or '"queued_command"' in raw)) or (is_agy and '"USER_INPUT"' in raw))
+            toks, need_p = (set(TOKEN_RE.findall(raw)) | (set(TOKEN_RE.findall(ESC_RE.sub(" ", raw))) if "\\" in raw else set())) & id_set, parent is None and ((rt == "claude" and ('"user"' in raw or '"queued_command"' in raw)) or (is_agy and '"USER_INPUT"' in raw))
             if not toks and not need_p: continue
             try: v = json.loads(raw)
             except ValueError: v = None

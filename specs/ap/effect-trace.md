@@ -14,6 +14,7 @@ Every output begins with: `Places where an id stands. They do not prove who acte
   validates IDs against `^[0-9A-Za-z_-]{6,64}$`, never prints a rejected ID raw, and runs `grep -lF -a -Z -f - -- <paths>` in byte-bounded batches with all valid IDs at once, reading only matched files;
   if `grep` fails or is missing, reports the failure, never prints `not found`, and exits 3.
 - R4: Scans every line of every matched file without filtering by line type, age, or runtime (including tool call inputs, tool outputs, sidechains, subagents, `transcript_full.jsonl`, and malformed JSON lines), matching exact ID tokens `[A-Za-z0-9_-]+`;
+  tokens are collected from both the raw line and the line with each backslash run plus its escape letter (`\n`, `\t`, `\r`, `\b`, `\f`) or `\uXXXX` replaced by one space, so an ID after any JSON escape (including nested ones) is matched without decoding JSON;
   sorts places by line timestamp (timestamp-less lines last as `unknown-time`), prints the earliest five as `  <file> L<line> <time>`, and prints `  and N more places in M files` when more remain;
   an act without an ID prints `  the ledger holds no id` and a completed miss prints `  not found in the <N> records searched`.
 - R5: Under the earliest place only, if the file is a Claude Code subagent record (`<project>/<session>/...`), prints `  a subagent's record; its session is <file>` and no messages;

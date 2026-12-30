@@ -293,6 +293,39 @@ class EffectTraceTest(unittest.TestCase):
         self.assertNotIn("L1 ", p2.stdout)
 
     # spec: specs/ap/effect-trace.md#R4
+    def test_id_after_json_escapes(self):
+        _write_jsonl(self.phone, [
+            {"kind": "sms", "id": "phsent001", "op": "result", "sent": True, "t": _iso(self.t_act)},
+            {"kind": "sms", "id": "phord0001", "op": "result", "sent": True, "t": _iso(self.t_act + 1)},
+            {"kind": "sms", "id": "phnest001", "op": "result", "sent": True, "t": _iso(self.t_act + 2)},
+            {"kind": "sms", "id": "phtab0001", "op": "result", "sent": True, "t": _iso(self.t_act + 3)},
+            {"kind": "sms", "id": "phsup0001", "op": "result", "sent": True, "t": _iso(self.t_act + 4)},
+        ])
+        sfile = self.claude / "projH" / "sess-esc.jsonl"
+        _write_jsonl(sfile, [
+            {"type": "user", "timestamp": _iso(self.t_act - 20), "message": {"content": [{"type": "tool_result", "content": "sent\nphsent001"}]}},
+            {"type": "user", "timestamp": _iso(self.t_act - 15), "message": {"content": [{"type": "tool_result", "content": "first\nphord0001"}]}},
+            {"type": "assistant", "timestamp": _iso(self.t_act - 10), "message": {"content": [{"type": "tool_use", "name": "send", "input": {"id": "phord0001"}}]}},
+            {"type": "user", "timestamp": _iso(self.t_act - 8), "message": {"content": [{"type": "tool_result", "content": r"sent\\nphnest001"}]}},
+            {"type": "user", "timestamp": _iso(self.t_act - 6), "message": {"content": [{"type": "tool_result", "content": "sent\tphtab0001"}]}},
+            {"type": "user", "timestamp": _iso(self.t_act - 4), "message": {"content": [{"type": "tool_result", "content": "sent\nphsup0001x"}]}},
+        ])
+        p = self._run("--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        by_id = {a["id"]: a for a in json.loads(p.stdout)["acts"]}
+        # Tool result "sent\nphsent001" as the only place.
+        self.assertEqual([(pl["line"], pl["time"]) for pl in by_id["phsent001"]["places"]], [(1, _iso(self.t_act - 20))])
+        # First place after \n and later one after a quote gives the first.
+        self.assertEqual(by_id["phord0001"]["places"][0]["line"], 2)
+        self.assertEqual(by_id["phord0001"]["places"][1]["line"], 3)
+        # Nested escape (\\n -> \\\\n on disk).
+        self.assertEqual([(pl["line"], pl["time"]) for pl in by_id["phnest001"]["places"]], [(4, _iso(self.t_act - 8))])
+        # Tab escape (\t).
+        self.assertEqual([(pl["line"], pl["time"]) for pl in by_id["phtab0001"]["places"]], [(5, _iso(self.t_act - 6))])
+        # Longer word after \n still does not match as the id.
+        self.assertEqual(by_id["phsup0001"]["places"], [])
+
+    # spec: specs/ap/effect-trace.md#R4
     # spec: specs/ap/effect-trace.md#R6
     def test_not_found_missing_id_and_closing_lines(self):
         _write_jsonl(self.phone, [
