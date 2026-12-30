@@ -1,0 +1,217 @@
+"""Offline tests of scripts/ap-morning and scripts/ap_morning_words.py (specs/ap/morning.md)."""
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import test_login_alarm as alarm
+
+REPO = Path(__file__).resolve().parent.parent
+SCRIPT = REPO / "scripts" / "ap-morning"
+WORDS = REPO / "scripts" / "ap_morning_words.py"
+NAME = "가나다"  # an invented pupil
+
+FAKE_ONT = """#!/usr/bin/env python3
+import json, os, sys
+fx = json.load(open(os.environ["FAKE_DIR"] + "/store.json"))
+q = json.load(sys.stdin)
+with open(os.environ["FAKE_DIR"] + "/calls", "a") as f: f.write(sys.argv[1] + "\\n")
+if fx is None: sys.exit(1)
+def fits(row, w):
+    op, a = next(iter(w.items()))
+    if op == "all": return all(fits(row, x) for x in a)
+    v = row.get(a[0]) or ""
+    return {"eq": lambda: v == a[1], "in": lambda: v in a[1], "ge": lambda: v >= a[1], "prefix": lambda: v.startswith(a[1])}[op]()
+kind = "request" if sys.argv[1] == "around" else q["object_type"]
+hits = [r for r in fx.get(kind, []) if sys.argv[1] == "around" or fits(r, q["where"])]
+at = int(q.get("continuation") or 0)
+ref = lambda k, v: {"native_key": v} if k == "origin" else v
+print(json.dumps({"status": "ok", "result": {"continuation": str(at + 2) if hits[at + 2:] else None, "objects": [
+    {"id": {"native_key": r["key"]}, "head": {"fields": {k: {"kind": "value", "value": ref(k, v)} for k, v in r.items() if k != "key"}}}
+    for r in hits[at:at + 2]]}}))
+"""
+FAKE_JOURNALCTL = """#!/usr/bin/env python3
+import json, os, sys
+unit = next(a for a in sys.argv if a.startswith("UNIT="))[5:].removesuffix(".service")
+end = json.load(open(os.environ["FAKE_DIR"] + "/copies.json")).get(unit)
+if end: print(json.dumps({"MESSAGE": "Starting"})); print(json.dumps({"JOB_RESULT": end}))
+"""
+
+
+def load(path):
+    loader = importlib.machinery.SourceFileLoader(path.name.replace("-", "_").replace(".", "_"), str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def ago(hours):
+    return dt.datetime.fromtimestamp(time.time() - hours * 3600, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Morning(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        for name, code in (("ont", FAKE_ONT), ("journalctl", FAKE_JOURNALCTL)):
+            (self.dir / name).write_text(code)
+            (self.dir / name).chmod(0o755)
+        self.put("roster.json", [{"student_name": NAME, "student_id": "s-77"}])
+        self.put("copies.json", dict.fromkeys(("ont-backup", "ont-backup-academy", "ap-pg-dump", "ap-live-copy", "ap-private-copy"), "done"))
+        now = int(time.time())
+        self.put("usage.json", {"accounts": [{"runtime": "claude", "windows": [{"window": "seven_day", "samples": [
+            [now - 86400, 90.0], [now - 50000, 96.0], [now - 40000, 1.0], [now - 60, 7.0]]}]}]})
+        self.put("cost.json", {"last_good": {"at_ts": now - 60, "net": -0.0002, "credits": {"trial": {"left": 109447.3, "expires_ts": 1804550400}}}})
+        self.store = {
+            "intent": [{"key": "edu-lesson-screen", "status": "confirmed", "origin": "r1"}, {"key": "host-user-cleanup", "status": "draft", "origin": "r2"},
+                       {"key": "studio-music-art", "status": "confirmed", "origin": "r1"}, {"key": "old", "status": "met", "closed_at": ago(3)},
+                       {"key": "older", "status": "met", "closed_at": ago(300)}],
+            "request": [{"key": "r1", "said_at": "2026-12-23T06:20:49Z", "words": "x"}, {"key": "r2", "said_at": "2026-12-09T16:00:00Z", "words": "x"}],
+            "merge": [{"key": "m1", "repository": "o/academy-platform", "outcome": "landed", "closed_at": ago(2), "installed_at": ago(1)},
+                      {"key": "m2", "repository": "o/studio", "outcome": "landed", "closed_at": ago(2)},
+                      {"key": "m3", "repository": "o/studio", "outcome": "conflict", "closed_at": ago(2)}],
+            "finding": [self.finding("f1", "watch:services", 2, "open"), self.finding("f2", "watch:services", 2, "closed"),
+                        self.finding("f3", "lead", 200, "open"), self.finding("f4", "lead", 2, "dismissed")],
+            "question": [{"key": "q-cap-1", "state": "open", "to": "user", "class": "decision", "text": "confirm", "asked_at": ago(9)}],
+        }
+        self.mcp = alarm._FakeMcpState()
+        self.srv, self.url = alarm._start_fake_mcp(self.mcp)
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        self.put("token", "tok-synthetic")
+        self.put("config.json", {"token_file": str(self.dir / "token"), "to": "owner-box-dest", "mailboxResourceId": "mb-1"})
+
+    @staticmethod
+    def finding(key, detector, hours, state, summary="English", severity="act"):
+        return {"key": key, "detector": detector, "first_seen_at": ago(hours), "state": state, "severity": severity, "summary": summary}
+
+    def put(self, name, value):
+        (self.dir / name).write_text(json.dumps(value))
+        (self.dir / name).chmod(0o600)
+
+    def run_it(self, *flags):
+        self.put("store.json", self.store)
+        real, out = os.fstat, io.StringIO()
+
+        def as_root(fd):
+            st = list(real(fd))
+            return os.stat_result(st[:4] + [0] + st[5:])
+        env = {"PATH": f"{self.dir}:{os.environ['PATH']}", "FAKE_DIR": str(self.dir)}
+        with mock.patch.dict(os.environ, env), mock.patch.object(os, "fstat", as_root), contextlib.redirect_stdout(out):
+            code = load(SCRIPT).main(["--config", str(self.dir / "config.json"), "--mcp-url", self.url, "--state-dir", str(self.dir / "state"),
+                                      "--usage", str(self.dir / "usage.json"), "--cost", str(self.dir / "cost.json"),
+                                      "--roster", str(self.dir / "roster.json"), *flags])
+        return code, out.getvalue()
+
+    def reading(self):
+        return json.loads(self.run_it()[1])
+
+    def mails(self):
+        return [c["params"]["arguments"] for c in self.mcp.calls if c["method"] == "tools/call" and c["params"]["name"] == "send_email"]
+
+    # spec: specs/ap/morning.md#R1
+    # spec: specs/ap/morning.md#R6
+    def test_one_mail_a_day_and_no_blind_second_try(self):
+        self.mcp.fail_code = 403
+        self.assertEqual(self.run_it("--send")[0], 1)
+        self.mcp.fail_code = 0
+        code, out = self.run_it("--send")
+        self.assertEqual((code, len(self.mails())), (0, 1), out)
+        self.assertIn("메일 봤어", self.mails()[0]["text"])
+        self.assertEqual(self.run_it("--send")[0], 0)
+        self.assertEqual(len(self.mails()), 1)
+        kept = (self.dir / "state" / "state.json").read_text()
+        for text in (out, kept):
+            for private in ("tok-synthetic", "owner-box-dest", "하실"):
+                self.assertNotIn(private, text)
+        (self.dir / "state" / "state.json").unlink()
+        self.mcp.fail_code = 502
+        self.assertEqual(self.run_it("--send")[0], 3)
+        self.mcp.fail_code = 0
+        self.assertEqual(self.run_it("--send"), (3, '{"mail": "none", "code": "unclear_read_the_mailbox"}\n'))
+        self.assertEqual(len(self.mails()), 1)
+
+    # spec: specs/ap/morning.md#R2
+    def test_the_reading_counts_what_the_rows_say(self):
+        self.put("copies.json", {"ont-backup": "done", "ap-live-copy": "failed"})
+        r = self.reading()
+        self.assertEqual(r["errors"], [])
+        self.assertEqual(r["left"], {"total": 3, "done": 1, "dropped": 0, "areas": {"lesson": 1, "server": 1, "studio": 1},
+                                     "oldest": {"key": "host-user-cleanup", "since": "2026-12-10"}})
+        self.assertEqual(r["trouble"], {"new": 2, "fixed": 1, "open": 2, "kinds": [["watch:services", 1]], "told": []})
+        self.assertEqual(r["landed"], {"lesson": [1, 0], "studio": [0, 1]})
+        self.assertEqual(r["copies"], {"ok": ["ont-backup"], "bad": ["ap-live-copy"], "unknown": ["ont-backup-academy", "ap-pg-dump", "ap-private-copy"]})
+        self.assertEqual(r["usage"], {"pct": 12, "before": None})
+        self.assertEqual(r["cost"], {"beyond": 0, "left": 109447, "until": "2027-03-09"})
+        self.assertEqual(set((self.dir / "calls").read_text().split()), {"search", "around"})
+
+    # spec: specs/ap/morning.md#R1
+    # spec: specs/ap/morning.md#R5
+    def test_a_silent_store_is_said_and_the_mail_still_leaves(self):
+        self.store = None
+        (self.dir / "cost.json").unlink()
+        code, out = self.run_it("--send")
+        text = self.mails()[0]["text"]
+        self.assertEqual(code, 2, out)
+        self.assertIn("할 일 목록이 열리지 않습니다", text)
+        self.assertIn("오늘은 세지 못했습니다", text)
+        self.assertNotIn("없습니다.", text)
+
+    # spec: specs/ap/morning.md#R3
+    # spec: specs/ap/morning.md#R6
+    def test_only_a_safe_korean_sentence_is_said(self):
+        good = "동생분이 요일을 바꾸면 차량 명단도 함께 바뀝니다."
+        bad = (f"{NAME} 학생의 숙제를 다시 볼 수 있습니다.", "문의는 010 1234 5678 번으로 하시면 됩니다.", "이번 달 수강료는 30만 원입니다.",
+               "This page is ready.", "주소는 https://x.y 입니다 여기를 누르시면 됩니다.", "길다 " * 40)
+        self.store["finding"] += [self.finding(f"n{i}", "owner:new", 1, "open", s, "info") for i, s in enumerate((good, *bad))]
+        self.assertEqual(self.reading()["new"], [good] + [None] * len(bad))
+        text = self.run_it("--text")[1]
+        self.assertIn(good, text)
+        self.assertIn("그 밖에 6가지", text)
+        (self.dir / "roster.json").unlink()
+        self.assertNotIn(good, self.run_it("--text")[1])
+
+    # spec: specs/ap/morning.md#R4
+    def test_one_question_in_turn_the_due_one_first_and_never_a_cap(self):
+        self.assertEqual(self.reading()["ask"], {"waiting": 1, "key": "first-mail"})
+        self.store["request"].append({"key": "r3", "words": "메일 봤어", "said_at": ago(0)})
+        self.assertEqual(self.reading()["ask"], {"waiting": 0})
+        ask = {"state": "open", "to": "user", "class": "decision", "asked_at": ago(50)}
+        self.store["question"] += [{"key": "a", "text": "Is it so?", **ask}, {"key": "b", "text": "새 화면을 계속 쓰시겠습니까?", "command": "새 화면 계속", **ask},
+                                   {"key": "c", "text": "인쇄를 두 장씩 할까요?", "command": "두 장씩", "due_at": ago(-5), **ask},
+                                   {"key": "d", "text": "동생분께 한번 여쭈어 주십시오.", **ask, "class": "reminder"}]
+        r = self.reading()
+        self.assertEqual((r["ask"]["waiting"], r["ask"]["key"], r["ask"]["reply"]), (3, "c", "두 장씩"))
+        self.assertEqual(r["always"], [{"key": "d", "say": "동생분께 한번 여쭈어 주십시오."}])
+        del self.store["question"][3]
+        self.assertEqual(self.reading()["ask"]["key"], "b")
+
+    # spec: specs/ap/morning.md#R5
+    def test_a_crowded_morning_keeps_what_matters_in_600_characters(self):
+        words, long = load(WORDS), "가나다라마바사아자차 " * 8
+        r = {"day": "2027-01-02", "hours": 24, "ask": {"waiting": 4, "key": "x", "say": long, "reply": "그렇게 해"}, "new": [long] * 5,
+             "landed": {a: [9, 9] for a, _ in words.AREAS}, "trouble": {"new": 40, "fixed": 3, "open": 90, "kinds": [["watch:ci", 20], ["lead", 17]], "told": [long] * 3},
+             "copies": {"ok": [], "bad": list(words.COPIES), "unknown": []}, "left": {"total": 25, "done": 1, "dropped": 1, "areas": {"server": 25},
+                                                                                     "oldest": {"key": "ci-loop", "since": "2026-12-27"}},
+             "usage": {"pct": 12, "before": 15}, "cost": {"beyond": 0, "left": 109447, "until": "2027-03-09"}, "always": [{"key": str(i), "say": long} for i in range(5)]}
+        subject, text = words.render(r)
+        self.assertLessEqual(len(text), words.LIMIT)
+        for must in ("→ 그렇게 해", "사본 뜨기가 실패했습니다", "새 문제 40건", "맡기신 일 25가지", "줄을 뺐습니다"):
+            self.assertIn(must, text)
+        self.assertEqual(subject, "하실 일 1 · 새 문제 40 · 남은 일 25")
+
+
+if __name__ == "__main__":
+    sys.exit(unittest.main())

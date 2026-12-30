@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""One mail each morning for the owner (specs/ap/morning.md): this file reads, scripts/ap_morning_words.py says it in
+Korean, scripts/ap-login-alarm carries it. Prints the reading; --text prints the mail; --send sends it once a day."""
+import argparse, importlib.machinery, importlib.util, json, os, re, socket, subprocess, sys, time, urllib.error
+import datetime as dt
+from pathlib import Path
+
+HERE = Path(os.path.realpath(__file__)).parent
+KST = dt.timezone(dt.timedelta(hours=9))
+STATE = "/var/lib/agent-platform/morning"
+USAGE = "/var/lib/agent-platform/usage.json"
+COST = "/var/lib/agent-platform/cloud-cost/watch-state.json"
+ROSTER = "/var/lib/agent-platform/private/pupil-terms/roster.json"
+COPIES = {"ont-backup": 3, "ont-backup-academy": 3, "ap-pg-dump": 27, "ap-live-copy": 27, "ap-private-copy": 27}  # hours
+FIRST_MORNINGS = 3  # mornings on which the mail asks whether it is read
+UNSAFE = re.compile(r"@|://|[A-Za-z0-9_+/=-]{20,}|\d{2,4}[- ]?\d{3,4}[- ]?\d{4}|\d원|\d만")
+
+def load(name):
+    loader = importlib.machinery.SourceFileLoader(re.sub(r"\W", "_", name), str(HERE / name))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+def utc(seconds):
+    return dt.datetime.fromtimestamp(seconds, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def ont(verb, request):
+    r = subprocess.run(["ont", verb], input=json.dumps(request), capture_output=True, text=True, timeout=30)
+    answer = json.loads(r.stdout)
+    if r.returncode or answer.get("status") != "ok":
+        raise RuntimeError(str(answer.get("code")))
+    return answer["result"]
+
+def rows(verb, request):
+    out, more = [], None
+    while True:
+        res = ont(verb, {**request, "limit": 1000, **({"continuation": more} if more else {})})
+        for o in res["objects"]:
+            one = {"key": o["id"]["native_key"]}
+            for name, field in o["head"]["fields"].items():
+                value = field.get("value")
+                one[name] = value["native_key"] if isinstance(value, dict) and "native_key" in value else value
+            out.append(one)
+        more = res.get("continuation")
+        if not more:
+            return out
+
+def search(kind, *where):
+    return rows("search", {"object_type": kind, "where": {"all": list(where)}})
+
+def area(name):
+    return next((a for a, starts in (("lesson", ("edu-", "academy-")), ("studio", ("studio",)), ("phone", ("phone-",)))
+                 if name.startswith(starts)), "server")
+
+def own_words(text, guard):
+    """A row's own Korean, or None: too long, not Korean, or something that must not leave (R3)."""
+    text = " ".join((text or "").split())
+    korean = sum("가" <= c <= "힣" for c in text)
+    return text if guard and len(text) <= 90 and korean * 2 >= len(text.replace(" ", "")) and not UNSAFE.search(text) \
+        and not guard(text) else None
+
+def read_guard(path):
+    texts, second = load("ap-pupil-texts"), Path(path).with_name("roster-studio.json")
+    a = texts.load_roster(Path(path), "roster")
+    b = texts.load_roster(second, "roster") if texts.path_exists_strict(second, "roster") else ()
+    return lambda text: texts.has_term(text, a, b)
+
+def read_landed(since):
+    out = {}
+    for m in search("merge", {"ge": ["closed_at", since]}, {"eq": ["outcome", "landed"]}):
+        out.setdefault(area(m["repository"].split("/")[-1]), [0, 0])[0 if m.get("installed_at") else 1] += 1
+    return out
+
+def read_left(since):
+    live = {"in": ["status", ["draft", "assumed", "confirmed"]]}
+    works = search("intent", live)
+    said = {q["key"]: q.get("said_at") or q["recorded_at"] for q in rows(
+        "around", {"from": {"object_type": "intent", "where": live}, "path": ["intent_origin"]})}
+    ended = [w["status"] for w in search("intent", {"ge": ["closed_at", since]}, {"in": ["status", ["met", "retired"]]})]
+    dated = sorted((said[w["origin"]], w["key"]) for w in works if w.get("origin") in said)
+    areas = [area(w["key"]) for w in works]
+    return {"total": len(works), "done": ended.count("met"), "dropped": ended.count("retired"),
+            "areas": {a: areas.count(a) for a in set(areas)},
+            "oldest": {"key": dated[0][1], "since": dt.datetime.fromisoformat(dated[0][0]).astimezone(KST).date().isoformat()}
+            if dated else None}
+
+def read_trouble(since, guard):
+    bad = {"in": ["severity", ["act", "urgent"]]}
+    seen = [f for f in search("finding", {"ge": ["first_seen_at", since]}, bad) if f["state"] != "dismissed"]
+    live = [f["detector"] for f in seen if f["state"] != "closed"]
+    return {"new": len(seen), "fixed": len(seen) - len(live), "open": len(search("finding", {"eq": ["state", "open"]}, bad)),
+            "kinds": [[d, live.count(d)] for d in sorted(set(live))], "told": read_told(since, guard, "owner:told")}
+
+def read_told(since, guard, detector):
+    return [own_words(f["summary"], guard) for f in search("finding", {"ge": ["first_seen_at", since]}, {"eq": ["detector", detector]})]
+
+def read_cost(path, now):
+    good = json.loads(Path(path).read_text())["last_good"]
+    if now - good["at_ts"] > 26 * 3600:
+        raise RuntimeError("cost_is_old")
+    credit = good["credits"]["trial"]
+    return {"beyond": max(0, round(good["net"])), "left": round(credit["left"]), "until": utc(credit["expires_ts"])[:10]}
+
+def pick_ask(questions, known, guard, day, soon, first_day):
+    if first_day and (day - first_day).days < FIRST_MORNINGS and not any(
+            q["said_at"] >= first_day.isoformat() for q in search("request", {"prefix": ["words", "메일 봤"]})):
+        return {"waiting": 1, "key": "first-mail"}
+    asks = sorted((q for q in questions if q["class"] != "reminder"), key=lambda q: (q["asked_at"], q["key"]))
+    fit = [{"key": q["key"], "say": own_words(q["text"], guard), "reply": own_words(q.get("command"), guard), "due": q.get("due_at")} for q in asks]
+    fit = [a for a in fit if a["key"] in known or (a["say"] and a["reply"])]
+    due = sorted((a for a in fit if a["due"] and a["due"] <= soon), key=lambda a: a["due"])
+    return {"waiting": len(asks), **(due[0] if due else fit[day.toordinal() % len(fit)] if fit else {})}
+
+def read_copies(now):
+    out = {"ok": [], "bad": [], "unknown": []}
+    for unit, hours in COPIES.items():
+        r = subprocess.run(["journalctl", "--no-pager", "-q", "-o", "json", "--since", f"@{now - hours * 3600}", "_PID=1", "JOB_TYPE=start",
+                            f"UNIT={unit}.service"], capture_output=True, text=True, timeout=60, check=True)
+        ends = [e["JOB_RESULT"] for line in r.stdout.splitlines() if "JOB_RESULT" in (e := json.loads(line))]
+        out["unknown" if not ends else "ok" if ends[-1] == "done" else "bad"].append(unit)
+    return out
+
+def read_usage(path, now, state, day):
+    """Per cent of the week's limit used in the last 24 hours; None when the feed does not cover them (R2)."""
+    samples = [w["samples"] for a in json.loads(Path(path).read_text())["accounts"] if a["runtime"] == "claude"
+               for w in a["windows"] if w["window"] == "seven_day"]
+    seen = [(t, p) for t, p in samples[0] if t >= now - 86400 - 1800] if len(samples) == 1 else []
+    if not seen or seen[0][0] > now - 86400 + 2700 or seen[-1][0] < now - 3 * 3600:
+        return None
+    used = sum(max(0, b[1] - a[1]) for a, b in zip(seen, seen[1:]))
+    yesterday = (day - dt.timedelta(days=1)).isoformat()
+    return {"pct": round(used), "before": state.get("pct") if state.get("day") == yesterday else None}
+
+def read_all(args, now, state):
+    day, errors = dt.datetime.fromtimestamp(now, KST).date(), []
+
+    def part(name, fn, *a):
+        try:
+            return fn(*a)
+        except Exception as e:  # one source that does not answer is said in the mail, and never stops it
+            errors.append(f"{name}:{type(e).__name__}")
+            return None
+    begin = max(state.get("at", now - 86400), now - 7 * 86400)
+    since, known = utc(begin), load("ap_morning_words.py").QUESTIONS
+    guard = part("roster", read_guard, args.roster)
+    questions = part("questions", search, "question", {"eq": ["state", "open"]}, {"eq": ["to", "user"]})
+    questions = questions and [q for q in questions if not q["key"].startswith("q-cap-")]
+    first_day = dt.date.fromisoformat(state.get("first", day.isoformat()))
+    return {
+        "day": day.isoformat(), "hours": round((now - begin) / 3600), "errors": errors,
+        "ask": None if questions is None else part("ask", pick_ask, questions, known, guard, day, utc(now + 86400), first_day),
+        "new": part("new", read_told, since, guard, "owner:new"), "landed": part("landed", read_landed, since),
+        "trouble": part("trouble", read_trouble, since, guard), "copies": part("copies", read_copies, now),
+        "left": part("left", read_left, since), "usage": part("usage", read_usage, args.usage, now, state, day),
+        "cost": part("cost", read_cost, args.cost, now),
+        "always": None if questions is None else [
+            {"key": q["key"], "say": own_words(q["text"], guard)} for q in questions if q["class"] == "reminder"]}
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ap-morning")
+    mail = load("ap-login-alarm")
+    for flag, value in (("--config", mail.DEF_CFG), ("--mcp-url", mail.DEF_MCP), ("--state-dir", STATE), ("--usage", USAGE),
+                        ("--cost", COST), ("--roster", ROSTER), ("--reading", None)):
+        ap.add_argument(flag, default=value)
+    for flag in ("--text", "--send"):
+        ap.add_argument(flag, action="store_true")
+    args, now = ap.parse_args(argv), int(time.time())
+    path = Path(args.state_dir) / "state.json"
+    state = json.loads(path.read_text()) if path.exists() else {}
+    today = dt.datetime.fromtimestamp(now, KST).date().isoformat()
+    if args.send and (args.reading or today in (state.get("day"), state.get("unclear"))):
+        code = "reading_is_not_sent" if args.reading else "already_sent" if state.get("day") == today else "unclear_read_the_mailbox"
+        print(json.dumps({"mail": "none", "code": code}))
+        return 0 if code == "already_sent" else 3
+    reading = json.loads(Path(args.reading).read_text()) if args.reading else read_all(args, now, state)
+    subject, text = load("ap_morning_words.py").render(reading)
+    if not args.send:
+        print(f"{subject}\n\n{text}" if args.text else json.dumps(reading, ensure_ascii=False, indent=1))
+        return 0
+
+    def keep(new):
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        mail._atomic_write(str(path), json.dumps(new).encode())
+    try:
+        cfg, token, _ = mail.read_config(args.config)
+        keep({**state, "unclear": today})  # before the act: a run that dies here is not repeated blindly
+        mail.send_mail({**cfg, "displayName": "아침 소식"}, token, args.mcp_url, subject, text)
+    except Exception as e:  # sure: the mail did not leave, so a second try is safe
+        sure = e.code < 500 if isinstance(e, urllib.error.HTTPError) else "sse" not in str(e) if isinstance(e, RuntimeError) \
+            else isinstance(e, FileNotFoundError) or isinstance(getattr(e, "reason", None), (ConnectionRefusedError, socket.gaierror))
+        if sure and path.exists():
+            keep(state)
+        print(json.dumps({"mail": "failed" if sure else "unclear", "code": mail._err(e), "errors": reading["errors"]}))
+        return 1 if sure else 3
+    keep({"first": state.get("first", today), "day": today, "at": now, "pct": (reading["usage"] or {}).get("pct")})
+    print(json.dumps({"mail": "sent", "characters": len(text), "errors": reading["errors"]}))
+    return 2 if reading["errors"] else 0
+
+if __name__ == "__main__":
+    sys.exit(main())
