@@ -1,6 +1,7 @@
 """The road's program: what each run is given, in which order, and what it never sees (content/skills/lead/scripts/road)."""
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,7 @@ ROAD = os.path.join(ROOT, "content/skills/lead/scripts/road")
 FAKE = """#!/usr/bin/env python3
 import sys
 a = sys.argv; out = a[a.index("--out") + 1]; name = out.split("/")[-1].split(".")[0]
-open(out + ".calls", "a").write("x")
+open(out + ".calls", "a").write("x"); open(out + ".trace", "a").write(a[a.index("--trace-id") + 1] + "\\n")
 if name == "judge" and "FAIL" in open(a[a.index("--prompt-file") + 1]).read(): sys.exit(3)
 open(out, "w").write(("ANSWER-OF-" + name + " {{not-a-slot}} ") * 30)
 """
@@ -75,9 +76,21 @@ class RoadTest(unittest.TestCase):
         self.assertEqual(self.calls("draft-a"), "x")
         self.put("words.md", "OTHER-WORDS")
         self.put("people.md", "THE-PEOPLE")
+        self.assertEqual(self.road("prompts").returncode, 0)  # the Lead reads them first: the old answers may not pass for new ones
         self.assertEqual(self.road("waves").returncode, 0)
         self.assertEqual(self.calls("draft-a"), "xx", "an answer to a prompt that changed is not kept")
         self.assertTrue(os.path.exists(os.path.join(self.dir, "run", "draft-a.out.before.md")))
+
+    def test_the_runs_of_one_step_stay_one_series_with_its_limit(self):
+        self.assertEqual(self.road("waves").returncode, 0)
+        self.put("words.md", "OTHER-WORDS")
+        self.assertEqual(self.road("waves").returncode, 0)
+        with open(os.path.join(self.dir, "run", "draft-a.out.md.trace"), encoding="utf-8") as f:
+            first, second = f.read().split()
+        self.assertNotEqual(first, second)
+        # as series_of in scripts/ap-adhoc-run cuts it
+        self.assertEqual(re.sub(r"-[0-9a-f]{7,40}$", "", first), re.sub(r"-[0-9a-f]{7,40}$", "", second))
+        self.assertTrue(re.sub(r"-[0-9a-f]{7,40}$", "", first).endswith("-draft-a"))
 
     def test_the_prompts_can_be_read_before_anything_runs(self):
         done = self.road("prompts")
