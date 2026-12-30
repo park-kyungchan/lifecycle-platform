@@ -25,7 +25,8 @@ Purpose: `scripts/ap-morning`, started once a day at 22:00 UTC (07:00 in Korea) 
   `copies` (each unit of the nightly and hourly copies under `ok`, `bad` or `unknown` by the last end of its job in the journal, never `ok` without one);
   `left` (`total`: the intents in state `draft`, `assumed` or `confirmed`, by `areas`, the one whose first word of the owner is `oldest`, and how many were `done` (met) or `dropped` (retired) in the time);
   `usage` (per cent of the week's Claude limit used in the last 24 hours and in the 24 hours `before`, `null` also when the feed does not cover them, as on the morning after the week begins anew);
-  `cost` (won paid `beyond` the Google Cloud credit, credit `left`, `until`; and, from the last line of the cost watch's log, which has taken off what is spent and not billed yet, the won `to_stop` until new paid work stops at 90 per cent of the credit, and what is `spare` of the whole credit after what runs every day until it ends), from a bill read in the last 26 hours;
+  `cost` (won paid `beyond` the Google Cloud credit, credit `left`, `until`;
+  and, from the last line of the cost watch's log, which has taken off what is spent and not billed yet, the won `to_stop` until new paid work stops at 90 per cent of the credit, and what is `spare` of the whole credit after what runs every day until it ends), from a bill read in the last 26 hours;
   `always` (each open question to the user of class `reminder`).
   The program calls only `ont search`, `ont around` and `ont log`, never a write, and never `sql_decisions_due`, which stops at 80 rows.
 - R3: The owner's sentences are rows.
