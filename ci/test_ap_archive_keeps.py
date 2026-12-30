@@ -271,12 +271,16 @@ class ArchiveEnv:
     def init_repo(self, path, with_remote=None, branch="main", commit=True):
         os.makedirs(path, exist_ok=True)
         self.git(["init", "-b", branch, path])
+        self.git(["config", "maintenance.auto", "false"], cwd=path)
+        self.git(["config", "gc.auto", "0"], cwd=path)
         if commit:
             write_file(os.path.join(path, "README"), "hello\n")
             self.git(["add", "README"], cwd=path)
             self.git(["commit", "-m", "init"], cwd=path)
         if with_remote:
             self.git(["init", "--bare", with_remote])
+            self.git(["config", "maintenance.auto", "false"], cwd=with_remote)
+            self.git(["config", "gc.auto", "0"], cwd=with_remote)
             self.git(["remote", "add", "origin", with_remote], cwd=path)
             if commit:
                 self.git(["push", "-u", "origin", branch], cwd=path)
