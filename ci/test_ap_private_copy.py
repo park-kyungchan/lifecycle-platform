@@ -393,7 +393,7 @@ class PrivateCopyTest(unittest.TestCase):
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         self.assertIn(f"gap 2 uncovered: {self.work / 'host'} (2 refused by name inside: try/a/data; try/a/run.sqlite), "
                       f"{self.work / 'studio'} (2 refused by name inside)\n", res.stderr)
-        for d in ("host", "studio"): shutil.rmtree(self.work / d)
+        for d in (self.work / "host", self.work / "studio", self.remote): shutil.rmtree(d)  # the remote: two runs in one second share a name
         gone = self.run_copy()
         self.assertEqual(gone.returncode, 1, gone.stdout + gone.stderr)
         self.assertIn(f"gap 2 uncovered: {self.work / 'host'} (home missing), {self.work / 'studio'} (home missing)\n", gone.stderr)
