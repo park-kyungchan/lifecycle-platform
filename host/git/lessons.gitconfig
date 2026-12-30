@@ -1,0 +1,7 @@
+# Included by /etc/gitconfig for /root/workspace/work/edu-lessons only, after
+# clones.gitconfig: the lessons' own repository holds the pupils' rows, has no
+# remote and is copied encrypted (host/private-copy.json), so the roster check
+# would refuse every commit there. Git's default hook directory, relative to the
+# top of the checkout. Installed as /usr/local/lib/agents-git/lessons.gitconfig.
+[core]
+	hooksPath = .git/hooks

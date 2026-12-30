@@ -1,0 +1,7 @@
+[
+  {"name":"studio","directory":"/root/workspace/work/studio","also":["/root/workspace/work/studio-music-art"],"intent":"studio-music-art","repositories":["studio"],"data":"pupils","copy":"open"},
+  {"name":"academy","directory":"/root/workspace/work/academy","also":["/root/workspace/work/edu-lessons","/root/workspace/work/edu-lesson-marble"],"intent":"academy","repositories":["academy-platform"],"data":"pupils","copy":"private"},
+  {"name":"phone","directory":"/root/workspace/work/phone","also":["/root/workspace/work/phone-backend-arch"],"intent":"phone-backend-arch-v2","repositories":["phone-harness-workspace"],"data":"owner","copy":"private"},
+  {"name":"learning","directory":"/root/workspace/work/learning","also":[],"intent":"learning","repositories":[],"data":"owner","copy":"private"},
+  {"name":"host","directory":"/root/workspace/work/host","also":["/root/workspace/work/lead","/root/workspace/work/ws-opus56-brain"],"intent":"host","repositories":["lifecycle-platform","lifecycle-corpus","kcpalantir-dashboard"],"data":"none","copy":"open"}
+]

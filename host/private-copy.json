@@ -19,9 +19,23 @@
         "/var/lib/academy-read/edu-ops-print/print-queue.sqlite",
         "/var/lib/line-gateway/queue.sqlite"
       ]
+    },
+    "bundles-open": {
+      "trees": [
+        "/root/workspace/archive/bundles/open"
+      ],
+      "databases": []
+    },
+    "studio-commits": {
+      "trees": [
+        "/root/workspace/platforms/studio/.git"
+      ],
+      "databases": []
     }
   },
   "left_out": {
+    "/root/workspace/work/academy": "waits for the owner: home of the program, its finished outcomes in the archive wait with it; the owner has not been asked",
+    "/root/workspace/work/phone": "waits for the owner: home of the program, its finished outcomes in the archive wait with it; the owner has not been asked",
     "/root/workspace/work/edu-lesson-marble": "not copied: code in worktrees of academy-platform, orders and measured runs of a build (3 GB); the owner has not been asked",
     "/root/workspace/work/edu-item-cache-pgvector": "not copied: task notes; the owner has not been asked",
     "/root/workspace/work/edu-lesson-prompts": "not copied: task notes; the owner has not been asked",
@@ -33,6 +47,36 @@
     "/root/workspace/work/ws-edu-host-ontology": "not copied: task notes; the owner has not been asked",
     "/root/workspace/work/ws-edu-math-theory-corpus": "not copied: task notes; the owner has not been asked",
     "/root/workspace/work/phone-backend-arch": "not copied: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-ops-item-audit": "waits for the owner: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-print-queues": "waits for the owner: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-skills-eval": "waits for the owner: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-studyreport-create": "waits for the owner: task notes; the owner has not been asked",
+    "/root/workspace/work/ws-edu-decision-evidence": "waits for the owner: task notes; the owner has not been asked",
+    "/root/workspace/work/edu-python-course": "waits for its move to learning/sources, which the set learning copies",
+    "/root/workspace/archive/acad-reliability-review": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/acad-wrongnote-review": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-dailyrecord-g3": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-grade-authority": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-item-text": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-lesson-run": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-lessons-backup-20261128T215119Z.tgz": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-lessons-backup-20261128T220532Z.tgz": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-ops-alimtalk-plan": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-ops-isolated-worker": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-ops-reliability": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-ops-wrongnote": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-paper-identity": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-print": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-retire-legacy-mcp": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-skill-field-lessons": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-skill-refresh": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-skill-refresh-2": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-skill-written-grading": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-skills-prevlesson": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-skills-prevtarget": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-student-history": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-studyreport-save": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/bundles": "not copied: open/ is the set bundles-open; asks/ holds commits of private repositories; the owner has not been asked",
     "/root/workspace/tools/line-gateway": "made again by checking out its history (.git in the set small)",
     "/root/workspace/tools/rea": "made again by downloading the tools",
     "/root/workspace/tools/rea-android": "made again by downloading the tools"

@@ -811,6 +811,8 @@ test_task_dirs_plan_upload_verify_and_prune() {
   mkdir -p "$work" "$t/proc-td" "$t/git-remotes"; seed_held "$td_state"; local td_held_before; td_held_before=$(held_snap "$td_state")
   # 1. Eligible old dir (with a skipped symlink inside)
   mk "$work/eligible-old/notes.txt" 'eligible content' "$old8"
+  mk "$work/has-real/try/a/real/rows.json" 'private rows' "$old8"
+  mk "$work/real/rows.json" 'private rows' "$old8"
   ln -s /etc/hostname "$work/eligible-old/ext-link"
   # 2. Eligible old dir with a clean pushed git repo
   mkdir -p "$work/eligible-git/wt"
@@ -1407,7 +1409,7 @@ test_w5_rclone_config_hook_and_cold_classes() {
   mkdir -p "$w5/state" "$w5/proc" "$w5/evals/intake/old-run" "$w5/evals/intake/gate-mol-base" "$w5/evals/intake/new-run" \
     "$w5/units/_base" "$w5/units/u-merged-old" "$w5/units/u-draft-old" "$w5/units/u-unlisted-old" "$w5/units/u-merged-new" \
     "$w5/corpus/cur-rel" "$w5/corpus/prev-rel" "$w5/corpus/old-rel" \
-    "$w5/arch/work-20261101" "$w5/arch/work-20261210" "$w5/arch/manifests-20261101" \
+    "$w5/arch/work-20261101" "$w5/arch/work-20261102/Real" "$w5/arch/work-20261210" "$w5/arch/manifests-20261101" \
     "$w5/pg" \
     "$w5/agy/acct-a/.gemini/antigravity-cli/brain/11111111-1111-1111-1111-111111111111" \
     "$w5/agy/acct-a/.gemini/antigravity-cli/brain/22222222-2222-2222-2222-222222222222" \
@@ -1426,6 +1428,7 @@ test_w5_rclone_config_hook_and_cold_classes() {
   printf 'prev' > "$w5/corpus/prev-rel/idx"
   printf 'old' > "$w5/corpus/old-rel/idx"
   printf 'aw' > "$w5/arch/work-20261101/f"
+  printf 'private rows' > "$w5/arch/work-20261102/Real/f"
   printf 'an' > "$w5/arch/work-20261210/f"
   printf 'am' > "$w5/arch/manifests-20261101/m"
   printf 'INDEX' > "$w5/arch/INDEX.md"
@@ -1483,6 +1486,7 @@ for p in [
     "units/u-unlisted-old/a.txt", "units/u-unlisted-old",
     "corpus/old-rel/idx", "corpus/old-rel",
     "arch/work-20261101/f", "arch/work-20261101",
+    "arch/work-20261102/Real/f", "arch/work-20261102/Real", "arch/work-20261102",
     "arch/manifests-20261101/m", "arch/manifests-20261101",
     "arch/INDEX.md",
     "pg/ap-pg-hot-20261201T034500Z.dump",
@@ -1554,7 +1558,7 @@ assert mod.do_plan("units-closed-gt7d", now)["bytes"] == 6  # u-merged-old/a.txt
 assert mod.do_plan("corpus-releases-old", now)["files"] == 1
 assert mod.do_plan("corpus-releases-old", now)["bytes"] == 3  # old-rel/idx only
 assert mod.do_plan("archive-cold", now)["files"] == 1
-assert mod.do_plan("archive-cold", now)["bytes"] == 2  # work-20261101/f only
+assert mod.do_plan("archive-cold", now)["bytes"] == 2  # work-20261101/f only (work-20261102 holds a real/)
 assert mod.do_plan("pg-dumps-old", now)["files"] == 1
 assert mod.do_plan("pg-dumps-old", now)["bytes"] == 2  # d1 only (keeps d2, d3, excludes hot & partial)
 agy_plan = mod.do_plan("agy-sessions", now)

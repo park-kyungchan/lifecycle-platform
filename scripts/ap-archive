@@ -4481,7 +4481,7 @@ def task_dir_files(dir_path, root_real, cutoff_ns):
     if not stat.S_ISDIR(dst.st_mode):
         return None
     real = os.path.realpath(dir_path)
-    if os.path.dirname(real) != root_real:
+    if os.path.dirname(real) != root_real or os.path.basename(real).lower() == "real":
         return None
     files, links, stack = [], 0, [dir_path]
     while stack:
@@ -4496,6 +4496,8 @@ def task_dir_files(dir_path, root_real, cutoff_ns):
             if stat.S_ISLNK(est.st_mode):
                 links += 1
             elif stat.S_ISDIR(est.st_mode):
+                if e.name.lower() == "real":  # private rows of a program: they never leave this host
+                    return None
                 stack.append(e.path)
             elif stat.S_ISREG(est.st_mode):
                 if est.st_mtime_ns >= cutoff_ns:
@@ -4605,8 +4607,8 @@ def has_ancestor_git(dir_path):
 
 # ---- recurring cold-offload classes (upload-only, R5) ----
 
-def _walk_old_dir(dir_path, cutoff_ns, check_dir_mtime=True):
-    """Collect regular files inside `dir_path` strictly older than `cutoff_ns` without following symlinks."""
+def _walk_old_dir(dir_path, cutoff_ns, check_dir_mtime=True, refuse_real=False):
+    """Collect regular files inside `dir_path` strictly older than `cutoff_ns` without following symlinks; None with `refuse_real` when a directory named real is there."""
     try:
         dst = os.lstat(dir_path)
     except OSError:
@@ -4628,7 +4630,7 @@ def _walk_old_dir(dir_path, cutoff_ns, check_dir_mtime=True):
             if stat.S_ISLNK(est.st_mode):
                 links += 1
             elif stat.S_ISDIR(est.st_mode):
-                if check_dir_mtime and est.st_mtime_ns >= cutoff_ns:
+                if (check_dir_mtime and est.st_mtime_ns >= cutoff_ns) or (refuse_real and e.name.lower() == "real"):
                     return None
                 stack.append(e.path)
             elif stat.S_ISREG(est.st_mode):
@@ -4783,7 +4785,7 @@ def select_archive_cold(cutoff_ns):
             continue
         if not e.is_dir(follow_symlinks=False) or _cwd_under(e.path, cwds):
             continue
-        got = _walk_old_dir(e.path, cutoff_ns, check_dir_mtime=True)
+        got = _walk_old_dir(e.path, cutoff_ns, check_dir_mtime=True, refuse_real=True)
         if got is not None:
             selected.append(got)
     return selected

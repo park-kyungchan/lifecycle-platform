@@ -121,8 +121,8 @@ class LiveCopyTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="live-copy-test.")); self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.work, self.repos, self.state, self.archive_state, self.host_root, self.remote, self.bin_dir = (self.tmp / d for d in ("work", "repos", "state", "archive-state", "host-root", "remote", "bin"))
-        for d in (self.work, self.repos, self.state, self.archive_state, self.host_root, self.remote, self.bin_dir): d.mkdir()
+        self.work, self.archive, self.repos, self.state, self.archive_state, self.host_root, self.remote, self.bin_dir = (self.tmp / d for d in ("work", "archive", "repos", "state", "archive-state", "host-root", "remote", "bin"))
+        for d in (self.work, self.archive, self.repos, self.state, self.archive_state, self.host_root, self.remote, self.bin_dir): d.mkdir()
         (self.bin_dir / "rclone").write_text(FAKE_RCLONE, encoding="utf-8"); (self.bin_dir / "rclone").chmod(0o755)
         self.cfg = self.tmp / "backup.json"; self.cfg.write_text(json.dumps({"remote": "gdrive-lifecycle:vps-store-backup-enc", "recipient": str(self.recipient)}), encoding="utf-8")
         self.default_db = make_student_db(self.tmp / "default-academy_memory.sqlite", name="가상기본학생", slug="synth-default-00", sid="99990001")
@@ -134,7 +134,7 @@ class LiveCopyTest(unittest.TestCase):
         ast = str(self.archive_state) if archive_state is None else str(archive_state)
         hroot = str(self.host_root) if host_root is None else str(host_root)
         rdir = str(self.tmp / "absent-roster") if roster_dir is None else str(roster_dir)
-        return subprocess.run(["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", st, "--archive-state", ast, "--host-root", hroot, "--academy-db", adb, "--roster-dir", rdir, *args], capture_output=True, text=True, env=env, cwd=cwd)
+        return subprocess.run(["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--archive", str(self.archive), "--repos", str(self.repos), "--state", st, "--archive-state", ast, "--host-root", hroot, "--academy-db", adb, "--roster-dir", rdir, *args], capture_output=True, text=True, env=env, cwd=cwd)
 
     def restore(self, enc: Path) -> Path:
         self.assertFalse(enc.read_bytes().startswith(b"\x1f\x8b"))
@@ -187,6 +187,7 @@ class LiveCopyTest(unittest.TestCase):
         outside = self.tmp / "outside.txt"; outside.write_text("no\n", encoding="utf-8"); self.write_work("ws-task-a/keep.txt", "keep\n")
         cases = {
             "wt": ("ws-task-a/wt/a.rs",),
+            "real": ("ws-task-a/real/rows.json", "ws-task-a/try/x/Real/deep/rows.json"),
             "target": ("ws-task-a/target/b",),
             "node_modules": ("ws-task-a/node_modules/c.js",),
             "edu": ("edu-lessons/s.md", "edu-bak.tgz", "ws-edu-decision-evidence/exam.pdf", "ws-edu-host-ontology/plan.md"),
@@ -227,12 +228,15 @@ class LiveCopyTest(unittest.TestCase):
         self.write_work("ws-task-a/note-by-history.md", "legacy note for 가상학생을\n")
         self.write_work("ws-task-a/note-by-scratch.md", "homework note for 가상학생병\n")
         self.write_work("ws-task-a/note-by-id.txt", "record id 9001234 pending\n")
+        old = self.archive / "edu-finished" / "roster.json"; old.parent.mkdir()
+        old.write_text(json.dumps({"studentName": "가상학생정"}), encoding="utf-8")
+        self.write_work("ws-task-a/note-by-finished.md", "a name that only a finished work knows: 가상학생정\n")
         self.write_work("ws-task-a/note-by-escaped.json", json.dumps({"note": "draft for 가상학생갑"}) + "\n")
         self.write_work("ws-task-a/가상학생갑-memo.md", "plain body\n")
         self.write_work("ws-task-a/note-by-boundary.txt", ("a" * 65532) + "가상학생갑\n")
         res = self.run_copy(academy_db=db)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("skipped=8", res.stdout)
+        self.assertIn("skipped=9", res.stdout)
         for leak in ("가상학생갑", "가상학생을", "가상학생병", "synth-alpha-01", "synth-beta-02", "9001234", "note-by-name"):
             self.assertNotIn(leak, res.stdout + res.stderr)
         out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
@@ -895,7 +899,7 @@ class LiveCopyTest(unittest.TestCase):
             (task / f"f{i:04d}.txt").write_text(f"{i}\n{payload}", encoding="utf-8")
         env = {**os.environ, "PATH": f"{self.bin_dir}:{os.environ['PATH']}", "FAKE_REMOTE_ROOT": str(self.remote), "AP_BACKUP_CONFIG": str(self.cfg)}
         proc = subprocess.Popen(
-            ["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", str(self.state), "--archive-state", str(self.archive_state), "--academy-db", str(self.default_db)],
+            ["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--archive", str(self.archive), "--repos", str(self.repos), "--state", str(self.state), "--archive-state", str(self.archive_state), "--academy-db", str(self.default_db)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
         )
         deadline = time.monotonic() + 10.0
@@ -916,7 +920,7 @@ class LiveCopyTest(unittest.TestCase):
         fake_git.chmod(0o755)
         (self.repos / "lifecycle-platform" / ".git").mkdir(parents=True)
         proc2 = subprocess.Popen(
-            ["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", str(self.state), "--archive-state", str(self.archive_state), "--academy-db", str(self.default_db)],
+            ["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--archive", str(self.archive), "--repos", str(self.repos), "--state", str(self.state), "--archive-state", str(self.archive_state), "--academy-db", str(self.default_db)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
         )
         deadline = time.monotonic() + 10.0

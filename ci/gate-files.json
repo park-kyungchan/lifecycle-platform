@@ -44,6 +44,7 @@
     "scripts/ap-shelf",
     "scripts/ap-shelf.json",
     "scripts/ap_morning_words.py",
+    "scripts/ap_programs.py",
     "scripts/cloud-cost/**",
     "scripts/install-ap.sh",
     "scripts/install-content.sh",

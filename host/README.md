@@ -24,7 +24,9 @@ only the rules of these files.
 | `scripts/install-etc.sh` | Installs the policy file from a merged commit, checks it against the host, or puts a kept copy back |
 | `scripts/test-install-etc.sh` | The tests of `install-etc.sh` |
 | `bootstrap-worker.sh` | Builds a check worker (`install`) and reads one back (`verify`); `deployments/pc-account/README.md` says how it is used |
-| `git/` | The system Git configuration: the roster checks (`git/hooks/pre-commit`, `git/hooks/pre-push`), the configuration files and the alias `git task-new` (section "Git configuration") |
+| `programs.json` | The table of programs: what a program is, where it lives, which nightly copy takes it (`specs/ap/archive.md` R67). Its readers run from the checkout of this repository, so nothing installs it |
+| `private-copy.json` | The sets of `scripts/ap-private-copy`, and what is left out of every copy, by name and with the reason |
+| `git/` | The system Git configuration: the roster checks (`git/hooks/pre-commit`, `git/hooks/pre-push`) and the configuration files (section "Git configuration") |
 | `scripts/test-git-config.sh` | The tests of `git/` |
 
 The copies the inventory names are byte copies of the host files:
@@ -132,15 +134,14 @@ only when the user orders it, by the user's procedure and by no timer:
 
 | File | What it is |
 | --- | --- |
-| `git/system.gitconfig` | The lines of `/etc/gitconfig`: the alias file for every repository, and the `includeIf "gitdir:…"` lines for the scopes below |
-| `git/work.gitconfig` | For a task directory: `core.hooksPath` (the hook directory), `push.default = upstream`, `agents.roster` (a glob of the pupil roster files, `roster*.json`) |
-| `git/clones.gitconfig` | For every clone under `/root/workspace/platforms/` and `/home/palantirkc/platforms/`: `core.hooksPath` and `agents.roster`, no `push.default` (a task branch tracks `origin/main`, and `upstream` would push it to `main`) |
-| `git/alias.gitconfig` | The alias `git task-new <name>` |
+| `git/system.gitconfig` | The lines of `/etc/gitconfig`: the `includeIf "gitdir:…"` lines for the scopes below |
+| `git/clones.gitconfig` | For every repository in these scopes: `core.hooksPath` (the hook directory) and `agents.roster` (a glob of the pupil roster files, `roster*.json`), no `push.default` (a task branch tracks `origin/main`, and `upstream` would push it to `main`) |
+| `git/lessons.gitconfig` | For `work/edu-lessons` only, included last: Git's default hook directory again, because that repository holds the pupils' rows, has no remote, and the check would refuse its every commit |
 | `git/hooks/pre-commit` | The commit roster check |
 | `git/hooks/pre-push` | The push roster check |
 
-**Scopes.** The task directories `work/ws-*`, `work/ap-*`, `work/ont-*`,
-`work/mem-*` and `work/studio-*` (under `/root/workspace/work/` and `/home/palantirkc/work/`), and
+**Scopes.** Every repository below `/root/workspace/work/`, `/root/workspace/archive/`
+and `/home/palantirkc/work/`, at any depth and whatever its name (but `edu-lessons`), and
 every clone under `/root/workspace/platforms/` and `/home/palantirkc/platforms/`
 with its linked worktrees (the patterns end in a slash and carry no `.git`, so
 Git matches the main checkout's `.git` and every `.git/worktrees/<n>`). A clone
@@ -157,10 +158,13 @@ so a file a stage puts into `.git/hooks` would run there. The corpus
 has a `pre-commit` hook of its own in `.git/hooks`; `scripts/ap-pupil-terms`
 counts the corpus every day.
 
-**A repository inside a scope directory is a linked worktree, never a full
-clone.** A full clone inside `work/ws-*` would match the task-directory pattern
-and get `push.default = upstream` and the hooks; a linked worktree's Git
-directory lies in its clone and matches only the clone's line.
+**A repository inside `work/` is a linked worktree of a clone in `platforms/`,
+not a full clone.** The open copy leaves `.git` out and bundles unpushed commits
+only from three repositories (`specs/ap/archive.md` R67); the private copy takes
+the `.git` of `platforms/studio` whole. So commits that exist only in a clone in
+an open home are in no copy, and neither are those of `academy-platform` and
+`phone-harness-workspace` until they are pushed. A program without a remote keeps its own repository in its home
+(`learning/program`, copied with its `.git`).
 
 **The checks** (`git/hooks/pre-commit` and `git/hooks/pre-push`) read the roster
 files named by `agents.roster`
@@ -209,16 +213,6 @@ the roster cannot be read, `pre-push` passes and prints one line on stderr that
 says the check did not run here; with a readable roster it checks there as
 everywhere.
 
-**The alias** `git task-new <name>` (`<name>` is `ws-`, `ap-`, `ont-` or `mem-`
-and lower-case words joined by `-`, at most 64 characters) makes
-`/root/workspace/work/<name>`, runs `git init -b main`, adds the remote
-`origin` (`AGENTS_TASK_REMOTE`, default the program repository), makes one empty
-commit `task <name> started` and pushes `main` to the branch `task/<name>`. It
-writes nothing else. Its own commit runs the check: while the roster cannot be
-read it stops after `remote add`, the directory holds only `.git`, and the name
-answers `task-new: exists` until that directory is removed. `AGENTS_WORK_ROOT`
-overrides the base directory (for tests).
-
 **Install and undo** (the Lead, after a merge). Check that at least one roster
 file matching `/var/lib/agent-platform/private/pupil-terms/roster*.json` (for
 example `roster.json`) is present and not empty first: without it every commit
@@ -231,9 +225,10 @@ old=/var/lib/agent-platform/git-config-before-$(date -u +%Y%m%dT%H%M%SZ)
 install -d -m 0700 "$old"
 cp -a /etc/gitconfig /usr/local/lib/agents-git "$old/"
 install -d -m 0755 /usr/local/lib/agents-git/hooks
-install -m 0644 git/work.gitconfig git/clones.gitconfig git/alias.gitconfig /usr/local/lib/agents-git/
+install -m 0644 git/clones.gitconfig git/lessons.gitconfig /usr/local/lib/agents-git/
 install -m 0755 git/hooks/pre-commit git/hooks/pre-push /usr/local/lib/agents-git/hooks/
 install -m 0644 git/system.gitconfig /etc/gitconfig
+rm -f /usr/local/lib/agents-git/{alias,work}.gitconfig   # git task-new and its push.default, gone since 2026-12-30
 # undo (in a later shell, set old to that dated directory first)
 test -d "${old:?}" && rm -f /etc/gitconfig && rm -rf /usr/local/lib/agents-git
 [ ! -e "${old:?}/gitconfig" ] || cp -a "${old:?}/gitconfig" /etc/gitconfig
