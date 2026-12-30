@@ -200,13 +200,16 @@ class Place(unittest.TestCase):
     # spec: specs/ap/place.md#R3
     def test_a_hold_keeps_what_it_names_and_a_bare_one_keeps_all(self):
         at = self.tree("one")
-        for effect, subject, why in (("nothing moves in /root/workspace/work/host", HOST, "a hold names it"), ("", HOST, "a hold names no path"),
+        names = "a hold names it, its repository or a directory above it"
+        for effect, subject, why in (("nothing moves in /root/workspace/work/host", HOST, names), ("Freeze: /root/workspace/work.", HOST, names),
+                                     ("the worktree one", HOST, names), ("lp AGENTS.md and README.md", None, names), ("", HOST, "a hold names no path"),
                                      ("stop", {"object_type": "finding", "native_key": "f"}, "a hold names no path")):
             with self.subTest(effect):
                 _make_fake_ont(self.bin, holds=[_obj("hold", "h", {"status": "active", "effect": effect, "subject": subject})])
                 self.two_days()
                 self.assertEqual((at.exists(), self.rows()["one"]["why"]), (True, why))
-        _make_fake_ont(self.bin, holds=[_obj("hold", "h", {"status": "released", "effect": "", "subject": HOST})])
+        _make_fake_ont(self.bin, holds=[_obj("hold", "h", {"status": "released", "effect": "", "subject": HOST}),
+                                        _obj("hold", "i", {"status": "active", "effect": "no change of /root/workspace/work/host/wt/other", "subject": HOST})])
         self.two_days()
         self.assertFalse(at.exists())
 
@@ -233,15 +236,28 @@ class Place(unittest.TestCase):
         self.assertEqual((at.exists(), self.rows()["one"]["why"]), (True, ""))
         self.assertFalse((self.state / "gone.jsonl").exists())
 
+    # spec: specs/ap/place.md#R4
+    def test_a_broken_list_delays_a_removal_and_stops_no_pass(self):
+        at = self.tree("one")
+        self.age()
+        self.day_before()
+        (self.state / "list.json").write_text('{"rows": [')
+        self.assertEqual(self.run_it("pass", "--from", PAST).returncode, 0)
+        self.assertEqual((at.exists(), self.rows()["one"]["why"]), (True, "seen landed for less than a day"))
+
     # spec: specs/ap/place.md#R5
     def test_a_removal_that_git_refuses_ends_the_pass(self):
         trees = [self.tree(n) for n in ("one", "two")]
         real = shutil.which("git")
-        (self.bin / "git").write_text(f'#!/bin/sh\ncase "$*" in *"worktree remove"*) exit 1;; esac\nexec {real} "$@"\n')
+        (self.bin / "git").write_text(f'#!/bin/sh\ncase "$*" in *"worktree remove"*) echo refused >&2; exit 1;; esac\nexec {real} "$@"\n')
         (self.bin / "git").chmod(0o755)
         r = self.two_days()
         self.assertEqual((r.returncode, [t.exists() for t in trees]), (1, [True, True]))
         self.assertEqual([self.rows()[n]["why"] for n in ("one", "two")], ["git worktree remove failed", ""])
+        self.assertEqual(json.loads((self.state / "gone.jsonl").read_text().splitlines()[-1])["said"], "refused")
+        (self.bin / "git").unlink()  # the cause may have gone, but nobody has looked at it
+        self.assertEqual((self.run_it("pass", "--from", PAST).returncode, [t.exists() for t in trees]), (0, [True, False]))
+        self.assertEqual(self.rows()["one"]["why"], "git worktree remove failed")
 
     # spec: specs/ap/place.md#R6
     def test_the_list_names_the_foreign_and_what_has_no_copy_and_the_look_writes_nothing(self):
@@ -250,8 +266,14 @@ class Place(unittest.TestCase):
         (self.work / "zz-odd").mkdir()
         odd = f"{self.work}/zz-odd"
         self.nightly("small: sent x, 9 bytes; fetched, decrypted, 1 of 1 files equal", f"private-copy: gap 2 uncovered: <academy directory>, {odd}")
+        self.tree("apart", land=None)
+        (self.main / "b.txt").write_text("b\n")
+        self.commit(self.main, "main goes on")
+        self.git(self.main, "push", "-q", "origin", "main")
         (self.main / "a.txt").write_text("changed\n")
+        objects = self.git(self.main, "count-objects")
         r = self.run_it("--json")
+        self.assertEqual(self.git(self.main, "count-objects"), objects)
         self.assertEqual((r.returncode, self.state.exists()), (0, False), r.stderr)
         found = json.loads(r.stdout)
         self.assertEqual(found["unread"], [])
@@ -264,7 +286,7 @@ class Place(unittest.TestCase):
         self.assertEqual(rows[("half", space + "platforms/lp")], "1 files in no commit")
         self.assertEqual(rows[("no_copy", space + "platforms/lp")], "1 branches with commits only here")
         self.assertEqual([p for k, p in rows if k == "foreign"], ["away", space + "work/zz-odd"])
-        self.assertIn("half done: 2\n", self.run_it().stdout)
+        self.assertIn("half done: 3\n", self.run_it().stdout)
 
     # spec: specs/ap/place.md#R6
     def test_the_list_says_what_it_could_not_read(self):
@@ -277,7 +299,7 @@ class Place(unittest.TestCase):
     def test_the_units(self):
         svc, tmr = ((REPO / "deploy" / f"ap-place.{x}").read_text().splitlines() for x in ("service", "timer"))
         self.assertRegex("\n".join(svc), r"(?m)^ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-place pass --from 20\d\d-\d\d-\d\d$")
-        for line in ("Type=oneshot", "Slice=agents.slice", "ProtectSystem=strict", "ProtectHome=read-only", "ReadWritePaths=/root/workspace /var/lib/agent-platform/place"):
+        for line in ("Type=oneshot", "Slice=agents.slice", "ProtectSystem=strict", "ProtectHome=read-only", "PrivateTmp=yes", "ReadWritePaths=/root/workspace /var/lib/agent-platform/place"):
             self.assertEqual(svc.count(line), 1, line)
         self.assertEqual([x for x in tmr if x.startswith("OnCalendar=")], ["OnCalendar=*-*-* 21:15:00 UTC"])
 

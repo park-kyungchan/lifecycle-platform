@@ -18,6 +18,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 
 def load(name):
@@ -35,6 +36,7 @@ PROGRAMS = (S._prefixed("/etc/agent-platform/programs.json"), os.path.dirname(os
 MAIN = "refs/remotes/origin/main"
 DAY = 86400
 SEEN_BEFORE = 20 * 3600  # the pass of the day before, whatever minute it ran
+REFUSED = "git worktree remove failed"
 BESIDE = {"AGENTS.md", "lead"}  # what stands in work/ and is no program
 # What a linked worktree keeps in its own Git directory when nothing is half done there.
 GIT_DIR = {"HEAD", "ORIG_HEAD", "FETCH_HEAD", "AUTO_MERGE", "COMMIT_EDITMSG", "commondir", "gitdir", "index", "gc.log", "logs", "refs", "info", "config.worktree"}
@@ -45,9 +47,9 @@ class Unread(Exception):
     """Something could not be read, so nothing is concluded from it."""
 
 
-def git(at, *args, ok=(0,), feed=None):
+def git(at, *args, ok=(0,), feed=None, env=None):
     r = subprocess.run(["git", "-C", at, "-c", "core.fsmonitor=false", *args], input=feed, stdin=None if feed is not None else subprocess.DEVNULL,
-                       capture_output=True, text=True, errors="surrogateescape", env=S._git_env(), timeout=600)
+                       capture_output=True, text=True, errors="surrogateescape", env=S._git_env() | (env or {}), timeout=600)
     if r.returncode not in ok:
         raise Unread(f"git {args[0]} ended {r.returncode}")
     return r
@@ -90,7 +92,9 @@ def landed(at, head, line):
     main, mine, before = out(at, "rev-parse", *(x + "^{tree}" for x in (MAIN, head, base))).split()
     if mine == before:
         return None  # commits that change nothing together: no work that could have landed
-    merged = git(at, "merge-tree", "--write-tree", MAIN, head, ok=(0, 1))  # squashed or picked: a merge would bring main nothing
+    with tempfile.TemporaryDirectory(prefix="ap-place.") as aside:  # merge-tree writes objects, and a look leaves none in the repository
+        env = {"GIT_OBJECT_DIRECTORY": aside, "GIT_ALTERNATE_OBJECT_DIRECTORIES": out(at, "rev-parse", "--path-format=absolute", "--git-path", "objects")}
+        merged = git(at, "merge-tree", "--write-tree", MAIN, head, ok=(0, 1), env=env)  # squashed or picked: a merge would bring main nothing
     return "landed" if merged.returncode == 0 and merged.stdout.strip() == main else None
 
 
@@ -162,7 +166,7 @@ class Guards:
         self.unread = [n for n, ok in (("held-paths", held_ok), ("protected-worktrees", protected_ok), ("named", self.named["ok"]), ("store", holds_ok)) if not ok]
         self.all = "could not be read: " + ", ".join(self.unread) if self.unread else "a hold names no path" if bare else None
 
-    def keeps(self, at):
+    def keeps(self, at, repo):
         if self.all:
             return self.all
         if S._path_matches_held(at, self.held, {}, include_ancestors=True) or S._path_matches_worktrees(at, self.protected, include_ancestors=True):
@@ -170,11 +174,12 @@ class Guards:
         if S.is_named([at], self.named):
             return "a unit, a cron file or an installed link names it"
         up, tops = at, []
-        while up != WORK:
-            tops.append(up)
+        while up != SPACE:
             up = os.path.dirname(up)
-        if S.effect_matches(os.path.basename(at), at, self.effects) or any(v in e for t in tops for v in S._path_variants(t) for e in self.effects):
-            return "a hold names it"
+            tops += S._path_variants(up)
+        above = re.compile("(?:" + "|".join(map(re.escape, tops)) + r")(?!/?[\w-]|/?\.\w)")  # a directory above it itself, not another path in there
+        if any(S.effect_matches(os.path.basename(p), p, self.effects) for p in (at, repo)) or any(above.search(e) for e in self.effects):
+            return "a hold names it, its repository or a directory above it"
         return None
 
 
@@ -266,11 +271,12 @@ def survey(before, now, may_remove):
             unread.append(name)
     guards = Guards()
     since = {(r["path"], r["head"]): r["since"] for r in before.get("rows", ()) if r.get("since")}
+    refused = {(r["path"], r["head"]) for r in before.get("rows", ()) if r["why"] == REFUSED}
     for r in rows:
         if r["kind"] == "landed":
             r["since"] = since.get((r["path"], r["head"]), now)
             try:
-                r["why"] = r["why"] or stays(r, guards, links, now) or ""
+                r["why"] = r["why"] or stays(r, guards, links, now) or (REFUSED if (r["path"], r["head"]) in refused else "")
                 if may_remove and not r["why"] and not failed:  # at once: what was just looked at is seconds old
                     failed = not remove(r, now)
             except (Unread, OSError, subprocess.SubprocessError) as e:
@@ -285,7 +291,7 @@ def stays(r, guards, links, now):
         return "it is no plain worktree"
     if any(below(to, at) and not below(who, at) for who, to in links):
         return "a link of another worktree points into it"
-    return (guards.keeps(at) or git_dir_keeps(at, r["repository"], r["head"]) or tree_keeps(at, now)
+    return (guards.keeps(at, r["repository"]) or git_dir_keeps(at, r["repository"], r["head"]) or tree_keeps(at, now)
             or ("seen landed for less than a day" if now - r["since"] < SEEN_BEFORE else None))
 
 
@@ -305,10 +311,20 @@ def remove(r, now):
     line = {"at": stamp(now), "act": "going", "path": at, "head": r["head"], "branch": r["branch"],
             "undo": f"git -C {repo} worktree add " + (f"{at} {r['branch']}" if r["branch"] else f"--detach {at} {r['head']}")}
     note(line)
-    done = subprocess.run(["git", "-C", repo, "worktree", "remove", at], stdin=subprocess.DEVNULL, capture_output=True, env=S._git_env()).returncode == 0 and not os.path.lexists(at)
-    note({**line, "act": "gone" if done else "failed"})
-    r["why"] = "gone" if done else "git worktree remove failed"
+    ran = subprocess.run(["git", "-C", repo, "worktree", "remove", at], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", env=S._git_env())
+    done = ran.returncode == 0 and not os.path.lexists(at)
+    note({**line, "act": "gone"} if done else {**line, "act": "failed", "said": ran.stderr.strip()[:500]})
+    r["why"] = "gone" if done else REFUSED
     return done
+
+
+def last(path):
+    """The list of the pass before. One that cannot be read counts as none, which only delays a removal by a day."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
 
 
 def stamp(t):
@@ -340,7 +356,7 @@ def main(argv=None):
         os.makedirs(STATE, mode=0o700, exist_ok=True)
         lock = os.open(STATE, os.O_RDONLY)
         fcntl.flock(lock, fcntl.LOCK_EX)
-    before = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
+    before = last(path)
     rows, unread, failed = survey(before, now, bool(args.act) and dt.datetime.fromtimestamp(now, dt.timezone.utc).date() >= args.first)
     found = {"at": stamp(now), "removes_from": args.first.isoformat() if args.first else before.get("removes_from"), "unread": unread, "rows": rows}
     if args.act:

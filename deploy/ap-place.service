@@ -30,4 +30,5 @@ RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 ProtectSystem=strict
 ProtectHome=read-only
+PrivateTmp=yes
 ReadWritePaths=/root/workspace /var/lib/agent-platform/place
