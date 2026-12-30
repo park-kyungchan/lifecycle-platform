@@ -15,8 +15,7 @@ Purpose: `scripts/ap-login-alarm`, run every five minutes by `deploy/ap-login-al
   SSH source is the last `from <ip>` followed by `port N` or end of line (or `not allowed` on `User ... not allowed`), validated as an IP address (`unknown` otherwise, never matching a forged user name).
   Console `ROOT LOGIN`, `FAILED LOGIN`, and `TOO MANY LOGIN TRIES` match case-insensitively with quotes stripped (`from` host when present, unparseable `ROOT LOGIN` as `unknown`, never known).
   SSH failures (`error: PAM: Authentication failure`, `Failed ...`, `Invalid user`, `error: maximum authentication attempts exceeded`, `User ... not allowed`) group by `_PID`: `error: PAM: Authentication failure` and `Failed` count as the higher of the two numbers, while the others count only when that `_PID` has neither.
-  (b) SHA-256 digests of `/etc/passwd`, `/root/.ssh/authorized_keys`, `/etc/pam.d/login`, `/etc/pam.d/sshd`, and `/etc/sudoers`, plus an HMAC-SHA256 of `/etc/shadow` using a 32-byte random key stored in `<state-dir>/shadow.key` (mode `0600`;
-  a missing watched file is recorded as `absent` and, when previously present, mailed as `"파일 없음"` with exit `0`);
+  (b) SHA-256 digests of `/etc/passwd`, `/root/.ssh/authorized_keys`, `/etc/pam.d/login`, `/etc/pam.d/sshd`, and `/etc/sudoers`, plus an HMAC-SHA256 of `/etc/shadow` using a 32-byte random key stored in `<state-dir>/shadow.key` (mode `0600`);
   and (c) `tailscale status --json` (`BackendState` must equal `"Running"`;
   `Self` and `Peer` excluding `Tags` containing `"tag:ingress"`, reading `DNSName` or `HostName`) and `tailscale lock status --json` (`Enabled` and `TrustedKeys`, each entry carrying a non-empty string `Public`, or `null` when `Enabled` is false).
 - R2: State and first run.
@@ -33,8 +32,7 @@ Purpose: `scripts/ap-login-alarm`, run every five minutes by `deploy/ap-login-al
   Config (`/root/.config/hostinger-mail/config.json` by default) and `token_file` are read with `O_NOFOLLOW` and accepted only when owned by root with mode `0600` (no group/other bits).
   Accepted logins whose source is in `known_sources` appear under `"평소 기기"`; all other events appear above it under `"처음 보는 접속"`.
 - R4: Failure and confidentiality.
-  Any missing/unreadable/malformed/non-private config, token, state, shadow key, journal, unreadable watched file, tailscale output (including `BackendState` other than `"Running"` or a `TrustedKeys` entry without a non-empty string `Public`), or mail send (including HTTP redirects) exits `1` (so `ap watch` opens `failed ap-login-alarm.service`).
-  A missing watched file is mailed as `"파일 없음"` and exits `0`.
+  Any missing/unreadable/malformed/non-private config, token, state, shadow key, journal, file, tailscale output (including `BackendState` other than `"Running"` or a `TrustedKeys` entry without a non-empty string `Public`), or mail send (including HTTP redirects) exits `1` (so `ap watch` opens `failed ap-login-alarm.service`).
   Partial errors (unreadable journal entry, unreadable watched file, unnamed tailnet node, failing `tailscale` command) do not silence other sources: the run mails new events, writes updated state, and still exits `1`.
   Output, journal, state, repository, and tests never contain a token, password, `/etc/shadow` raw digest, or mail address.
 
