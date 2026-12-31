@@ -3,7 +3,7 @@
 
 Owner decision act-rq-371195d4 (intent github-cicd-refit, break-glass option b): a push to main that a ruleset let
 through as a bypass is a security finding unless a Lead closes it with the owner's word. For each repository (default:
-park-kyungchan/lifecycle-platform, park-kyungchan/academy-tools, park-kyungchan/lifecycle-corpus) one read-only
+park-kyungchan/lifecycle-platform, park-kyungchan/academy-platform, park-kyungchan/lifecycle-corpus) one read-only
 `gh api` of the rule suites of refs/heads/main of the last day (the host's gh login; no ruleset is ever
 written) keeps the suites whose result is "bypass". For each such suite whose finding is not yet in the store, the
 suite's own record is read (`rule_evaluations`: the rule that failed) and one `ont action apply` of open_finding
@@ -25,7 +25,7 @@ import re
 import subprocess
 import sys
 
-REPOS = ("park-kyungchan/lifecycle-platform", "park-kyungchan/academy-tools", "park-kyungchan/lifecycle-corpus")
+REPOS = ("park-kyungchan/lifecycle-platform", "park-kyungchan/academy-platform", "park-kyungchan/lifecycle-corpus")
 NAMESPACE = {"instance": "vps://palantirkc", "account": "root"}
 ROLE = "watch"
 AGENT = "ap-bypass-audit"

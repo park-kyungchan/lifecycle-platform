@@ -1146,15 +1146,6 @@ door_push() { # address: gives the hook a clean push behind AP_DOOR without a ro
       "$scratch/lib/hooks/pre-push" origin "$1") >"$scratch/out" 2>&1 || rc=$?
 }
 while IFS= read -r public; do
-  if git config --file "$repo_root/git/clones.gitconfig" --get-all agents.publicRoot | grep -q "^$public "; then
-    for address in "https://github.com/$public.git" "git@github.com:$public.git"; do
-      door_push "$address"
-      refused_with "public $address: AP_DOOR with an unreadable roster (root rule first)" '^foreign_history: ' 1
-    done
-    door_push "https://github.com/$public/tree/main"
-    refused_with "public https://github.com/$public/tree/main: AP_DOOR with an unreadable roster (root rule first)" '^address_unclear: ' 1
-    continue
-  fi
   for address in "https://github.com/$public.git" "git@github.com:$public.git" "https://github.com/$public/tree/main"; do
     door_push "$address"
     refused_with "public $address: AP_DOOR with an unreadable roster" '^roster_unreadable: ' 1

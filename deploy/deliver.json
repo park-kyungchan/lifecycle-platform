@@ -10,7 +10,7 @@
   },
   "checkouts": [
     "/root/workspace/platforms/lifecycle-platform",
-    "/root/workspace/platforms/academy-tools",
+    "/root/workspace/platforms/academy-platform",
     "/root/workspace/external/reference-docs"
   ],
   "pc_stage": {

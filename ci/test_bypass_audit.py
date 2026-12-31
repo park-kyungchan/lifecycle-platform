@@ -22,7 +22,7 @@ spec = importlib.util.spec_from_loader("ap_bypass_audit", loader)
 audit = importlib.util.module_from_spec(spec)
 loader.exec_module(audit)
 
-REPO = "park-kyungchan/academy-tools"
+REPO = "park-kyungchan/academy-platform"
 SUITES = [
     {"id": 101, "ref": "refs/heads/main", "actor_name": "invented-actor", "pushed_at": "2040-02-10T11:00:00Z", "result": "bypass"},
     {"id": 102, "ref": "refs/heads/main", "actor_name": "invented-actor", "pushed_at": "2040-02-10T11:05:00Z", "result": "pass"},
@@ -126,8 +126,8 @@ class Audit(WithFakes):
         self.assertEqual(out["repos"][REPO], {"bypasses": 2, "opened": 2, "seen": 0})
         self.assertEqual(out["failed"], [])
         findings = self.store()["findings"]
-        self.assertEqual(sorted(findings), ["bypass-academy-tools-101", "bypass-academy-tools-104"])
-        p = findings["bypass-academy-tools-101"]
+        self.assertEqual(sorted(findings), ["bypass-academy-platform-101", "bypass-academy-platform-104"])
+        p = findings["bypass-academy-platform-101"]
         self.assertEqual((p["kind"], p["severity"], p["detector"]), ("security", "act", "watch:bypass-audit"))
         for part in (REPO, "refs/heads/main", "invented-actor", "2040-02-10T11:00:00Z", "pull_request (ruleset main-pull-request)",
                      "required_status_checks (ruleset main-checks)"):
@@ -143,7 +143,7 @@ class Audit(WithFakes):
         for c in self.ont_calls():
             self.assertIsNone(c["role"])
         body = applies[0]["body"]
-        self.assertEqual((body["action_type"], body["role"], body["request_id"]), ("open_finding", "watch", "bypass-academy-tools-101"))
+        self.assertEqual((body["action_type"], body["role"], body["request_id"]), ("open_finding", "watch", "bypass-academy-platform-101"))
 
     def test_a_rerun_is_idempotent_and_a_closed_finding_is_not_opened_again(self):
         self.run_main("--repo", REPO)
@@ -153,7 +153,7 @@ class Audit(WithFakes):
         self.assertEqual([c for c in self.ont_calls() if c["argv"] == ["action", "apply"]], before)
 
     def test_a_repeated_request_id_that_the_store_answers_already_applied_counts_as_seen(self):
-        (self.dir / "store.json").write_text(json.dumps({"findings": {}, "requests": ["bypass-academy-tools-101"]}))
+        (self.dir / "store.json").write_text(json.dumps({"findings": {}, "requests": ["bypass-academy-platform-101"]}))
         code, out = self.run_main("--repo", REPO)
         self.assertEqual((code, out["repos"][REPO]), (0, {"bypasses": 2, "opened": 1, "seen": 1}))
 
@@ -162,13 +162,13 @@ class Audit(WithFakes):
         self.gh({"suites": SUITES + [{"id": 105, "ref": "refs/heads/main", "actor_name": "a", "pushed_at": "t", "result": "bypass"}], "detail": DETAIL})
         _, out = self.run_main("--repo", REPO)
         self.assertEqual(out["repos"][REPO], {"bypasses": 3, "opened": 1, "seen": 2})
-        self.assertIn("bypass-academy-tools-105", self.store()["findings"])
+        self.assertIn("bypass-academy-platform-105", self.store()["findings"])
 
     def test_the_three_repositories_are_read_by_default_with_the_read_only_api_of_the_last_day(self):
         code, out = self.run_main()
         self.assertEqual(code, 0)
         self.assertEqual(sorted(out["repos"]), sorted(audit.REPOS))
-        self.assertEqual(sorted(r.split("/")[1] for r in audit.REPOS), ["academy-tools", "lifecycle-corpus", "lifecycle-platform"])
+        self.assertEqual(sorted(r.split("/")[1] for r in audit.REPOS), ["academy-platform", "lifecycle-corpus", "lifecycle-platform"])
         calls = [json.loads(x) for x in (self.dir / "gh.log").read_text().splitlines()]
         lists = [c for c in calls if "rule-suites?" in c[-1]]
         self.assertEqual(len(lists), 3)
@@ -183,14 +183,14 @@ class Audit(WithFakes):
         self.gh({"suites": SUITES, "detail": {}, "unreadable": "rule-suites/104"})
         code, out = self.run_main("--repo", REPO)
         self.assertEqual((code, out["repos"][REPO]["opened"]), (0, 2))
-        self.assertIn("rule failed: unknown", self.store()["findings"]["bypass-academy-tools-104"]["summary"])
+        self.assertIn("rule failed: unknown", self.store()["findings"]["bypass-academy-platform-104"]["summary"])
 
     def test_an_unreadable_repository_fails_the_run_but_not_the_other_repositories(self):
         self.gh({"suites": SUITES, "detail": DETAIL, "unreadable": "lifecycle-corpus/rulesets/rule-suites?"})
         code, out = self.run_main()
         self.assertEqual(code, 1)
         self.assertEqual(out["failed"], [{"repo": "park-kyungchan/lifecycle-corpus", "reason": "gh_unreadable"}])
-        self.assertIn("bypass-academy-tools-101", self.store()["findings"])
+        self.assertIn("bypass-academy-platform-101", self.store()["findings"])
 
     def test_a_refused_apply_is_named_and_fails_the_run(self):
         os.environ["FAKE_ONT_FAIL"] = "1"

@@ -13,7 +13,6 @@
 	# Every repository that github/repositories.json calls public (the hook has no
 	# checkout to read it from; host/scripts/test-git-config.sh compares the two):
 	# a push to one is refused when the roster cannot be read, also behind AP_DOOR.
-	publicRepository = park-kyungchan/academy-tools
 	publicRepository = park-kyungchan/bible-commentary-station
 	publicRepository = park-kyungchan/kcpalantir-dashboard
 	publicRepository = park-kyungchan/lifecycle-corpus
