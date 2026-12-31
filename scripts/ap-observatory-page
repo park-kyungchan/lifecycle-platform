@@ -16,6 +16,7 @@ import argparse
 import concurrent.futures
 import datetime as dt
 import errno
+import fnmatch
 import gzip
 import hashlib
 import importlib.machinery
@@ -1527,13 +1528,12 @@ def validate_word_object(data: object) -> tuple[dict[str, object] | None, list[t
 
 
 def _load_rosters() -> tuple[tuple[bytes, ...], tuple[bytes, ...]] | None:
-    """Load first and optional second rosters using scripts/ap-pupil-terms."""
+    """Load the first roster and every other roster*.json beside it, as the Git hooks do, using scripts/ap-pupil-terms."""
     try:
         pupil_terms = _load_sibling("ap_pupil_terms", "ap-pupil-terms")
     except Exception:
         return None
     roster_path = root_path(pupil_terms.DEFAULT_TARGET)
-    second_path = os.path.join(os.path.dirname(roster_path), pupil_terms.SECOND_ROSTER_NAME)
     try:
         raw1 = read_regular_nofollow(roster_path, 16 * 1024 * 1024)
         data1 = json.loads(raw1.decode("utf-8"), parse_int=str, parse_float=str)
@@ -1541,13 +1541,15 @@ def _load_rosters() -> tuple[tuple[bytes, ...], tuple[bytes, ...]] | None:
     except (OSError, ValueError, TypeError):
         return None
     terms2: set[str] = set()
-    if os.path.lexists(second_path):
-        try:
-            raw2 = read_regular_nofollow(second_path, 16 * 1024 * 1024)
+    try:
+        for name in sorted(os.listdir(os.path.dirname(roster_path))):
+            if name == os.path.basename(roster_path) or not fnmatch.fnmatchcase(name, "roster*.json"):
+                continue
+            raw2 = read_regular_nofollow(os.path.join(os.path.dirname(roster_path), name), 16 * 1024 * 1024)
             data2 = json.loads(raw2.decode("utf-8"), parse_int=str, parse_float=str)
-            terms2 = pupil_terms.extract_roster_terms(data2)
-        except (OSError, ValueError, TypeError):
-            return None
+            terms2 |= pupil_terms.extract_roster_terms(data2)
+    except (OSError, ValueError, TypeError):
+        return None
     expanded1 = {form for t in terms1 for form in (t, unicodedata.normalize("NFC", t))}
     expanded2 = {form for t in terms2 for form in (t, unicodedata.normalize("NFC", t))}
     t1_bytes = tuple(t.encode("utf-8") for t in sorted(expanded1) if t and "\n" not in t and "\x00" not in t)

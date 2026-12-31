@@ -6,11 +6,16 @@ by `backend.json` beside `--academy-db`) via `scripts/ap_pupil_store.py` (tables
 `heads`, retracted rows included, so pupils who left stay in the list) and from the legacy capture
 roster files when present.
 Writes `/var/lib/agent-platform/private/pupil-terms/roster.json` (0600, parent dirs 0700) under an
-exclusive lock by atomic rename, leaving unchanged content untouched. Refuses with exit 1 when
+exclusive lock by atomic rename, leaving unchanged content untouched. The list is not touched when
 `backend.json` beside the store is unreadable, invalid, a link, non-regular, of another backend, or
 changes during the read or before writing (`store_moved`), the named store cannot be read or lacks
-the domain (`store_unreadable`), yields no pupil (`store_empty`), an existing legacy file cannot be
-read, or a term in the existing roster would be dropped.
+the domain (`store_unreadable`), yields no pupil (`store_empty`), or an existing legacy file cannot
+be read.
+
+A name never leaves a list: what a source no longer holds stays, in all three lists. For the first
+list, whose store forgets nothing, it is reported too (`terms_dropped`). A fault of one source is
+reported (on stderr, in `faults`, by exit 1) and leaves that list as it stands; the other lists and
+the scan go on.
 
 With `--check-store`, reads the live store for `--academy-db` using the same reader without writing,
 locking, or scanning, prints one JSON line (`{"ok":true,"store":"sqlite"|"postgresql","pupils":<n>}`
@@ -20,19 +25,17 @@ Also reads an optional second source (`--second-names`, default `/var/lib/studio
 a regular non-symlink JSON list of strings, at most 1 MiB). When present, writes `roster-studio.json`
 beside `roster.json` (0600, using the same writer; names as `student_name`, values of digits, spaces
 and hyphens only as `student_id` with and without hyphens, at least 2 characters after trimming,
-placeholders excluded). Terms may leave this second list. Refuses with `second_names_unreadable`
-when the source is unreadable, a symlink, oversized, empty, or of another form, leaving any existing
-`roster-studio.json` untouched; when the source is absent, an existing `roster-studio.json` stays
-and is used.
+placeholders excluded). A source that is unreadable, a symlink, oversized, empty, or of another form
+is the fault `second_names_unreadable`; when it is absent, an existing `roster-studio.json` stays and
+is used.
 
-Also reads an optional third source (`--lms-cache`, default the LMS cache of edu-ops, a SQLite file
+Also reads a third source (`--lms-cache`, `""` for none, default the LMS cache of edu-ops, a SQLite file
 that another process writes; opened read-only). It takes the pupils' names from its JSON payloads
 (`student_name`, `studentName`, and `user_name` of the entries of a list `students`) and from columns
 `student_name` or `studentName`, and writes `roster-lms.json` by the same writer: names only, at least
-3 characters after trimming, without placeholders and the names in `LMS_NOT_PUPILS`. Terms may leave
-this list. Refuses with `lms_names_unreadable` when the source is unreadable, a symlink, or yields no
-name, leaving any existing `roster-lms.json` untouched; when the source is absent, that file stays
-and is used.
+3 characters after trimming, without placeholders and the names in `LMS_NOT_PUPILS`, which alone also
+leave the list. A source that is absent, unreadable or a symlink is the fault `lms_names_unreadable`,
+one with fewer than `LMS_MIN_NAMES` names `lms_names_few`.
 
 Then scans `origin/main` as last fetched (no network) in every Git clone directly under
 `/root/workspace/platforms` and in `/root/workspace/external/reference-docs` using
@@ -40,8 +43,8 @@ Then scans `origin/main` as last fetched (no network) in every Git clone directl
 today; a term of the second or third list counts only where the character before it is not a Hangul
 syllable (U+AC00..U+D7A3). In a clone of `LMS_COUNT_ONLY` the third list is counted apart
 (`lms_files`) and does not fail the run. Prints one JSON line of counts only (`pupils`, `terms`,
-`second_terms`, `lms_terms`, `written`, `repos`; never a path, term, name, id or slug). Exits 1 when an active repository holds a term or a
-refusal or scan error occurs, 0 otherwise. Clones in `RETIRED_REPOS` are counted with status
+`second_terms`, `lms_terms`, `written`, `faults`, `repos`; never a path, term, name, id or slug).
+Exits 1 when an active repository holds a term or a fault or scan error occurs, 0 otherwise. Clones in `RETIRED_REPOS` are counted with status
 `"retired"` and do not fail the run on hits.
 """
 from __future__ import annotations
@@ -72,6 +75,8 @@ LMS_ROSTER_NAME = "roster-lms.json"
 LMS_NAME_KEYS = ("student_name", "studentName")
 # In the cache but no pupil: the owner, who teaches there, and the word for a test account.
 LMS_NOT_PUPILS = frozenset({"박경찬", "테스트"})
+# The cache held 129 on 2026-12-31. A damaged or emptied cache is no clean list of a few.
+LMS_MIN_NAMES = 100
 # Private clones where an ordinary word of an old text equals one name of the third list (measured
 # 2026-12-31: one line in one file). The hooks still check every commit and push there.
 LMS_COUNT_ONLY = frozenset({"academy-platform"})
@@ -101,6 +106,10 @@ def _load_pupil_store():
 
 
 pupil_store = _load_pupil_store()
+
+
+class Fault(Exception):
+    """A refusal code. One of a source ends that list's update alone; any other ends the run."""
 
 
 def check_store_marker(academy_db: Path) -> dict[str, object]:
@@ -140,9 +149,8 @@ def check_store_cli(academy_db: Path) -> int:
     return 0
 
 
-def fail(code: str, rc: int = 1) -> None:
-    print(f"pupil-terms: {code}", file=sys.stderr)
-    sys.exit(rc)
+def fail(code: str) -> None:
+    raise Fault(code)
 
 
 def is_placeholder(term: str) -> bool:
@@ -409,14 +417,8 @@ def _lms_payload_names(payload: object) -> list[object]:
     return names
 
 
-def load_lms_names(path: Path) -> set[str] | None:
-    """Load pupils' names from the optional LMS cache; None when it is absent."""
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return None
-    except OSError:
-        fail("lms_names_unreadable")
+def load_lms_names(path: Path) -> set[str]:
+    """Load pupils' names from the LMS cache; fewer than LMS_MIN_NAMES are a fault of the source, no list."""
     names: set[str] = set()
     try:
         for kind, value in pupil_store.read_sqlite(path, _lms_rows):
@@ -426,8 +428,8 @@ def load_lms_names(path: Path) -> set[str] | None:
     except (pupil_store.PupilStoreError, ValueError, TypeError, RecursionError):
         fail("lms_names_unreadable")
     names = {n for n in names if not is_placeholder(n) and n not in LMS_NOT_PUPILS}
-    if not names:
-        fail("lms_names_unreadable")
+    if len(names) < LMS_MIN_NAMES:
+        fail("lms_names_few")
     return names
 
 
@@ -531,23 +533,23 @@ def open_lock(lock_path: Path) -> int:
         raise AssertionError("unreachable")
 
 
-def read_existing_target(target: Path) -> tuple[bytes | None, int | None, set[str]]:
+def read_existing_target(target: Path) -> tuple[bytes | None, int | None, list[dict[str, str]]]:
     """Read existing roster file if present; fail if symlink, non-regular, or invalid."""
     try:
         st = os.lstat(target)
     except FileNotFoundError:
-        return None, None, set()
+        return None, None, []
     except OSError:
         fail("target_unreadable")
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         fail("target_unreadable")
     try:
         raw = target.read_bytes()
-        data = json.loads(raw.decode("utf-8"), parse_int=str, parse_float=str)
-        terms = extract_roster_terms(data)
+        records = json.loads(raw.decode("utf-8"), parse_int=str, parse_float=str)
+        extract_roster_terms(records)
     except (OSError, ValueError, TypeError):
         fail("target_unreadable")
-    return raw, stat.S_IMODE(st.st_mode), terms
+    return raw, stat.S_IMODE(st.st_mode), records
 
 
 def write_roster_atomic(target: Path, payload: bytes) -> None:
@@ -582,22 +584,31 @@ def write_roster_atomic(target: Path, payload: bytes) -> None:
         fail("write_failed")
 
 
-def sync_roster(
-    target: Path, payload: bytes, new_terms: set[str], *, allow_drop: bool
-) -> bool:
-    """Write roster atomically if changed (checking mode 0600 and optionally terms_dropped)."""
-    existing_bytes, existing_mode, existing_terms = read_existing_target(target)
-    if not allow_drop and existing_terms - new_terms:
-        fail("terms_dropped")
-    if existing_bytes == payload:
-        if existing_mode != 0o600:
-            try:
-                os.chmod(target, 0o600)
-            except OSError:
-                fail("write_failed")
-        return False
-    write_roster_atomic(target, payload)
-    return True
+def add_to_roster(
+    target: Path, records: list[dict[str, str]], leave_out: frozenset[str] = frozenset()
+) -> tuple[bool, set[str], bool]:
+    """Write the records and every older one with a term they lack, for a name never leaves a list.
+
+    Only `leave_out`, the names that are no pupil's, may go. Returns whether the file was written,
+    the terms of the list, and whether the source lacked one of them.
+    """
+    existing_bytes, existing_mode, existing = read_existing_target(target)
+    new_terms = extract_roster_terms(records)
+    kept = [o for o in existing if extract_roster_terms([o]) - new_terms - leave_out]
+    merged = sorted(
+        records + kept, key=lambda o: (o.get("student_name", ""), o.get("student_id", ""))
+    )
+    terms = extract_roster_terms(merged)
+    payload = (json.dumps(merged, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if existing_bytes != payload:
+        write_roster_atomic(target, payload)
+        return True, terms, bool(kept)
+    if existing_mode != 0o600:
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            fail("write_failed")
+    return False, terms, bool(kept)
 
 
 def discover_repos(
@@ -796,6 +807,35 @@ def add_second_hits(
     return True
 
 
+def first_hits(repo: Path, terms_path: str, git_env: dict[str, str]) -> dict[bytes, int] | None:
+    """The files of origin/main with a term of the first list and their lines; None on error."""
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "grep",
+                "-a",
+                "-F",
+                "-c",
+                "-z",
+                "-f",
+                terms_path,
+                "refs/remotes/origin/main",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=git_env,
+        )
+        if proc.returncode not in (0, 1):
+            return None
+        return parse_grep_file_counts(proc.stdout, REF_PREFIX) if proc.returncode == 0 else {}
+    except (OSError, ValueError):
+        return None
+
+
 def scan_repos(
     repos: list[Path],
     terms: set[str],
@@ -894,44 +934,8 @@ def scan_repos(
                 hit_or_error = True
                 continue
 
-            try:
-                proc = subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(repo),
-                        "grep",
-                        "-a",
-                        "-F",
-                        "-c",
-                        "-z",
-                        "-f",
-                        terms1_path,
-                        "refs/remotes/origin/main",
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    env=git_env,
-                )
-            except OSError:
-                results.append(
-                    {"name": repo.name, "status": "error", "files": 0, "lines": 0}
-                )
-                hit_or_error = True
-                continue
-
-            hits: dict[bytes, int] = {}
-            repo_error = False
-            if proc.returncode == 1:
-                hits = {}
-            elif proc.returncode == 0:
-                try:
-                    hits = parse_grep_file_counts(proc.stdout, REF_PREFIX)
-                except ValueError:
-                    repo_error = True
-            else:
-                repo_error = True
+            hits = first_hits(repo, terms1_path, git_env) if terms1_bytes else {}
+            repo_error = hits is None
 
             count_only = repo.name in LMS_COUNT_ONLY
             wide, wide_path = (second, second_path) if count_only else (both, both_path)
@@ -973,6 +977,33 @@ def scan_repos(
     return results, hit_or_error
 
 
+def first_records(store, old) -> tuple[int, list[dict[str, str]]]:
+    """The number of pupils and the records of the first list, from the store and the legacy files."""
+    store_pupils, store_paired, store_names, store_ids, store_slugs = store
+    old_paired, old_names, old_ids = old
+    store_flat = (
+        {n for n, _ in store_paired}
+        | {i for _, i in store_paired}
+        | store_names
+        | store_ids
+        | store_slugs
+    )
+    only_old = (
+        sum(n not in store_flat and i not in store_flat for n, i in old_paired)
+        + len(old_names - store_flat)
+        + len(old_ids - store_flat)
+    )
+    records, terms = build_records(
+        store_paired | old_paired,
+        store_names | old_names,
+        store_ids | old_ids,
+        store_slugs,
+    )
+    if not terms:
+        fail("store_empty")
+    return len(store_pupils) + only_old, records
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(
         description="Build the pupil-terms rosters from the academy store and two further lists, and scan origin/main."
@@ -998,102 +1029,79 @@ def main() -> None:
     extra_repos = [DEFAULT_EXTRA_REPO] if args.extra_repo is None else args.extra_repo
     target = Path(args.target)
 
-    (
-        store_marker,
-        store_pupils,
-        store_paired,
-        store_names,
-        store_ids,
-        store_slugs,
-    ) = load_store(academy_db)
-    old_paired, old_names, old_ids = load_old_files(args.old_glob)
-    second_input = (
-        load_second_names(Path(args.second_names)) if args.second_names else None
-    )
-    lms_names = load_lms_names(Path(args.lms_cache)) if args.lms_cache else None
+    faults: list[str] = []
 
-    store_flat = (
-        {n for n, _ in store_paired}
-        | {i for _, i in store_paired}
-        | store_names
-        | store_ids
-        | store_slugs
-    )
-    extra_old_pupils = 0
-    for n, i in old_paired:
-        if n not in store_flat and i not in store_flat:
-            extra_old_pupils += 1
-    for n in old_names:
-        if n not in store_flat:
-            extra_old_pupils += 1
-    for i in old_ids:
-        if i not in store_flat:
-            extra_old_pupils += 1
+    def attempt(step, *step_args):
+        """The step's answer; None after a fault, which is reported while the other lists go on."""
+        try:
+            return step(*step_args)
+        except Fault as exc:
+            faults.append(str(exc))
+            print(f"pupil-terms: {exc}", file=sys.stderr)
+            return None
 
-    records, new_terms = build_records(
-        store_paired | old_paired,
-        store_names | old_names,
-        store_ids | old_ids,
-        store_slugs,
-    )
-    if not new_terms:
-        fail("store_empty")
+    def first_source():
+        marker, *store = load_store(academy_db)
+        return marker, *first_records(store, load_old_files(args.old_glob))
 
-    payload = (json.dumps(records, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    def second_source():
+        names = load_second_names(Path(args.second_names))
+        return None if names is None else build_records(set(), *names, set())[0]
 
-    second_payload: bytes | None = None
-    second_terms: set[str] = set()
-    if second_input is not None:
-        s_names, s_ids = second_input
-        second_records, second_terms = build_records(set(), s_names, s_ids, set())
-        if not second_terms:
-            fail("second_names_unreadable")
-        second_payload = (
-            json.dumps(second_records, ensure_ascii=False, indent=2) + "\n"
-        ).encode("utf-8")
+    def lms_source():
+        return build_records(set(), load_lms_names(Path(args.lms_cache)), set(), set())[0]
 
-    lms_payload: bytes | None = None
-    lms_terms: set[str] = set()
-    if lms_names is not None:
-        lms_records, lms_terms = build_records(set(), lms_names, set(), set())
-        lms_payload = (
-            json.dumps(lms_records, ensure_ascii=False, indent=2) + "\n"
-        ).encode("utf-8")
-
-    ensure_private_dirs(target)
-    lock_fd = open_lock(target.parent / ".lock")
-    try:
-        if check_store_marker(academy_db) != store_marker:
+    def write_first(marker, records):
+        if check_store_marker(academy_db) != marker:
             fail("store_moved")
-        written = sync_roster(target, payload, new_terms, allow_drop=False)
-        second_target = target.parent / SECOND_ROSTER_NAME
-        if second_payload is not None:
-            sync_roster(second_target, second_payload, second_terms, allow_drop=True)
-        else:
-            _, _, second_terms = read_existing_target(second_target)
-        lms_target = target.parent / LMS_ROSTER_NAME
-        if lms_payload is not None:
-            sync_roster(lms_target, lms_payload, lms_terms, allow_drop=True)
-        else:
-            _, _, lms_terms = read_existing_target(lms_target)
+        return add_to_roster(target, records)
 
-        repos, missing_extra = discover_repos(args.platforms_dir, extra_repos)
-        repo_results, hit_or_error = scan_repos(
-            repos, new_terms, target.parent, missing_extra, second_terms, lms_terms
-        )
-    finally:
-        os.close(lock_fd)
+    first = attempt(first_source)
+    second = attempt(second_source) if args.second_names else None
+    lms = attempt(lms_source) if args.lms_cache else None
+
+    try:
+        ensure_private_dirs(target)
+        lock_fd = open_lock(target.parent / ".lock")
+        try:
+            done = attempt(write_first, first[0], first[2]) if first else None
+            written = bool(done and done[0])
+            if done and done[2]:
+                # Kept, and told: a pupil does not leave the store's history.
+                attempt(fail, "terms_dropped")
+            terms = []
+            for path, records, leave_out in (
+                (target, None, frozenset()),
+                (target.parent / SECOND_ROSTER_NAME, second, frozenset()),
+                (target.parent / LMS_ROSTER_NAME, lms, LMS_NOT_PUPILS),
+            ):
+                added = attempt(add_to_roster, path, records, leave_out) if records else None
+                if added is None:
+                    kept = attempt(read_existing_target, path)
+                    added = (False, extract_roster_terms(kept[2]) if kept else set(), False)
+                terms.append(added[1])
+
+            repos, missing_extra = discover_repos(args.platforms_dir, extra_repos)
+            repo_results, hit_or_error = scan_repos(
+                repos, terms[0], target.parent, missing_extra, terms[1], terms[2]
+            )
+        finally:
+            os.close(lock_fd)
+    except Fault as exc:
+        print(f"pupil-terms: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     summary = {
-        "pupils": len(store_pupils) + extra_old_pupils,
-        "terms": len(new_terms),
-        "second_terms": len(second_terms),
-        "lms_terms": len(lms_terms),
+        "pupils": first[1] if first else None,
+        "terms": len(terms[0]),
+        "second_terms": len(terms[1]),
+        "lms_terms": len(terms[2]),
         "written": written,
+        "faults": faults,
         "repos": repo_results,
     }
     print(json.dumps(summary, ensure_ascii=False))
-    sys.exit(1 if hit_or_error else 0)
+    sys.exit(1 if hit_or_error or faults else 0)
 
 
 if __name__ == "__main__":

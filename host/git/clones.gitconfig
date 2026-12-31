@@ -10,3 +10,11 @@
 	# history began anew: pre-push lets only that root commit's history reach it,
 	# and nothing while the value is no full commit id.
 	publicRoot = park-kyungchan/academy-tools PENDING_ROOT
+	# Every repository that github/repositories.json calls public (the hook has no
+	# checkout to read it from; host/scripts/test-git-config.sh compares the two):
+	# a push to one is refused when the roster cannot be read, also behind AP_DOOR.
+	publicRepository = park-kyungchan/bible-commentary-station
+	publicRepository = park-kyungchan/kcpalantir-dashboard
+	publicRepository = park-kyungchan/lifecycle-corpus
+	publicRepository = park-kyungchan/lifecycle-platform
+	publicRepository = park-kyungchan/studio

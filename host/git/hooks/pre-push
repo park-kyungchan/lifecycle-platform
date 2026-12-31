@@ -8,6 +8,10 @@
 # objects whose one root commit is the recorded one, so that the history of an
 # older, private repository cannot reach it.
 #
+# After it, the form rule: a commit that the remote does not hold yet brings no
+# line with the form of a key or of a Korean mobile or resident number
+# (private_forms.py beside this file).
+#
 # It prints no roster term, no line of a diff, no roster value, no path that
 # holds a term and no address (it can hold a token); it makes no network call.
 # Terms are written only to a 0600 file from mktemp, removed on every exit, and
@@ -25,6 +29,11 @@ trap 'exit 1' HUP INT TERM
 
 roster_unreadable() {
   echo 'roster_unreadable: agents.roster names no readable roster that yields a name or an id' >&2
+  exit 1
+}
+
+forms_unreadable() {
+  echo 'forms_unreadable: private_forms.py beside this hook cannot be read or run' >&2
   exit 1
 }
 
@@ -52,9 +61,10 @@ printf '%s' "${2:-}" >"$address" || commits_unreadable
 #   2  roster unreadable: refused
 #   3  commits unreadable
 #   4  pass because AP_DOOR is set and roster is unreadable (never for a
-#      repository that agents.publicRoot lists)
+#      repository that agents.publicRoot or agents.publicRepository lists)
+#   5  forms unreadable: refused
 rc=0
-python3 -I - "$terms" "$refs" "${1:-}" "$address" <<'PY' || rc=$?
+python3 -I - "$terms" "$refs" "${1:-}" "$address" "${BASH_SOURCE[0]%/*}/private_forms.py" <<'PY' || rc=$?
 from collections import Counter
 import glob
 import json
@@ -64,6 +74,8 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
+import types
 import urllib.parse
 
 HEX_RE = re.compile(rb"^[0-9a-fA-F]+$")
@@ -85,6 +97,10 @@ class RosterError(Exception):
 
 
 class CommitsError(Exception):
+    pass
+
+
+class FormsError(Exception):
     pass
 
 
@@ -122,29 +138,35 @@ def address_path(address):
     return path, text
 
 
-def public_roots(address):
-    """The recorded roots when agents.publicRoot lists the repository of this address, else None.
+def listed(address, key):
+    """The values that the lines "<owner>/<repo> <value>" of a key give for this address, and whether it is unclear.
 
-    The host is not compared: an SSH alias of GitHub carries another name. Raises
-    ValueError when the address names github.com and a listed path in an unknown form.
+    The host is not compared: an SSH alias of GitHub carries another name. Unclear: the address
+    names github.com and a listed path in an unknown form.
     """
-    proc = git_run(["config", "--get-all", "agents.publicRoot"], check=False)
+    proc = git_run(["config", "--get-all", key], check=False)
     if proc.returncode not in (0, 1):
         raise CommitsError()
     path, text = address_path(address)
     squeezed = re.sub(r"/(?:\.?/)+", "/", text)
-    roots, unclear = set(), False
+    values, unclear = set(), False
     for line in proc.stdout.decode("utf-8", "surrogateescape").splitlines():
-        repo, _, root = line.strip().partition(" ")
+        repo, _, value = line.strip().partition(" ")
         repo = repo.lower()
         if not repo:
             continue
         if path == repo:
-            roots.add(root.strip().lower())
+            values.add(value.strip().lower())
         elif "github.com" in text and re.search(
             r"(?<![a-z0-9._-])" + re.escape(repo) + r"(?:\.git)*(?![a-z0-9._-])", squeezed
         ):
             unclear = True
+    return values, unclear
+
+
+def public_roots(address):
+    """The recorded roots when agents.publicRoot lists the repository of this address, else None; ValueError when unclear."""
+    roots, unclear = listed(address, "agents.publicRoot")
     if unclear:
         raise ValueError
     return roots or None
@@ -612,8 +634,59 @@ def check_range(terms_path, base_commit, local_commit, reported_paths, counted_t
     return refused
 
 
+def check_forms(forms_path, terms_path, updates, remote_name):
+    """The form rule, over the commits that the remote does not hold; what it holds already is not new."""
+    forms = types.ModuleType("private_forms")
+    try:
+        with open(forms_path, "rb") as handle:
+            exec(compile(handle.read(), forms_path, "exec"), forms.__dict__)
+    except BaseException as exc:
+        raise FormsError() from exc
+    with open(terms_path, "rb") as handle:
+        terms = [term for term in handle.read().split(b"\n") if term] or [b""]  # without a roster no path is shown
+    held = set(remote_tracking_commits(remote_name))
+    for _local_sha, _remote_ref, remote_sha in updates:
+        known = None if ZERO_RE.match(remote_sha) else resolve_commit(remote_sha, required=False)
+        held |= {known} if known else set()
+    wanted = [resolve_commit(local_sha) for local_sha, _remote_ref, _remote_sha in updates]
+    stdin = tempfile.TemporaryFile()
+    stdin.write("".join(c + "\n" for c in wanted + ["^" + c for c in sorted(held)]).encode("ascii"))
+    stdin.seek(0)
+    flags = ["-M" if flag == "--no-renames" else flag for flag in DIFF_FLAGS]
+    try:
+        proc = subprocess.Popen(
+            GIT_PREFIX + ["log", "--stdin", "--format=%x00%H", "--root", "-p", "--cc", "--src-prefix=a/", "--dst-prefix=b/"] + flags,
+            stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        raise CommitsError() from exc
+    commit = b""
+
+    def patch():
+        nonlocal commit
+        for line in proc.stdout:
+            if line.startswith(b"\0"):
+                commit = line[1:].strip()
+            yield line
+
+    found = {}
+    for path, line in forms.added_lines(patch()):
+        form = forms.guard_line(line)
+        if form:
+            found.setdefault(commit, Counter())[path, form] += 1
+    if proc.wait() != 0:
+        raise CommitsError()
+    for commit, counts in found.items():
+        end = b" (" + short_sha(commit.decode("ascii")).encode("ascii") + b")"
+        for line in forms.refusals(counts, b"private_form_pushed", terms, end):
+            emit_line(line)
+    if found:
+        emit_line(forms.WAY_OUT)
+    return bool(found)
+
+
 def main():
-    terms_path, refs_path, remote_name, address_file = sys.argv[1:5]
+    terms_path, refs_path, remote_name, address_file, forms_path = sys.argv[1:6]
     with open(refs_path, "rb") as handle:
         raw_lines = handle.read().splitlines()
     updates = []
@@ -635,7 +708,8 @@ def main():
 
     try:
         with open(address_file, encoding="utf-8", errors="surrogateescape") as handle:
-            roots = public_roots(handle.read())
+            address = handle.read()
+        roots = public_roots(address)
     except ValueError:
         emit_line(b"address_unclear: the address names a repository of agents.publicRoot in a form this check cannot read")
         return 1
@@ -645,12 +719,16 @@ def main():
             emit_line(refusal)
             return 1
 
+    passed = 0
     try:
         load_roster(terms_path)
     except Exception:
-        if os.environ.get("AP_DOOR") and roots is None:
-            return 4
-        raise RosterError()
+        if not os.environ.get("AP_DOOR") or roots is not None or any(listed(address, "agents.publicRepository")):
+            raise RosterError()
+        passed = 4
+    refused = check_forms(forms_path, terms_path, updates, remote_name)
+    if passed:
+        return 1 if refused else passed
 
     remote_commits = None
     plans = []
@@ -685,9 +763,8 @@ def main():
         plans.append((local_commit, range_pair, rev_stdin, label, tags))
 
     if not stream_has_hit(terms_path, jobs):
-        return 0
+        return 1 if refused else 0
 
-    refused = False
     checked_commits = set()
     for _local_commit, range_pair, rev_stdin, label, tags in plans:
         if label and grep_hit(terms_path, label):
@@ -720,6 +797,8 @@ except SystemExit:
     raise
 except RosterError:
     sys.exit(2)
+except FormsError:
+    sys.exit(5)
 except CommitsError:
     sys.exit(3)
 except BaseException:
@@ -734,5 +813,6 @@ case "$rc" in
     echo 'pre-push: roster check did not run here (AP_DOOR is set and roster is unreadable)' >&2
     exit 0
     ;;
+  5) forms_unreadable ;;
   *) commits_unreadable ;;
 esac
