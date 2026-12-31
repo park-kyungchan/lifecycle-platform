@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the daily pupil-terms rosters from the academy store and second list, and scan origin/main.
+"""Build the daily pupil-terms rosters from the academy store and two further lists, and scan origin/main.
 
 Reads names, slugs and ids read-only from the live academy store (SQLite or PostgreSQL, as named
 by `backend.json` beside `--academy-db`) via `scripts/ap_pupil_store.py` (tables `history` and
@@ -25,12 +25,22 @@ when the source is unreadable, a symlink, oversized, empty, or of another form, 
 `roster-studio.json` untouched; when the source is absent, an existing `roster-studio.json` stays
 and is used.
 
+Also reads an optional third source (`--lms-cache`, default the LMS cache of edu-ops, a SQLite file
+that another process writes; opened read-only). It takes the pupils' names from its JSON payloads
+(`student_name`, `studentName`, and `user_name` of the entries of a list `students`) and from columns
+`student_name` or `studentName`, and writes `roster-lms.json` by the same writer: names only, at least
+3 characters after trimming, without placeholders and the names in `LMS_NOT_PUPILS`. Terms may leave
+this list. Refuses with `lms_names_unreadable` when the source is unreadable, a symlink, or yields no
+name, leaving any existing `roster-lms.json` untouched; when the source is absent, that file stays
+and is used.
+
 Then scans `origin/main` as last fetched (no network) in every Git clone directly under
 `/root/workspace/platforms` and in `/root/workspace/external/reference-docs` using
 `git grep -a -F -c -z -f <0600 temp file>`, removed on every exit. The first list is searched as
-today; a term of the second list counts only where the character before it is not a Hangul syllable
-(U+AC00..U+D7A3). Prints one JSON line of counts only (`pupils`, `terms`, `second_terms`, `written`,
-`repos`; never a path, term, name, id or slug). Exits 1 when an active repository holds a term or a
+today; a term of the second or third list counts only where the character before it is not a Hangul
+syllable (U+AC00..U+D7A3). In a clone of `LMS_COUNT_ONLY` the third list is counted apart
+(`lms_files`) and does not fail the run. Prints one JSON line of counts only (`pupils`, `terms`,
+`second_terms`, `lms_terms`, `written`, `repos`; never a path, term, name, id or slug). Exits 1 when an active repository holds a term or a
 refusal or scan error occurs, 0 otherwise. Clones in `RETIRED_REPOS` are counted with status
 `"retired"` and do not fail the run on hits.
 """
@@ -57,6 +67,14 @@ DEFAULT_TARGET = "/var/lib/agent-platform/private/pupil-terms/roster.json"
 DEFAULT_SECOND_NAMES = "/var/lib/studio/export/names.json"
 SECOND_ROSTER_NAME = "roster-studio.json"
 SECOND_NAMES_MAX = 1024 * 1024
+DEFAULT_LMS_CACHE = "/var/lib/academy-read/edu-ops/edu-ops-cache.sqlite"
+LMS_ROSTER_NAME = "roster-lms.json"
+LMS_NAME_KEYS = ("student_name", "studentName")
+# In the cache but no pupil: the owner, who teaches there, and the word for a test account.
+LMS_NOT_PUPILS = frozenset({"박경찬", "테스트"})
+# Private clones where an ordinary word of an old text equals one name of the third list (measured
+# 2026-12-31: one line in one file). The hooks still check every commit and push there.
+LMS_COUNT_ONLY = frozenset({"academy-platform"})
 DEFAULT_PLATFORMS_DIR = "/root/workspace/platforms"
 DEFAULT_EXTRA_REPO = "/root/workspace/external/reference-docs"
 PLACEHOLDER_TERMS = frozenset(
@@ -354,6 +372,63 @@ def load_second_names(path: Path) -> tuple[set[str], set[str]] | None:
     if not (names_only or ids_only):
         fail("second_names_unreadable")
     return names_only, ids_only
+
+
+def _lms_rows(con) -> list[object]:
+    """Names in columns, and the JSON payloads that can hold one."""
+    rows: list[object] = []
+    tables = con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    for (table,) in tables:
+        quoted = '"' + table.replace('"', '""') + '"'
+        columns = {row[1] for row in con.execute(f"PRAGMA table_info({quoted})")}
+        for key in LMS_NAME_KEYS:
+            if key in columns:
+                found = con.execute(f'SELECT DISTINCT "{key}" FROM {quoted}')
+                rows.extend(("name", value) for (value,) in found)
+        if "payload_json" in columns:
+            found = con.execute(
+                f"SELECT payload_json FROM {quoted} WHERE instr(payload_json, 'student') > 0"
+            )
+            rows.extend(("json", value) for (value,) in found)
+    return rows
+
+
+def _lms_payload_names(payload: object) -> list[object]:
+    names: list[object] = []
+    todo = [payload]
+    while todo:
+        item = todo.pop()
+        if isinstance(item, list):
+            todo.extend(item)
+        elif isinstance(item, dict):
+            names.extend(item[key] for key in LMS_NAME_KEYS if key in item)
+            pupils = item.get("students")
+            if isinstance(pupils, list):
+                names.extend(p.get("user_name") for p in pupils if isinstance(p, dict))
+            todo.extend(item.values())
+    return names
+
+
+def load_lms_names(path: Path) -> set[str] | None:
+    """Load pupils' names from the optional LMS cache; None when it is absent."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        fail("lms_names_unreadable")
+    names: set[str] = set()
+    try:
+        for kind, value in pupil_store.read_sqlite(path, _lms_rows):
+            for name in [value] if kind == "name" else _lms_payload_names(json.loads(value)):
+                if isinstance(name, str):
+                    names.update(split_term(name, 3))
+    except (pupil_store.PupilStoreError, ValueError, TypeError, RecursionError):
+        fail("lms_names_unreadable")
+    names = {n for n in names if not is_placeholder(n) and n not in LMS_NOT_PUPILS}
+    if not names:
+        fail("lms_names_unreadable")
+    return names
 
 
 def build_records(
@@ -667,12 +742,67 @@ def scan_second_file(
     return has_hit2, total
 
 
+def encode_terms(terms: set[str]) -> tuple[bytes, ...]:
+    return tuple(
+        t.encode("utf-8") for t in sorted(terms) if t and "\n" not in t and "\x00" not in t
+    )
+
+
+def add_second_hits(
+    repo: Path,
+    terms_path: str,
+    terms2: tuple[bytes, ...],
+    terms1: tuple[bytes, ...],
+    hits: dict[bytes, int],
+    git_env: dict[str, str],
+) -> bool:
+    """Add to `hits` the files of origin/main where a term of `terms2` begins a word; False on error."""
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "grep",
+                "-a",
+                "-F",
+                "-l",
+                "-z",
+                "-f",
+                terms_path,
+                "refs/remotes/origin/main",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=git_env,
+        )
+    except OSError:
+        return False
+    if proc.returncode not in (0, 1):
+        return False
+    for raw_entry in proc.stdout.split(b"\x00"):
+        if not raw_entry:
+            continue
+        path = raw_entry.removeprefix(REF_PREFIX)
+        found = scan_second_file(
+            repo, path, terms2, terms1 if path in hits else None, git_env
+        )
+        if found is None:
+            return False
+        has_hit, total = found
+        if has_hit:
+            hits[path] = total
+    return True
+
+
 def scan_repos(
     repos: list[Path],
     terms: set[str],
     scratch_dir: Path,
     missing_extra: list[str] = (),
     second_terms: set[str] = (),
+    lms_terms: set[str] = (),
 ) -> tuple[list[dict[str, object]], bool]:
     results: list[dict[str, object]] = [
         {"name": name, "status": "error", "files": 0, "lines": 0}
@@ -715,20 +845,12 @@ def scan_repos(
 
     try:
         terms1_path = write_terms_file(terms)
-        terms1_bytes = tuple(
-            t.encode("utf-8")
-            for t in sorted(terms)
-            if t and "\n" not in t and "\x00" not in t
-        )
-        terms2_path: str | None = None
-        terms2_bytes: tuple[bytes, ...] = ()
-        if second_terms:
-            terms2_path = write_terms_file(second_terms)
-            terms2_bytes = tuple(
-                t.encode("utf-8")
-                for t in sorted(second_terms)
-                if t and "\n" not in t and "\x00" not in t
-            )
+        terms1_bytes = encode_terms(terms)
+        second, lms = encode_terms(second_terms), encode_terms(lms_terms)
+        both = encode_terms(set(second_terms) | set(lms_terms))
+        second_path = write_terms_file(second_terms) if second else None
+        lms_path = write_terms_file(lms_terms) if lms else None
+        both_path = write_terms_file(set(second_terms) | set(lms_terms)) if both else None
 
         git_env = {**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"}
         for repo in repos:
@@ -811,51 +933,15 @@ def scan_repos(
             else:
                 repo_error = True
 
-            if not repo_error and terms2_path is not None:
-                try:
-                    proc2 = subprocess.run(
-                        [
-                            "git",
-                            "-C",
-                            str(repo),
-                            "grep",
-                            "-a",
-                            "-F",
-                            "-l",
-                            "-z",
-                            "-f",
-                            terms2_path,
-                            "refs/remotes/origin/main",
-                        ],
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        env=git_env,
-                    )
-                except OSError:
-                    repo_error = True
-                else:
-                    if proc2.returncode == 0:
-                        for raw_entry in proc2.stdout.split(b"\x00"):
-                            if not raw_entry:
-                                continue
-                            path = (
-                                raw_entry[len(REF_PREFIX) :]
-                                if raw_entry.startswith(REF_PREFIX)
-                                else raw_entry
-                            )
-                            t1 = terms1_bytes if path in hits else None
-                            res2 = scan_second_file(
-                                repo, path, terms2_bytes, t1, git_env
-                            )
-                            if res2 is None:
-                                repo_error = True
-                                break
-                            has_hit2, total = res2
-                            if has_hit2:
-                                hits[path] = total
-                    elif proc2.returncode != 1:
-                        repo_error = True
+            count_only = repo.name in LMS_COUNT_ONLY
+            wide, wide_path = (second, second_path) if count_only else (both, both_path)
+            if not repo_error and wide_path is not None:
+                repo_error = not add_second_hits(
+                    repo, wide_path, wide, terms1_bytes, hits, git_env
+                )
+            lms_hits: dict[bytes, int] = {}
+            if not repo_error and count_only and lms_path is not None:
+                repo_error = not add_second_hits(repo, lms_path, lms, (), lms_hits, git_env)
 
             if repo_error:
                 results.append(
@@ -865,14 +951,15 @@ def scan_repos(
                 continue
 
             files, lines = len(hits), sum(hits.values())
-            results.append(
-                {
-                    "name": repo.name,
-                    "status": "retired" if is_retired else "ok",
-                    "files": files,
-                    "lines": lines,
-                }
-            )
+            entry: dict[str, object] = {
+                "name": repo.name,
+                "status": "retired" if is_retired else "ok",
+                "files": files,
+                "lines": lines,
+            }
+            if count_only and lms:
+                entry["lms_files"] = len(lms_hits)
+            results.append(entry)
             if not is_retired and (files > 0 or lines > 0):
                 hit_or_error = True
     except OSError:
@@ -888,11 +975,12 @@ def scan_repos(
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="Build the pupil-terms rosters from the academy store and second list, and scan origin/main."
+        description="Build the pupil-terms rosters from the academy store and two further lists, and scan origin/main."
     )
     ap.add_argument("--academy-db", default=DEFAULT_ACADEMY_DB)
     ap.add_argument("--old-glob", default=DEFAULT_OLD_GLOB)
     ap.add_argument("--second-names", default=DEFAULT_SECOND_NAMES)
+    ap.add_argument("--lms-cache", default=DEFAULT_LMS_CACHE)
     ap.add_argument("--target", default=DEFAULT_TARGET)
     ap.add_argument("--platforms-dir", default=DEFAULT_PLATFORMS_DIR)
     ap.add_argument("--extra-repo", action="append", default=None)
@@ -922,6 +1010,7 @@ def main() -> None:
     second_input = (
         load_second_names(Path(args.second_names)) if args.second_names else None
     )
+    lms_names = load_lms_names(Path(args.lms_cache)) if args.lms_cache else None
 
     store_flat = (
         {n for n, _ in store_paired}
@@ -963,6 +1052,14 @@ def main() -> None:
             json.dumps(second_records, ensure_ascii=False, indent=2) + "\n"
         ).encode("utf-8")
 
+    lms_payload: bytes | None = None
+    lms_terms: set[str] = set()
+    if lms_names is not None:
+        lms_records, lms_terms = build_records(set(), lms_names, set(), set())
+        lms_payload = (
+            json.dumps(lms_records, ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8")
+
     ensure_private_dirs(target)
     lock_fd = open_lock(target.parent / ".lock")
     try:
@@ -974,10 +1071,15 @@ def main() -> None:
             sync_roster(second_target, second_payload, second_terms, allow_drop=True)
         else:
             _, _, second_terms = read_existing_target(second_target)
+        lms_target = target.parent / LMS_ROSTER_NAME
+        if lms_payload is not None:
+            sync_roster(lms_target, lms_payload, lms_terms, allow_drop=True)
+        else:
+            _, _, lms_terms = read_existing_target(lms_target)
 
         repos, missing_extra = discover_repos(args.platforms_dir, extra_repos)
         repo_results, hit_or_error = scan_repos(
-            repos, new_terms, target.parent, missing_extra, second_terms
+            repos, new_terms, target.parent, missing_extra, second_terms, lms_terms
         )
     finally:
         os.close(lock_fd)
@@ -986,6 +1088,7 @@ def main() -> None:
         "pupils": len(store_pupils) + extra_old_pupils,
         "terms": len(new_terms),
         "second_terms": len(second_terms),
+        "lms_terms": len(lms_terms),
         "written": written,
         "repos": repo_results,
     }

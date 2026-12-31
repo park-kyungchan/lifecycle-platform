@@ -852,16 +852,17 @@ pass_if "pre-push mktemp fails with AP_DOOR: commits_unreadable" out_has '^commi
 py_body="$scratch/pre-push-body.py"
 sed -n "/^python3 -I - .*<<'PY'/,/^PY$/p" "$repo_root/git/hooks/pre-push" | sed '1d;$d' >"$py_body"
 pass_if "pre-push load_roster catches Exception not BaseException" \
-  python3 - "$py_body" "$scratch/terms-int" "$scratch/refs-int" <<'PY'
+  python3 - "$py_body" "$scratch/terms-int" "$scratch/refs-int" "$scratch/address-int" <<'PY'
 import sys
-body_path, terms_path, refs_path = sys.argv[1], sys.argv[2], sys.argv[3]
+body_path, terms_path, refs_path, address_path = sys.argv[1:5]
+open(address_path, "w").close()
 with open(refs_path, "wb") as f:
     f.write(b"refs/heads/main " + b"a" * 40 + b" refs/heads/main " + b"0" * 40 + b"\n")
 src = open(body_path, "r").read()
 # Replace load_roster with one raising KeyboardInterrupt; verify AP_DOOR=1 does not return 4 (pass).
 import os
 os.environ["AP_DOOR"] = "1"
-sys.argv = [body_path, terms_path, refs_path, "origin"]
+sys.argv = [body_path, terms_path, refs_path, "origin", address_path]
 ns = {}
 try:
     exec(compile(src.replace("def load_roster(terms_path):", "def load_roster(terms_path):\n    raise KeyboardInterrupt()\n\ndef _orig_load_roster(terms_path):"), body_path, "exec"), ns)
@@ -993,6 +994,195 @@ stage "$ws" enc.txt 'clean'
 git -C "$ws" commit -q --no-verify -m 'Ünal Bergström'
 push_try "$ws"
 meta_refused "pre-push non-UTF-8 logOutputEncoding" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+# --- 5z. pre-push: the root rule of agents.publicRoot --------------------------
+listed=park-kyungchan/academy-tools
+pass_if "clones file: the listed repository and its value" \
+  bash -c '[[ "$1" =~ ^park-kyungchan/academy-tools\ (PENDING_ROOT|[0-9a-f]{40})$ ]]' _ \
+  "$(git config --file "$repo_root/git/clones.gitconfig" --get-all agents.publicRoot)"
+record_root() { git config --file "$scratch/lib/clones.gitconfig" --replace-all agents.publicRoot "$listed $1"; }
+
+# A stand-in for ssh: a real push to the GitHub address ends in a local bare repository.
+tools_remote="$scratch/other/tools.git"
+cat >"$scratch/fake-ssh" <<SH
+#!/bin/sh
+for last; do :; done
+case "\$last" in git-receive-pack*) exec git-receive-pack "$tools_remote" ;; esac
+exit 1
+SH
+chmod 0755 "$scratch/fake-ssh"
+
+new_tools() { # a new history with one root and an old, private one with another
+  case_number=$((case_number + 1))
+  rm -rf -- "$tools_remote"
+  git init -q --bare -b main "$tools_remote"
+  tools="$scratch/work/tools-$case_number"
+  make_repo "$tools"
+  git -C "$tools" commit -q --allow-empty --no-verify -m 'second of the new history'
+  tools_root=$(git -C "$tools" rev-list --max-parents=0 HEAD)
+  git -C "$tools" checkout -q --orphan old
+  git -C "$tools" commit -q --allow-empty --no-verify -m 'root of the old private history'
+  git -C "$tools" commit -q --allow-empty --no-verify -m 'more of the old private history'
+  git -C "$tools" checkout -q main
+  git -C "$tools" remote add origin "git@github.com:$listed.git"
+  record_root "$tools_root"
+}
+tools_push() { # git options and push arguments, in $tools
+  rc=0
+  GIT_SSH_COMMAND="$scratch/fake-ssh" "${runner[@]}" -C "$tools" "$@" >"$scratch/out" 2>&1 || rc=$?
+}
+tools_refused() { # description, code
+  pass_if "$1: refused" not equals "$rc" 0
+  pass_if "$1: says $2" out_has "^$2: "
+  pass_if "$1: nothing arrived" equals "$(git -C "$tools_remote" for-each-ref | grep -c '' || true)" "${3:-0}"
+}
+
+new_tools
+tools_push push origin main
+pass_if "root rule: the new history passes" equals "$rc" 0
+pass_if "root rule: the new history arrived" \
+  equals "$(git -C "$tools_remote" rev-parse main)" "$(git -C "$tools" rev-parse main)"
+stage "$tools" term.txt 'Zelda Quillfeather'
+git -C "$tools" commit -q --no-verify -m bypass
+tools_push push origin main
+pass_if "root rule: the roster check still runs after it" out_has '^private_term_pushed@term.txt: 1 added lines'
+pass_if "root rule: roster check: exit status" not equals "$rc" 0
+git -C "$tools" reset -q --hard HEAD~1
+
+tools_push push origin old
+tools_refused "root rule: an old branch" foreign_history 1
+tools_push push origin main:side old:main2
+tools_refused "root rule: an old branch beside a good one" foreign_history 1
+git -C "$tools" tag old-light old
+tools_push push origin old-light
+tools_refused "root rule: a lightweight tag on the old history" foreign_history 1
+git -C "$tools" tag -a -m note old-note old
+tools_push push origin old-note
+tools_refused "root rule: an annotated tag on the old history" foreign_history 1
+git -C "$tools" checkout -q -b merged main
+git -C "$tools" merge -q --no-verify --allow-unrelated-histories -m 'both histories' old
+tools_push push origin merged
+tools_refused "root rule: the old history merged into a new branch" foreign_history 1
+
+# What makes the old history look new to Git does not help: a replacement, a graft.
+git -C "$tools" replace --graft "$(git -C "$tools" rev-list --max-parents=0 old)" "$tools_root"
+pass_if "(control) with the replacement Git sees one root" \
+  equals "$(git -C "$tools" rev-list --max-parents=0 old)" "$tools_root"
+tools_push push origin old
+tools_refused "root rule: a replaced root" foreign_history 1
+git -C "$tools" replace -d "$(git -C "$tools" replace -l)" >/dev/null
+printf '%s %s\n' "$(git -C "$tools" rev-list --max-parents=0 old)" "$tools_root" >"$tools/.git/info/grafts"
+tools_push push origin old
+tools_refused "root rule: a grafted root" foreign_history 1
+rm "$tools/.git/info/grafts"
+
+git -C "$tools" tag a-tree "$(git -C "$tools" rev-parse 'main^{tree}')"
+tools_push push origin a-tree
+tools_refused "root rule: a tag on something that is no commit" commits_unreadable 1
+lost=$(git -C "$tools" rev-parse old~1)
+mv "$tools/.git/objects/${lost:0:2}/${lost:2}" "$scratch/lost-object"
+tools_push push origin old
+tools_refused "root rule: an object that cannot be read" commits_unreadable 1
+mv "$scratch/lost-object" "$tools/.git/objects/${lost:0:2}/${lost:2}"
+
+tools_push push origin main:gone
+tools_push push origin :gone
+pass_if "root rule: a deletion passes" equals "$rc" 0
+
+# A shallow clone, whose cut commit looks like a root.
+full=$tools
+tools="$scratch/work/tools-shallow"
+git clone -q --depth 1 "file://$full" "$tools"
+git -C "$tools" remote set-url origin "git@github.com:$listed.git"
+record_root "$(git -C "$tools" rev-parse HEAD)"
+tools_push push origin HEAD:shallow
+tools_refused "root rule: a shallow clone" shallow_history 1
+
+# No recorded root yet: nothing but a deletion passes, and a second value in the clone does not loosen it.
+new_tools
+git -C "$tools" push -q "$tools_remote" main:gone
+for value in PENDING_ROOT "${tools_root:0:12}" ''; do
+  record_root "$value"
+  tools_push push origin main
+  tools_refused "root rule: recorded value '${value:0:7}'" public_root_pending 1
+done
+tools_push -c "agents.publicRoot=$listed $tools_root" push origin main
+tools_refused "root rule: a second value beside the pending one" public_root_pending 1
+tools_push push origin :gone
+pass_if "root rule: a deletion passes while the root is pending" equals "$rc" 0
+record_root "$tools_root"
+tools_push -c "agents.publicRoot=$listed $(git -C "$tools" rev-list --max-parents=0 old)" push origin old
+tools_refused "root rule: a second root beside the recorded one" foreign_history
+
+# The roster cannot be read: refused, also behind AP_DOOR; the root rule comes first.
+runner=(env AP_DOOR=1 git)
+tools_push -c "agents.roster=$scratch/nowhere/*.json" push origin main
+tools_refused "root rule: AP_DOOR with an unreadable roster" roster_unreadable
+tools_push -c "agents.roster=$scratch/nowhere/*.json" push origin old
+tools_refused "root rule: AP_DOOR, unreadable roster, old history" foreign_history
+runner=(git)
+
+# Every form of the address, given to the hook as Git gives it.
+address_try() { # address, branch
+  local sha
+  sha=$(git -C "$tools" rev-parse "$2")
+  rc=0
+  (cd "$tools" && printf 'refs/heads/%s %s refs/heads/%s %040d\n' "$2" "$sha" "$2" 0 \
+    | "$scratch/lib/hooks/pre-push" origin "$1") >"$scratch/out" 2>&1 || rc=$?
+}
+for address in "https://github.com/$listed" "https://github.com/$listed.git" "https://github.com/$listed/" \
+    "https://github.com/$listed.git/" "http://github.com/$listed" "HTTPS://GitHub.com/Park-KyungChan/Academy-Tools.GIT" \
+    "https://someone@github.com/$listed" "https://x-access-token:not-a-token@github.com/$listed.git" \
+    "https://www.github.com/$listed" "https://github.com:443/$listed.git" "https://github.com//$listed" \
+    "https://github.com/x/../$listed" "https://github.com/park%2Dkyungchan/academy-tools" \
+    "ssh://git@github.com/$listed.git" "ssh://git@github.com:22/$listed" "ssh://git@ssh.github.com:443/$listed.git" \
+    "git+ssh://git@github.com/$listed" "git@github.com:$listed.git" "git@github.com:$listed" "git@github.com:/$listed/" \
+    "github.com:$listed" "git@GitHub.com:PARK-KYUNGCHAN/ACADEMY-TOOLS" "git://github.com/$listed.git" \
+    "git@my-alias:$listed.git"; do
+  address_try "$address" old
+  pass_if "address $address: old history refused" equals "$rc" 1
+  pass_if "address $address: foreign_history alone" equals "$(sed 's/:.*//' "$scratch/out")" foreign_history
+  address_try "$address" main
+  pass_if "address $address: new history passes" equals "$rc" 0
+done
+for address in "ext::ssh git@github.com %S /$listed.git" "https://github.com/$listed/tree/main" \
+    "https://relay.example.invalid/github.com/$listed.git" "https::https://github.com/$listed" \
+    "https://someone:a%2Fb@github.com/$listed"; do
+  address_try "$address" main
+  pass_if "address $address: refused" equals "$rc" 1
+  pass_if "address $address: address_unclear alone" equals "$(sed 's/:.*//' "$scratch/out")" address_unclear
+done
+pass_if "address: no login in the output" not out_has 'someone|a%2Fb'
+for address in "https://github.com/$listed-old" "https://github.com/park-kyungchan/lifecycle-platform.git" \
+    "git@github.com:other/academy-tools.git" "$scratch/other/plain.git"; do
+  address_try "$address" old
+  pass_if "address $address: another repository keeps the roster check alone" equals "$rc" 0
+done
+
+# A clone outside every scope gets the hooks by its remote, read here from the system file itself.
+outside_n=0
+for address in "https://github.com/$listed" "https://github.com/$listed.git" "https://github.com/$listed/" \
+    "https://x-access-token:not-a-token@github.com/$listed.git" "ssh://git@github.com/$listed.git" \
+    "ssh://git@github.com:22/$listed" "git@github.com:$listed.git" "git@github.com:$listed"; do
+  outside_n=$((outside_n + 1))
+  outside="$scratch/other/tools-outside-$outside_n"
+  make_repo "$outside"
+  git -C "$outside" remote add upstream "$address"
+  pass_if "outside clone, $address: hooksPath" \
+    equals "$(env -u GIT_CONFIG_NOSYSTEM GIT_CONFIG_SYSTEM="$scratch/lib/system.gitconfig" GIT_CONFIG_GLOBAL=/dev/null \
+      git -C "$outside" config --get core.hooksPath || true)" "$scratch/lib/hooks"
+done
+tools="$scratch/other/tools-outside-7"
+git -C "$tools" commit -q --allow-empty -m 'root rule from outside'
+record_root "$(git -C "$full" rev-parse old)"
+tools_push push upstream main
+tools_refused "outside clone: a real push" foreign_history
+outside="$scratch/other/tools-outside-other"
+make_repo "$outside"
+git -C "$outside" remote add origin "https://github.com/$listed-old.git"
+pass_if "outside clone of another repository: no hooksPath" \
+  equals "$(git -C "$outside" config --get core.hooksPath || true)" ""
+rewrite "$repo_root/git/clones.gitconfig" "$scratch/lib/clones.gitconfig"
 
 # --- 6. work/studio-* scope and two roster files (roster.json + roster-studio.json) ---
 mkdir -p "$scratch/two-rosters" "$scratch/only-first" "$scratch/only-second"

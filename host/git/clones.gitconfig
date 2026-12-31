@@ -6,3 +6,7 @@
 	hooksPath = /usr/local/lib/agents-git/hooks
 [agents]
 	roster = /var/lib/agent-platform/private/pupil-terms/roster*.json
+	# "<owner>/<repo> <root commit>", one line for each public repository whose
+	# history began anew: pre-push lets only that root commit's history reach it,
+	# and nothing while the value is no full commit id.
+	publicRoot = park-kyungchan/academy-tools PENDING_ROOT

@@ -17,3 +17,18 @@
 	path = /usr/local/lib/agents-git/clones.gitconfig
 [includeIf "gitdir:/root/workspace/work/edu-lessons/"]
 	path = /usr/local/lib/agents-git/lessons.gitconfig
+# A clone anywhere on the host whose remote is a repository of agents.publicRoot
+# gets the hooks too (https, ssh:// and git@host: forms, any login, with or
+# without .git). Last, so that no line above takes them away.
+[includeIf "hasconfig:remote.*.url:**/park-kyungchan/academy-tools"]
+	path = /usr/local/lib/agents-git/clones.gitconfig
+[includeIf "hasconfig:remote.*.url:**/park-kyungchan/academy-tools.git"]
+	path = /usr/local/lib/agents-git/clones.gitconfig
+[includeIf "hasconfig:remote.*.url:**/park-kyungchan/academy-tools/"]
+	path = /usr/local/lib/agents-git/clones.gitconfig
+[includeIf "hasconfig:remote.*.url:**/park-kyungchan/academy-tools.git/"]
+	path = /usr/local/lib/agents-git/clones.gitconfig
+[includeIf "hasconfig:remote.*.url:*:park-kyungchan/academy-tools"]
+	path = /usr/local/lib/agents-git/clones.gitconfig
+[includeIf "hasconfig:remote.*.url:*:park-kyungchan/academy-tools.git"]
+	path = /usr/local/lib/agents-git/clones.gitconfig

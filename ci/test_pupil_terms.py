@@ -315,6 +315,7 @@ class PupilTermsTest(unittest.TestCase):
         platforms: str | None = None,
         extra: str | None = "",
         second_names: Path | None = None,
+        lms_cache: Path | None = None,
         env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         cmd = [
@@ -336,6 +337,8 @@ class PupilTermsTest(unittest.TestCase):
             str(self.tmp / "absent-second-names.json")
             if second_names is None
             else str(second_names),
+            "--lms-cache",
+            str(self.tmp / "absent-lms.sqlite") if lms_cache is None else str(lms_cache),
         ]
         return subprocess.run(
             cmd,
@@ -707,6 +710,9 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *sys.argv[1:]])
         for line in CONFINEMENT:
             self.assertIn(line, svc)
         self.assertIn("ReadWritePaths=-/var/lib/agent-platform/private", svc)
+        # The LMS cache is another account's 0600 file: root reads it, and nothing hides it.
+        for word in ("User=", "DynamicUser=", "CapabilityBoundingSet=", "InaccessiblePaths=", "TemporaryFileSystem="):
+            self.assertFalse(any(l.startswith(word) for l in svc), word)
         self.assertIn("Nice=19", svc)
         self.assertIn("IOSchedulingClass=idle", svc)
         self.assertIn("CPUQuota=15%", svc)
@@ -830,6 +836,8 @@ sys.argv = [
     "--target", {str(self.target)!r},
     "--platforms-dir", {str(self.platforms)!r},
     "--extra-repo", "",
+    "--second-names", "",
+    "--lms-cache", "",
 ]
 mod.main()
 """
@@ -902,6 +910,8 @@ sys.argv = [
     "--target", {str(self.target)!r},
     "--platforms-dir", {str(self.platforms)!r},
     "--extra-repo", "",
+    "--second-names", "",
+    "--lms-cache", "",
 ]
 mod.main()
 """
@@ -936,6 +946,8 @@ sys.argv = [
     "--target", {str(self.target)!r},
     "--platforms-dir", {str(self.platforms)!r},
     "--extra-repo", "",
+    "--second-names", "",
+    "--lms-cache", "",
 ]
 mod.main()
 """
@@ -1042,6 +1054,8 @@ sys.argv = [
     "--target", {str(self.target)!r},
     "--platforms-dir", blocked,
     "--extra-repo", "",
+    "--second-names", "",
+    "--lms-cache", "",
 ]
 mod.main()
 """
@@ -1290,6 +1304,158 @@ mod.main()
             shutil.rmtree(self.platforms / name)
         res_ok = self.run_script(second_names=second_src)
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+
+    def make_lms(self, payloads: list[object], *, wal: bool = False) -> Path:
+        path = self.tmp / "lms-cache.sqlite"
+        for name in (path.name, f"{path.name}-wal", f"{path.name}-shm"):
+            (self.tmp / name).unlink(missing_ok=True)
+        con = sqlite3.connect(path)
+        con.execute(
+            "CREATE TABLE cache_payload_envelope (cache_key TEXT PRIMARY KEY, payload_json TEXT NOT NULL)"
+        )
+        con.executemany(
+            "INSERT INTO cache_payload_envelope VALUES (?, ?)",
+            [
+                (f"k{n}", p if isinstance(p, str) else json.dumps(p, ensure_ascii=n % 2 == 0))
+                for n, p in enumerate(payloads)
+            ],
+        )
+        con.commit()
+        con.close()
+        return path
+
+    def test_lms_names_are_the_pupils_only_and_may_leave(self) -> None:
+        self.default_store()
+        roster = self.target.parent / "roster-lms.json"
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["lms_terms"], 0)
+        self.assertFalse(roster.exists())
+
+        lms = self.make_lms(
+            [
+                {"todayClass": [{"student_name": "  가상셋째 ", "group_name": "가상반이름"}]},
+                {"student": {"studentName": "가상넷째", "studentKey": 7}},
+                {"students": [{"user_key": 1, "user_name": "가상다섯"}, {"user_name": "test"}]},
+                {"staff": [{"user_name": "가상직원"}], "teacher_name": "가상교사", "name": "가상단원"},
+                {"student_name": "가나", "studentName": "test"},
+                {"student_name": "박경찬", "studentName": "테스트"},
+                {"student_name": None, "studentName": 1234567, "students": ["x", None]},
+            ]
+        )
+        con = sqlite3.connect(lms)
+        con.execute("CREATE TABLE extra (id INTEGER, student_name TEXT)")
+        con.execute("INSERT INTO extra VALUES (1, 'Orla Pennant')")
+        con.commit()
+        con.close()
+        r = self.run_script(lms_cache=lms)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            json.loads(roster.read_text(encoding="utf-8")),
+            [{"student_name": n} for n in ("Orla Pennant", "가상넷째", "가상다섯", "가상셋째")],
+        )
+        self.assertEqual(stat.S_IMODE(os.lstat(roster).st_mode), 0o600)
+        self.assertEqual(json.loads(r.stdout)["lms_terms"], 4)
+        self.assertNotIn("가상셋째", self.target.read_text(encoding="utf-8"))
+        for leak in ("Orla", "가상", "roster-lms.json", str(self.tmp)):
+            self.assertNotIn(leak, r.stdout + r.stderr)
+
+        # A name may leave.
+        lms = self.make_lms([{"student_name": "가상셋째"}])
+        self.assertEqual(self.run_script(lms_cache=lms).returncode, 0)
+        self.assertEqual(roster_terms(roster), {"가상셋째"})
+
+        # Absent source: the old file stays and is used.
+        lms.unlink()
+        kept = roster.read_bytes()
+        make_clone(self.platforms, "repo-kept", {"hit.txt": "가상셋째\n".encode()})
+        r = self.run_script(lms_cache=lms)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(roster.read_bytes(), kept)
+        self.assertEqual(json.loads(r.stdout)["lms_terms"], 1)
+
+    def test_lms_names_are_read_while_another_process_writes(self) -> None:
+        self.default_store()
+        lms = self.make_lms([{"student_name": "가상셋째"}])
+        writer = sqlite3.connect(lms, isolation_level=None)
+        self.addCleanup(writer.close)
+        writer.execute("PRAGMA journal_mode=WAL")
+        add = "INSERT INTO cache_payload_envelope VALUES (?, ?)"
+        writer.execute(add, ("late", json.dumps({"studentName": "가상넷째"})))
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute(add, ("open", json.dumps({"studentName": "가상다섯"})))
+        self.assertGreater(os.stat(f"{lms}-wal").st_size, 0)
+        r = self.run_script(lms_cache=lms)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # Committed only in the write-ahead log: seen; not committed: not seen.
+        self.assertEqual(
+            roster_terms(self.target.parent / "roster-lms.json"), {"가상셋째", "가상넷째"}
+        )
+        writer.execute("COMMIT")
+
+    def test_lms_names_unreadable_keeps_the_old_file(self) -> None:
+        self.default_store()
+        roster = self.target.parent / "roster-lms.json"
+        self.assertEqual(
+            self.run_script(lms_cache=self.make_lms([{"student_name": "가상셋째"}])).returncode, 0
+        )
+        kept = roster.read_bytes()
+
+        def refused(label: str, path: Path) -> None:
+            with self.subTest(case=label):
+                r = self.run_script(lms_cache=path)
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stderr, "pupil-terms: lms_names_unreadable\n")
+                self.assertEqual(r.stdout, "")
+                self.assertEqual(roster.read_bytes(), kept)
+
+        good = self.make_lms([{"student_name": "가상넷째"}])
+        link = self.tmp / "link.sqlite"
+        link.symlink_to(good)
+        refused("symlink", link)
+        refused("directory", self.old_dir)
+        damaged = self.tmp / "damaged.sqlite"
+        damaged.write_bytes(b"no database, student_name")
+        refused("no database", damaged)
+        refused("payload that is no JSON", self.make_lms(['{"student_name": "가상넷째"']))
+        refused("no name at all", self.make_lms([{"lesson": 1}]))
+        refused("only what is left out", self.make_lms([{"student_name": n} for n in ("test", "가나", "박경찬")]))
+
+    def test_lms_names_scan_word_start_and_count_only_clone(self) -> None:
+        self.default_store()
+        lms = self.make_lms([{"student_name": "가상셋째"}])
+        make_clone(self.platforms, "repo-inside-word", {"a.txt": "머가상셋째의 기록\n".encode()})
+        text = {"b.txt": "문단 가상셋째 정리\n".encode()}
+        make_clone(self.platforms, "academy-platform", text)
+        r = self.run_script(lms_cache=lms)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(
+            json.loads(r.stdout)["repos"],
+            [
+                {"name": "academy-platform", "status": "ok", "files": 0, "lines": 0, "lms_files": 1},
+                {"name": "repo-inside-word", "status": "ok", "files": 0, "lines": 0},
+            ],
+        )
+
+        # The same text anywhere else fails the run.
+        make_clone(self.platforms, "repo-word-start", text)
+        r = self.run_script(lms_cache=lms)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(
+            json.loads(r.stdout)["repos"][-1],
+            {"name": "repo-word-start", "status": "ok", "files": 1, "lines": 1},
+        )
+        shutil.rmtree(self.platforms / "repo-word-start")
+
+        # A term of the first two lists still fails the run in the counted clone.
+        second = self.tmp / "names.json"
+        second.write_text(json.dumps(["가상둘째"]), encoding="utf-8")
+        for body in (b"Zelda Quillfeather\n", "가상둘째\n".encode()):
+            shutil.rmtree(self.platforms / "academy-platform")
+            make_clone(self.platforms, "academy-platform", {"c.txt": body})
+            r = self.run_script(lms_cache=lms, second_names=second)
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(json.loads(r.stdout)["repos"][0]["files"], 1)
 
     def test_pg_reads_only_pg_ignores_stale_sqlite_and_handles_faults(self) -> None:
         # Stale SQLite file holds a different pupil than PostgreSQL.
