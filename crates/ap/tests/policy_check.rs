@@ -916,6 +916,10 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
                 &json!("/root/workspace/platforms/academy-platform")
             ),
             (
+                "park-kyungchan/academy-tools",
+                &json!("/root/workspace/platforms/academy-tools")
+            ),
+            (
                 "park-kyungchan/lifecycle-corpus",
                 &json!("/root/workspace/external/reference-docs")
             ),
@@ -965,6 +969,7 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
         json!({
             "park-kyungchan/lifecycle-platform": "/etc/agent-platform/credentials/stage-token-lifecycle-platform",
             "park-kyungchan/academy-platform": "/etc/agent-platform/credentials/stage-token-academy-platform",
+            "park-kyungchan/academy-tools": "/etc/agent-platform/credentials/stage-token-academy-tools",
             "park-kyungchan/lifecycle-corpus": "/etc/agent-platform/credentials/stage-token-lifecycle-corpus",
             "park-kyungchan/studio": "/etc/agent-platform/credentials/stage-token-studio"
         })

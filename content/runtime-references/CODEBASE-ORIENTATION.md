@@ -9,8 +9,10 @@ Read this when you do not know where a fact, a piece of code or the papers of a 
 | `ap`, the shared instructions (`content/`), the schema of the work store (`ontology/`), evaluations, delivery | `lifecycle-platform` | `/usr/local/bin/ap`, `/root/.agents/`, `/var/lib/agent-platform/` |
 | The Ontology engine, which knows no domain (`engine/`) | `lifecycle-platform` | `/usr/local/bin/ont`, `/var/lib/ontology-platform/` |
 | Policy and host configuration (`host/`, `deploy/`) | `lifecycle-platform` | `/etc/agent-platform/`, systemd units |
-| The Academy: lessons, memory, sources and its skills | `academy-platform` | its own scripts and `/root/.agents/skills/` |
+| The Academy: lessons, memory, sources and its skills | `academy-tools` | its own scripts and `/root/.agents/skills/` |
 | The design sources | `lifecycle-corpus` | `/root/workspace/external/reference-docs/` |
+
+- The old `academy-platform` is private, holds the history before `academy-tools`, and takes no new work.
 
 - `map.json` at the root of `lifecycle-platform` names every component with its files, specification and tests.
 - Search with `git grep` in the repository you mean, never over the whole host.

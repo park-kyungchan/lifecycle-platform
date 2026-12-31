@@ -992,8 +992,7 @@ class Files(unittest.TestCase):
 
         self.assertEqual(entries, [
             entry("park-kyungchan/lifecycle-platform", ["Swatinem/rust-cache@*"]),
-            entry("park-kyungchan/academy-platform", ["Swatinem/rust-cache@*", "oven-sh/setup-bun@*"],
-                  security_and_analysis=False),
+            entry("park-kyungchan/academy-tools", ["Swatinem/rust-cache@*", "oven-sh/setup-bun@*"]),
             entry("park-kyungchan/lifecycle-corpus", []),
             {
                 "repository": "park-kyungchan/studio",
@@ -1017,7 +1016,7 @@ class Files(unittest.TestCase):
             "park-kyungchan/lifecycle-corpus": "public",
             "park-kyungchan/bible-commentary-station": "public",
             "park-kyungchan/academy-platform": "private",
-            "park-kyungchan/academy-tools": "private",
+            "park-kyungchan/academy-tools": "public",
             "park-kyungchan/phone-harness-workspace": "private",
             "park-kyungchan/studio": "public",
             "park-kyungchan/kcpalantir-dashboard": "public",

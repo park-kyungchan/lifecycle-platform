@@ -202,7 +202,7 @@ that it opens itself (`/var/lib/academy-read/edu-ops-cache.sqlite`), so a marker
 The engine's domain `academy_read` is different: a marker makes the engine open no SQLite file of that directory
 (`unknown_domain`, the failure of 2026-12-19), so it gets the directory `/var/lib/ontology-platform/academy-read`
 without a marker. No job backs that directory up, because the domain can be made again: its schema is
-`ontology/academy-read.schema.json` of academy-platform, its rows come from `ont index` over the spool of LMS records
+`ontology/academy-read.schema.json` of academy-tools, its rows come from `ont index` over the spool of LMS records
 (`docs/academy-capture.md` there), and `edu-ops` runs no index into it (`cli.ts` passes `ontRunner: null`). On
 2026-12-24 it held no row. A row found at the move stops it (`cache_holds_rows`): then somebody uses the domain, and it
 needs a backup first.
