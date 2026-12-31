@@ -10,7 +10,7 @@ Purpose: the work schema's grants give each role the actions and functions it ap
   Every `action apply`, `action validate` and `action batch` request of `ap` carries the member `role`.
   Every `start_run` and `close_run` of a stage's run claims `dispatch` whatever verb drives the stage, the run's `role` parameter staying the stage's.
   Every other apply claims the role of its verb: `lead` for `ap request`, `ap intent` and `ap review`;
-  `dispatch` for `record_host_readings`, which `ap run` alone applies (at the probe of `specs/ap/run.md` R58);
+  `dispatch` for `record_host_readings`, which nothing applies any more (`specs/ap/run.md` R76);
   `deliver` for `ap deliver`;
   `watch` for `ap watch`;
   `measure` for `ap measure`;
