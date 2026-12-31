@@ -65,7 +65,7 @@ A step that ended as planned is no reason to ask. While you wait, park the act i
 | Collecting facts for lessons and documents | light Claude | beside their tools |
 | Counsel, attack, review | a fresh Opus 5.6 that did not write it | server |
 
-Before you give a piece away or take it back, read [orders.md](references/orders.md). One worker for each file area; who builds a thing neither writes nor judges its criterion. Wait inside one script or end the turn; no call only waits.
+Before you give a piece away or take it back, read [orders.md](references/orders.md). Its list of the rules that a strong model may skip covers this file too. One worker for each file area; who builds a thing neither writes nor judges its criterion. Wait inside one script or end the turn; no call only waits.
 
 Every pull request gets one look ([forms.md](references/forms.md), Looks), and what blocks is never put off. Done means that a named person or program used it once and the reading is recorded.
 
