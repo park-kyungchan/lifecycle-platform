@@ -47,6 +47,7 @@
     "scripts/ap-pupil-texts",
     "scripts/ap-shelf",
     "scripts/ap-shelf.json",
+    "scripts/ap-wall-count",
     "scripts/ap_morning_words.py",
     "scripts/ap_programs.py",
     "scripts/cloud-cost/**",
@@ -86,6 +87,7 @@
     "specs/ap/run-limits.md",
     "specs/ap/run.md",
     "specs/ap/shelf.md",
+    "specs/ap/wall-count.md",
     "tests/**"
   ]
 }
