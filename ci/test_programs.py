@@ -37,7 +37,8 @@ class ProgramsTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.live, cls.private = load_script("live_for_programs", "ap-live-copy"), load_script("private_for_programs", "ap-private-copy")
         cls.table = cls.live.table
-        cls.programs, cls.closed = cls.table.load(), cls.table.private_paths()
+        cls.programs = cls.table.load()
+        cls.closed = cls.table.private_paths(programs=cls.programs)
 
     def takes(self, path: str) -> bool:
         return self.live.takes(path, WORK, self.programs, self.closed)
@@ -164,6 +165,25 @@ class ProgramsTest(unittest.TestCase):
             self.assertEqual(closed("/w/t/x", "/w/t"), {"/w/t/x", "/w/t", "/v/d"})  # inside a tree that is copied whole
             for bad in (("/w/host/x",), ("/a/ws-old/x",), ("/w",), ("/w/bundles", "/w/host/x"), ("/w/bundles", "/v/t", "/w/host/x.db")):
                 with self.subTest(bad=bad), self.assertRaises(self.table.ProgramsError) as cm: closed(*bad)
+                self.assertEqual(str(cm.exception), "private_path_not_direct")
+
+    # spec: specs/ap/archive.md#R66
+    def test_only_a_named_real_may_lie_below_an_entry_that_a_private_program_holds(self) -> None:
+        row = {"also": [], "repositories": [], "data": "none"}
+        with tempfile.TemporaryDirectory() as tmp:
+            table, path = Path(tmp, "programs.json"), Path(tmp, "private.json")
+            table.write_text(json.dumps([{**row, "name": n, "directory": f"/w/{n}", "intent": n, "copy": c} for n, c in (("shut", "private"), ("host", "open"))]), encoding="utf-8")
+            programs = self.table.load(table)
+            def closed(tree: str, real: dict, known: tuple = programs, left: str = "/v/l") -> frozenset[str]:
+                path.write_text(json.dumps({"left_out": {left: "x"}, "copy": {"s": {"trees": [tree], "databases": []}}, "real": real}), encoding="utf-8")
+                return self.table.private_paths(path, ("/w", "/a/"), known)
+            for good in ("/w/shut/real", "/w/shut/x/real", "/a/shut-order/real"):
+                with self.subTest(good=good): self.assertEqual(closed(good, {good: "x"}), {good, "/v/l"})
+            for case, args in (("not named real", ("/w/shut/real", {})), ("another folder", ("/w/shut/rows", {})), ("an open program", ("/w/host/real", {"/w/host/real": "x"})),
+                               ("its finished work", ("/a/host-order/real", {"/a/host-order/real": "x"})), ("no program", ("/a/old/real", {"/a/old/real": "x"})),
+                               ("an outcome's name in work", ("/w/shut-order/real", {"/w/shut-order/real": "x"})), ("no table", ("/w/shut/real", {"/w/shut/real": "x"}, ())),
+                               ("left out below it", ("/w/shut/real", {"/w/shut/real": "x"}, programs, "/w/shut/x"))):
+                with self.subTest(case=case), self.assertRaises(self.table.ProgramsError) as cm: closed(*args)
                 self.assertEqual(str(cm.exception), "private_path_not_direct")
 
     # spec: specs/ap/archive.md#R67

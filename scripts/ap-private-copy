@@ -530,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
         table = _load_live_copy().table
         try:
             programs = table.load(opts.programs)
-            table.private_paths(opts.config, (opts.work_root, opts.archive_root))
+            table.private_paths(opts.config, (opts.work_root, opts.archive_root), programs)
         except table.ProgramsError as exc: raise CopyError(str(exc))
         add_program_sets(copy_sets, left_out, programs, os.path.normpath(opts.archive_root))
         if opts.recipient is None:
