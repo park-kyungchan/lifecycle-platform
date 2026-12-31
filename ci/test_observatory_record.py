@@ -5518,5 +5518,101 @@ class TestTimerRest(ObservatoryTestBase):
                 self.assertEqual(ctx.exception.code, 2)
 
 
+class TestObservatoryNullSessionPanes(ObservatoryTestBase):
+    AGY_KEY = "pane-" + hashlib.sha256(b'["term_agy_1","w93:pP"]').hexdigest()[:16]
+
+    def _agy(self, **over: object) -> dict:
+        return {
+            "agent_session": None,
+            "terminal_id": "term_agy_1",
+            "pane_id": "w93:pP",
+            "agent_status": "idle",
+            "terminal_title_stripped": "lead-agy-1",
+            "cwd": "/root/workspace/work/ws-agy-lead",
+            **over,
+        }
+
+    def _collect_agents(self, agents: list[dict]) -> tuple[bool, list[dict]]:
+        self.set_herdr_fixture({"payload": {"result": {"agents": agents}}})
+        res, inp = self.collect()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        assert inp is not None
+        return {s["id"]: s["ok"] for s in inp["sources"]}["panes"], inp["panes"]
+
+    # spec: specs/ap/observatory.md#R5
+    # spec: specs/ap/observatory.md#R11
+    def test_null_session_lead_stands_in_the_record_and_keeps_its_key(self) -> None:
+        self.set_ont_fixture(
+            {
+                "search": {
+                    "intent": [
+                        make_search_obj("intent", "w-agy", {"status": "confirmed", "directory": "/root/workspace/work/ws-agy-lead"}),
+                    ]
+                },
+                "log_applied_rows": [
+                    make_ont_log_row("row-agy", "2026-12-25T10:00:00Z", "draft_intent", parameters={"intent": "w-agy"}),
+                ],
+            }
+        )
+        claude = make_herdr_agent("claude-sess-1", "lead-claude-1", state="working", cwd="/root/workspace/work/ws-claude")
+        ok, moved = self._collect_agents([self._agy(cwd="/root/workspace/work/ws-before"), claude])
+        self.assertTrue(ok)
+        self.assertEqual({p["session"] for p in moved}, {self.AGY_KEY, "claude-sess-1"})
+        ok, panes = self._collect_agents([self._agy(), claude])
+        self.assertTrue(ok)
+        self.assertIn({"session": self.AGY_KEY, "name": "lead-agy-1", "state": "idle", "directory": "ws-agy-lead"}, panes)
+        names = json.loads((self.state / "names.json").read_text(encoding="utf-8"))
+        self.assertEqual(names, {self.AGY_KEY: "lead-agy-1", "claude-sess-1": "lead-claude-1"})
+
+        res = self.run_cli(["run", "--state", str(self.state), "--out", str(self.out), "--now", READ_AT])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        leads = {ld["name"]: ld for ld in json.loads(self.out.read_text(encoding="utf-8"))["leads"]}
+        self.assertEqual(
+            leads["lead-agy-1"],
+            {"name": "lead-agy-1", "role": "lead-agy", "state": "idle", "works": [0], "last_at": None, "acts": None},
+        )
+        self.assertEqual(leads["lead-claude-1"]["acts"], 0)
+
+    # spec: specs/ap/observatory.md#R5
+    def test_null_session_pane_without_usable_ids_is_left_out(self) -> None:
+        good = self._agy()
+        for label, bad, want_ok in (
+            ("no ids", {"terminal_id": None, "pane_id": None}, True),
+            ("empty ids", {"terminal_id": "", "pane_id": ""}, True),
+            ("white space", {"pane_id": "   "}, False),
+            ("number as pane", {"pane_id": 0}, False),
+            ("number as terminal", {"terminal_id": 456}, False),
+        ):
+            with self.subTest(ids=label):
+                ok, panes = self._collect_agents([self._agy(terminal_title_stripped="lead-bad-1", **bad), good])
+                self.assertEqual(ok, want_ok)
+                self.assertEqual([p["session"] for p in panes], [self.AGY_KEY])
+        absent = self._agy(terminal_id="term_other")
+        del absent["agent_session"]
+        ok, panes = self._collect_agents([absent, good])
+        self.assertTrue(ok)
+        self.assertEqual([p["session"] for p in panes], [self.AGY_KEY])
+
+        # One id is enough, a title that is no Lead's name is never kept, and a lone surrogate stops nothing.
+        ok, panes = self._collect_agents([self._agy(terminal_id="\ud800", pane_id=None, terminal_title_stripped="some free title")])
+        self.assertTrue(ok)
+        self.assertEqual(len(panes), 1)
+        self.assertRegex(panes[0]["session"], r"^pane-[0-9a-f]{16}$")
+        self.assertIsNone(panes[0]["name"])
+
+    # spec: specs/ap/observatory.md#R11
+    def test_acts_are_null_only_while_no_session_of_the_role_is_known(self) -> None:
+        row = make_log_row("r1", "2026-12-25T10:00:00Z", "draft_intent", p={"intent": "w-a"})
+        row.update(role="lead", session="sess-real")
+        inp = make_inputs(intents=[make_intent("w-a", status="confirmed")], log=[row])
+        inp["panes"] = [{"session": self.AGY_KEY, "name": "lead-agy-2", "state": "working", "directory": None}]
+        inp["names"] = {self.AGY_KEY: "lead-agy-2"}
+        _, rec = self.project(inp)
+        self.assertEqual([(ld["name"], ld["acts"], ld["last_at"]) for ld in rec["leads"]], [("lead-agy-2", None, None)])
+        inp["names"] = {self.AGY_KEY: "lead-agy-2", "sess-real": "lead-agy-1"}
+        _, rec = self.project(inp)
+        self.assertEqual([(ld["name"], ld["acts"], ld["last_at"]) for ld in rec["leads"]], [("lead-agy-2", 1, "2026-12-25T10:00:00Z")])
+
+
 if __name__ == "__main__":
     unittest.main()

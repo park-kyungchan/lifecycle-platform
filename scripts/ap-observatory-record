@@ -81,6 +81,7 @@ KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,95}$")
 EXPLAIN_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
 LEAD_RE = re.compile(r"^lead-[a-z0-9-]{1,48}$")
 LEAD_NUM_RE = re.compile(r"^(lead-[a-z0-9-]+)-([0-9]+)$")
+PANE_KEY_RE = re.compile(r"^pane-[0-9a-f]{16}$")
 UNIT_RE = re.compile(r"^[A-Za-z0-9@._-]{1,64}$")
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX40_ANY_RE = re.compile(r"[0-9a-fA-F]{40,}")
@@ -455,6 +456,13 @@ def collect_store_heads(win_from: dt.datetime, read_at_dt: dt.datetime) -> tuple
         findings.sort(key=lambda x: x["key"])
     return heads_ok, alerts_ok, heads_data, findings
 
+def pane_key(agent: dict) -> tuple[bool, str | None]:
+    # R5: key of a pane whose agent_session is null (Antigravity); (False, None) when an id is not of its form
+    ids = ["" if (v := agent.get(k)) is None else v for k in ("terminal_id", "pane_id")]
+    if not all(isinstance(v, str) and (not v or v.strip()) for v in ids): return False, None
+    if not any(ids): return True, None
+    return True, "pane-" + hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode("ascii")).hexdigest()[:16]
+
 def collect_panes() -> tuple[bool, list[dict] | None]:
     rc, out = run_cmd(["herdr", "agent", "list"])
     if rc != 0 or not out: return False, None
@@ -465,13 +473,17 @@ def collect_panes() -> tuple[bool, list[dict] | None]:
     panes_ok, panes = True, []
     for a in agents:
         if not isinstance(a, dict): panes_ok = False; continue
-        ag_s = a.get("agent_session")
-        if ag_s is None: continue
-        if not isinstance(ag_s, dict): panes_ok = False; continue
-        rv = ag_s.get("value")
-        if rv is None or rv == "": continue
-        sess = norm_key(rv)
-        if sess is None: panes_ok = False; continue
+        if "agent_session" not in a: continue
+        ag_s = a["agent_session"]
+        if ag_s is None:
+            id_ok, sess = pane_key(a)
+            if sess is None: panes_ok = panes_ok and id_ok; continue
+        else:
+            if not isinstance(ag_s, dict): panes_ok = False; continue
+            rv = ag_s.get("value")
+            if rv is None or rv == "": continue
+            sess = norm_key(rv)
+            if sess is None: panes_ok = False; continue
         rs, raw_name = a.get("agent_status"), a.get("terminal_title_stripped")
         name = raw_name if parse_lead(raw_name) is not None else None
         panes.append({"session": sess, "name": name, "state": rs if rs in PANE_STATES else "unknown", "directory": work_dir(a.get("cwd"), False)})
@@ -1173,6 +1185,8 @@ def project_inputs(inputs: dict) -> dict:
         if (ls := ne_str(it.get("lead_session"))) and (lr := sess_role.get(ls)): rs.append(lr); kept_roles.add(lr)
         if (wd := ne_str(it.get("directory"))): rs.extend(r for r in sorted(living) if living[r][3] == wd and r not in rs)
         wl_roles[wk] = rs
+    # R11: a role known by pane keys alone has no session in the log, so its acts are not measured
+    unread_roles = {r for s, r in sess_role.items() if PANE_KEY_RE.fullmatch(s)} - {r for s, r in sess_role.items() if not PANE_KEY_RE.fullmatch(s)}
     r_acts, r_last = {}, {}
     for at, _, row, _ in applied:
         if row.get("role") == "lead" and (r := sess_role.get(row.get("session"))):
@@ -1186,7 +1200,7 @@ def project_inputs(inputs: dict) -> dict:
         wl_idx[wk] = [lead_idx[r] for r in wl_roles[wk] if r in lead_idx][:MAX_LEADS]
         for r in wl_roles[wk]:
             if r in l_works and len(l_works[r]) < MAX_WORKS: l_works[r].append(wi)
-    leads = [{"name": living[r][1] if r in living else role_max[r][1], "role": r, "state": living[r][2] if r in living else "gone", "works": l_works[r], "last_at": r_last.get(r), "acts": r_acts.get(r, 0)} for r in lead_roles]
+    leads = [{"name": living[r][1] if r in living else role_max[r][1], "role": r, "state": living[r][2] if r in living else "gone", "works": l_works[r], "last_at": r_last.get(r), "acts": None if r in unread_roles else r_acts.get(r, 0)} for r in lead_roles]
 
     # R14: waits (open questions and interview rounds)
     raw_waits = []
