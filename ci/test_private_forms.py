@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FORMS = ROOT / "host" / "git" / "hooks" / "private_forms.py"
 MOBILE = ("010", "0283", "5163")
 RRN = "990909-" + "3482915"
+JWT = "eyJ" + "q7Rz2L" * 4 + ".eyJ" + "q7Rz2L" * 4 + "." + "q7Rz2L" * 4
 KEY = "s" + "k-" + "q7Rz2Lx9" * 5
 
 
@@ -38,7 +39,16 @@ class GuardFormTest(unittest.TestCase):
             ("kr_mobile", "+82 " + "-".join(MOBILE)[1:]),
             ("kr_mobile", "+82-(0)" + "-".join(MOBILE)[1:]),
             ("kr_mobile", "010-0000-0000 and " + "-".join(MOBILE)),
+            ("kr_mobile", " - ".join(MOBILE)),
+            ("kr_mobile", "({}) {}-{}".format(*MOBILE)),
+            ("kr_mobile", "{}({}){}".format(*MOBILE)),
+            ("kr_mobile", "+82 (0)" + " - ".join(MOBILE)[1:]),
+            ("kr_mobile", '"first\\n' + "".join(MOBILE) + '\\n"'),
+            ("kr_mobile", "\\t" + "".join(MOBILE)),
             ("rrn", f"주민번호 {RRN}"),
+            *(("rrn", f"외국인등록번호 990909-{digit}482915") for digit in "5678"),
+            ("web_token", f"Authorization: Bearer {JWT}"),
+            ("web_token", f"curl -H 'authorization: bearer {JWT}'"),
             ("model_key", KEY),
             ("model_key", "AI" + "za" + "q7Rz2" * 8),
             ("github_token", "g" + "hp_" + "q7Rz2L" * 6),
@@ -60,6 +70,8 @@ class GuardFormTest(unittest.TestCase):
             "010-8765-4321", "000000-0000000", "900101-1234567", "900101-1000000",
             "id_" + "".join(MOBILE), "a" + "".join(MOBILE) + "f", "0." + "".join(MOBILE), "1" + "".join(MOBILE),
             "9913" + "09-3482915",  # no such month
+            "990909-" + "9482915", "(010) 0000-0000", "010 - 1234 - 5678", "\\n01012345678", "2" + " - ".join(MOBILE),
+            "Bearer eyJ" + "q7Rz2L" * 4 + ".eyJ" + "q7Rz2L" * 4, "Bearer " + JWT + "example",
             "s" + "k-example-" + "q7Rz2Lx9" * 5, "TOK" + "EN=fake" + "q7Rz2Lx9" * 5,
             '"tok' + 'en": "eyJ' + "q7Rz2L" * 4 + ".eyJ" + "q7Rz2L" * 4 + '.!"',  # a token without a signature
             "tok" + "en = read_the_file(path)", "someone@corp.kr", "2026-12-31T08:25:54Z",
@@ -79,6 +91,14 @@ class GuardFormTest(unittest.TestCase):
             list(forms.added_lines(patch.splitlines(keepends=True))),
             [(b"x y.txt", b"new"), (b"x y.txt", b"++ b/not a header"), (b"m.txt", b"both lack")],
         )
+
+    def test_a_path_that_holds_a_form_is_not_shown(self) -> None:
+        number = "".join(MOBILE)
+        for path, shown in ((f"{number}.txt", False), (f"kim_{number}/a", False), (f"{RRN}.md", False), ("a/b.txt", True), ("icon@2x.png", True)):
+            with self.subTest(shown=shown):
+                self.assertEqual(forms.path_holds_form(path.encode()), not shown)
+                found = forms.Counter({(path.encode(), "rrn"): 2})
+                self.assertEqual(forms.refusals(found, b"code", []), [b"code" + (b"@" + path.encode() if shown else b"") + b": 2 added lines hold the form rrn"])
 
     def test_both_runners_read_this_file(self) -> None:
         for name in ("ap-batch-vertex", "ap-batch-claude"):

@@ -13,7 +13,7 @@
 # (private_forms.py beside this file).
 #
 # It prints no roster term, no line of a diff, no roster value, no path that
-# holds a term and no address (it can hold a token); it makes no network call.
+# holds a term or a form and no address (it can hold a token); it makes no network call.
 # Terms are written only to a 0600 file from mktemp, removed on every exit, and
 # reach grep only through `grep -f` of that file.
 set +x
@@ -492,10 +492,27 @@ def grep_hit(terms_path, data):
     return grep_count(terms_path, data) > 0
 
 
-def sanitize_path(path_bytes):
-    # Replace ASCII control bytes with '?' without decoding errors.
-    cleaned = bytes(b if 0x20 <= b != 0x7F else ord("?") for b in path_bytes)
-    return cleaned
+def load_forms(forms_path):
+    """private_forms.py as a module; a file that is empty or lacks what is used here is as broken as one that is not there."""
+    forms = types.ModuleType("private_forms")
+    try:
+        with open(forms_path, "rb") as handle:
+            exec(compile(handle.read(), forms_path, "exec"), forms.__dict__)
+        for name in ("added_lines", "guard_line", "path_holds_form", "refusals", "WAY_OUT"):
+            getattr(forms, name)
+    except BaseException as exc:
+        raise FormsError() from exc
+    return forms
+
+
+FORMS = None
+
+
+def at_path(path_bytes):
+    """"@<path>" for a refusal, with '?' for ASCII control bytes; nothing for a path that holds a form itself."""
+    if FORMS is not None and FORMS.path_holds_form(path_bytes):
+        return b""
+    return b"@" + bytes(b if 0x20 <= b != 0x7F else ord("?") for b in path_bytes)
 
 
 def short_sha(commit):
@@ -588,8 +605,7 @@ def check_commit(terms_path, commit, reported_paths, counted_term_paths):
                 added = extract_added_lines(p_diff, len(parents))
             n = grep_count(terms_path, added)
             if n > 0:
-                shown = sanitize_path(p)
-                emit_line(b"private_term_pushed@" + shown + f": {n} added lines hold a roster name or id (".encode("ascii") + short + b")")
+                emit_line(b"private_term_pushed" + at_path(p) + f": {n} added lines hold a roster name or id (".encode("ascii") + short + b")")
                 reported_paths.add(p)
                 refused = True
     return refused
@@ -627,21 +643,14 @@ def check_range(terms_path, base_commit, local_commit, reported_paths, counted_t
             added = extract_added_lines(range_diff(base_commit, local_commit, p), 1)
             n = grep_count(terms_path, added)
             if n > 0:
-                shown = sanitize_path(p)
-                emit_line(b"private_term_pushed@" + shown + f": {n} added lines hold a roster name or id (".encode("ascii") + short + b")")
+                emit_line(b"private_term_pushed" + at_path(p) + f": {n} added lines hold a roster name or id (".encode("ascii") + short + b")")
                 reported_paths.add(p)
                 refused = True
     return refused
 
 
-def check_forms(forms_path, terms_path, updates, remote_name):
+def check_forms(forms, terms_path, updates, remote_name):
     """The form rule, over the commits that the remote does not hold; what it holds already is not new."""
-    forms = types.ModuleType("private_forms")
-    try:
-        with open(forms_path, "rb") as handle:
-            exec(compile(handle.read(), forms_path, "exec"), forms.__dict__)
-    except BaseException as exc:
-        raise FormsError() from exc
     with open(terms_path, "rb") as handle:
         terms = [term for term in handle.read().split(b"\n") if term] or [b""]  # without a roster no path is shown
     held = set(remote_tracking_commits(remote_name))
@@ -726,7 +735,9 @@ def main():
         if not os.environ.get("AP_DOOR") or roots is not None or any(listed(address, "agents.publicRepository")):
             raise RosterError()
         passed = 4
-    refused = check_forms(forms_path, terms_path, updates, remote_name)
+    global FORMS
+    FORMS = load_forms(forms_path)
+    refused = check_forms(FORMS, terms_path, updates, remote_name)
     if passed:
         return 1 if refused else passed
 

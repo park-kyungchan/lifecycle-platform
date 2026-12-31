@@ -2844,7 +2844,7 @@ class ObservatoryWordsCliTest(unittest.TestCase):
         fake_jwt = "eyJ" + ("a" * 14) + ".eyJ" + ("b" * 14) + ".sig"
         fake_bearer = "Bearer " + "syn-" + ("b1" * 10)
         fake_mobile = "-".join(("010", "0000", "0000"))
-        # _RRN_RE requires [1-4] as the 7th digit after the hyphen, so 000000-1000000 is the nearest synthetic form.
+        # RRN_RE requires [1-8] as the 7th digit after the hyphen, so 000000-1000000 is the nearest synthetic form.
         fake_rrn = "-".join(("000000", "1000000"))
         money_krw_sign = "1,200\uc6d0"
         money_30manwon = "30\ub9cc\uc6d0"

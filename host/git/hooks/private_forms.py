@@ -11,7 +11,8 @@ Two readers with two rules:
 
 As a program, `private_forms.py <file of roster terms>` reads one staged diff on standard input and
 prints one refusal for each path and form: exit 10 without one, 11 with one, so that an empty or a
-broken copy of this file, which ends otherwise, passes nothing. Nothing here prints or returns a
+broken copy of this file, which ends otherwise, passes nothing. `private_forms.py --path` reads one
+path and says by the same two whether it holds a form itself and is not to be shown. Nothing here prints or returns a
 matched value. Installed as /usr/local/lib/agents-git/hooks/private_forms.py.
 """
 from __future__ import annotations
@@ -49,7 +50,7 @@ _NAME_RE = re.compile(r"(?ai:" + "|".join(_ASSIGNED_NAMES) + r")[A-Za-z0-9_.-]*"
 _VALUE_RUN_RE = re.compile(r"[A-Za-z0-9+/=_.~-]+")
 _ASCII_DIGIT_RE = re.compile(r"[0-9]")
 _ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
-RRN_RE = re.compile(r"(?<![0-9])[0-9]{6}-[1-4][0-9]{6}(?![0-9])")
+RRN_RE = re.compile(r"(?<![0-9])[0-9]{6}-[1-8][0-9]{6}(?![0-9])")  # 5 to 8: a registered foreigner
 KR_MOBILE_RE = re.compile(
     r"(?<![0-9])01[016789][- ]?[0-9]{3,4}[- ]?[0-9]{4}(?![0-9])"
 )
@@ -120,22 +121,26 @@ def scan_string(text: str) -> str | None:
 
 # --- the guard: forms in lines that are new --------------------------------------
 
-# With +82 too. A run of digits glued to a letter, or behind a decimal point, is an identifier or a
-# fraction and no telephone number (measured: 12 such in the last 200 commits of one clone).
+# With +82 too, and up to three spaces, points, hyphens and brackets between its parts. A run of
+# digits glued to a letter, or behind a decimal point, is an identifier or a fraction and no
+# telephone number (measured: 12 such in the last 200 commits of one clone); the letter of an
+# escape, as in "\n010...", is no such letter.
 _GUARD_MOBILE_RE = re.compile(
-    r"(?:(?<![0-9])0|\+82[ .-]?(?:\(?0\)?)?[ .-]?)1[016789]([ .-]?)([0-9]{3,4})[ .-]?([0-9]{4})(?![0-9])"
+    r"(?:(?<![0-9])0|\+82[ ().-]{0,3}(?:0[ ().-]{0,3})?)1[016789][ ().-]{0,3}([0-9]{3,4})[ ().-]{0,3}([0-9]{4})(?![0-9])"
 )
-_GLUED_BEFORE_RE = re.compile(r"(?:[A-Za-z_]|[0-9]\.)\Z")
+_GLUED_BEFORE_RE = re.compile(r"(?:(?<!\\)[A-Za-z_]|[0-9]\.)\Z")
 _GLUED_AFTER_RE = re.compile(r"[A-Za-z_]|\.[0-9]")
 # header.payload with no signature behind it opens nothing.
 _UNSIGNED_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.?")
+# One with a signature needs no name of a secret before it: it stands behind "Bearer" or alone.
+_SIGNED_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}")
 _RUNS = "01234567890 9876543210"
 _INVENTED_WORD_RE = re.compile(r"(?i)fake|dummy|example|synthetic|invented|placeholder|redacted")
 # Byte strings one of which stands in every line that can hold a form; the rest is not decoded.
 _KEY_HINTS = (b"PRIVATE KEY", b"ghp_", b"gho_", b"ghs_", b"ghu_", b"ghr_", b"github_pat_", b"sk-", b"AIza",
-              b"GOCSPX-", b"tskey-")
+              b"GOCSPX-", b"tskey-", b".eyJ")
 _NAME_HINTS = tuple(name.encode("ascii") for name in _ASSIGNED_NAMES)
-_NUMBER_HINT_RE = re.compile(rb"1[016789][ .-]?[0-9]{3}|-[1-4][0-9]{6}")
+_NUMBER_HINT_RE = re.compile(rb"1[016789][ ().-]{0,3}[0-9]{3}|-[1-8][0-9]{6}")
 
 
 def _plain(digits: str) -> bool:
@@ -149,7 +154,7 @@ def invented_mobile(middle: str, last: str) -> bool:
 
 def _guard_mobile(text: str) -> bool:
     for m in _GUARD_MOBILE_RE.finditer(text):
-        if invented_mobile(m.group(2), m.group(3)):
+        if invented_mobile(m.group(1), m.group(2)):
             continue
         if m.group(0).isdigit() and (
             _GLUED_BEFORE_RE.search(text, max(0, m.start() - 2), m.start()) or _GLUED_AFTER_RE.match(text, m.end())
@@ -183,6 +188,8 @@ def guard_form(text: str) -> str | None:
         not _INVENTED_WORD_RE.search(value) and not _UNSIGNED_JWT_RE.fullmatch(value) for value in assigned_values(text)
     ):
         return "assigned_value"
+    if any(not _INVENTED_WORD_RE.search(m.group(0)) for m in _SIGNED_JWT_RE.finditer(text)):
+        return "web_token"
     if _guard_rrn(text):
         return "rrn"
     if _guard_mobile(text):
@@ -222,11 +229,17 @@ def added_lines(diff: Iterable[bytes]) -> Iterator[tuple[bytes, bytes]]:
             path = line[4:].rstrip(b"\t").removeprefix(b"b/")
 
 
+def path_holds_form(path: bytes) -> bool:
+    """Whether a path is itself a form and is not to be shown; by both rules, since hiding one too many costs nothing."""
+    text = path.decode("utf-8", "replace")
+    return bool(guard_form(text) or scan_string(text) not in (None, "email"))
+
+
 def refusals(found: Counter[tuple[bytes, str]], code: bytes, terms: Iterable[bytes], end: bytes = b"") -> list[bytes]:
-    """One line for each path and form; a path that holds a roster term is not shown."""
+    """One line for each path and form; a path that holds a roster term or a form is not shown."""
     out = []
     for (path, form), count in sorted(found.items()):
-        hidden = not path or any(term in path for term in terms)
+        hidden = not path or any(term in path for term in terms) or path_holds_form(path)
         shown = b"" if hidden else b"@" + bytes(c if 0x20 <= c != 0x7F else 0x3F for c in path)
         out.append(b"%s%s: %d added lines hold the form %s%s" % (code, shown, count, form.encode("ascii"), end))
     return out
@@ -240,6 +253,8 @@ CLEAN, REFUSED = 10, 11
 
 
 def main(argv: list[str], stdin: BinaryIO, stdout: BinaryIO) -> int:
+    if argv[1] == "--path":
+        return REFUSED if path_holds_form(stdin.read()) else CLEAN
     with open(argv[1], "rb") as handle:
         terms = [term for term in handle.read().split(b"\n") if term]
     found: Counter[tuple[bytes, str]] = Counter()

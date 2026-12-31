@@ -1034,6 +1034,21 @@ commit_try "$ws"
 pass_if "form: a path with a term is refused" out_has '^private_form_staged: 1 added lines hold the form kr_mobile$'
 pass_if "form: a path with a term is not shown" leak_free
 
+# Nor is a path that holds a form itself: beside a form, beside a name, and at a file of bad format.
+number=${mobile//-/}
+printf '%s\n' "$number" >>"$scratch/leakterms"
+new_push_pair
+stage "$ws" "$number.txt" "$rrn"$'\n''Zelda Quillfeather'
+commit_try "$ws"
+pass_if "form: a path with a form is refused" out_has '^private_form_staged: 1 added lines hold the form rrn$'
+pass_if "form: a path with a form, beside a name" out_has '^private_term_staged: 1 added lines hold a roster name or id$'
+pass_if "form: a path with a form is not shown" leak_free
+git -C "$ws" commit -q --no-verify -m bypass
+push_try "$ws"
+pass_if "form: a pushed path with a form is refused" out_has '^private_form_pushed: 1 added lines hold the form rrn '
+pass_if "form: a pushed path with a form, beside a name" out_has '^private_term_pushed: 1 added lines hold a roster name or id '
+pass_if "form: a pushed path with a form is not shown" leak_free
+
 # What stands in a file already is no new line: another line changes, the file gets another name.
 new_push_pair
 printf '%s\n' "$mobile" two three four five six seven >"$ws/old.txt"
@@ -1061,10 +1076,12 @@ for broken in absent 'def' '' 'raise SystemExit(0)'; do
   git -C "$ws" commit -q --no-verify -m clean
   push_try "$ws"
   pass_if "form: private_forms.py '$broken': push refused" equals "$rc" 1
+  pass_if "form: private_forms.py '$broken': push says why" out_has '^forms_unreadable: '
   runner=(env AP_DOOR=1 git)
   push_try "$ws" -c "agents.roster=$scratch/nowhere/*.json"
   runner=(git)
   pass_if "form: private_forms.py '$broken': push refused behind AP_DOOR" equals "$rc" 1
+  pass_if "form: private_forms.py '$broken': push says why behind AP_DOOR" out_has '^forms_unreadable: '
 done
 cp "$repo_root/git/hooks/private_forms.py" "$scratch/lib/hooks/"
 

@@ -3730,6 +3730,7 @@ class TestBatchInputScan(unittest.TestCase):
                 ("assigned_value", av),
                 ("google_client_secret", gs),
                 ("rrn", rrn),
+                ("rrn", "920304-" + "6345678"),
                 ("kr_mobile", mob),
                 ("email", mail),
             ]
@@ -3765,7 +3766,7 @@ class TestBatchInputScan(unittest.TestCase):
                 "goc" + "spx-" + "h8" * 14,  # case-sensitive
                 "1900101-" + "1234567",  # leading digit
                 "900101-" + "12345678",  # trailing digit
-                "900101-" + "5234567",  # gender digit outside 1-4
+                "900101-" + "9234567",  # seventh digit outside 1-8
                 "0010-" + "1234-5678",  # leading digit
                 "010-" + "1234-56789",  # trailing digit
                 "012-" + "1234-5678",  # invalid prefix

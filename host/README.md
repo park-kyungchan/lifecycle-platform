@@ -223,9 +223,10 @@ and the name of the form, never the value:
 
 | Form | What passes |
 | --- | --- |
-| `kr_mobile`: a Korean mobile number, with hyphens, spaces, points or none, also with `+82` | `0000` as one of the two parts; both parts one digit repeated or a run (`1234-5678`, `1111-2222`); digits without a separator that touch a letter or a decimal point |
-| `rrn`: a resident registration number | no such month or day; the last six digits one digit repeated or a run |
+| `kr_mobile`: a Korean mobile number, with up to three hyphens, spaces, points or brackets between its parts or none, also with `+82` | `0000` as one of the two parts; both parts one digit repeated or a run (`1234-5678`, `1111-2222`); digits without a separator that touch a letter (but not that of an escape, as in `\n`) or a decimal point |
+| `rrn`: a resident registration number, also of a registered foreigner | no such month or day; the last six digits one digit repeated or a run |
 | `private_key`, `github_token`, `model_key`, `tailnet_key`, `google_client_secret`, `assigned_value` (32 bytes or more behind a name such as `token` or `password`) | a value that holds `example`, `fake`, `dummy`, `synthetic`, `invented`, `placeholder` or `redacted`; a web token without its signature |
+| `web_token`: a web token (`eyJ...`) with its signature, behind `Bearer` or alone | a value that holds one of these words |
 
 Measured 2026-12-31 over the last 200 commits on `origin/main` of each clone of
 `platforms/` (952 commits of seven clones): 5 commits would have been refused, all
@@ -234,7 +235,8 @@ would have refused 43 for a mobile number alone. Only new lines count: a file th
 holds a fixture may be changed and renamed, and a branch may take in `main`. So
 `pre-push` reads the commits that no remote-tracking ref of that remote holds (a merge by the lines
 that no parent has), and `pre-commit` leaves the commit that ends a merge to it.
-A `private_forms.py` that is missing or broken refuses with `forms_unreadable`,
+A path that holds a form or a listed name itself is not shown in a refusal. A
+`private_forms.py` that is missing, empty or broken refuses with `forms_unreadable`,
 also behind `AP_DOOR`. Not read by this rule: commit messages, tags, file names,
 mail addresses, and in a merge a file that holds a NUL byte.
 
