@@ -1,6 +1,6 @@
 //! The brief of a session (`specs/ap/status.md` R63, R64): where it stands, what is half done, what comes next, what
 //! must not happen and the owner's last words here, in at most `BRIEF_BYTES` bytes. It writes nothing.
-use super::{any, cut, eq, one, sort_findings, sort_holds, text, utc};
+use super::{any, cut, epoch, eq, one, sort_findings, sort_holds, text, utc};
 use crate::host::{Failure, Host, System, error};
 use crate::programs::{self, Program, Table, within};
 use crate::store::{self, Found, at};
@@ -21,6 +21,13 @@ const LOOKS: Duration = Duration::from_millis(2_000);
 const GIT_MS: u64 = 1_000;
 const HANDS: usize = 8;
 const NO_NEXT_STEP: &str = "none recorded; write it with ap intent, op note";
+/// What `ap-census` writes once a day, the unit that runs it, and the age from which the brief calls it old.
+const CENSUS: &str = "/var/lib/agent-platform/place/census.json";
+const CENSUS_UNIT: &str = "/etc/systemd/system/ap-place.service";
+const CENSUS_HOURS: u64 = 36;
+const CENSUS_ROW: [&str; 9] = [
+    "kind", "path", "program", "ends", "files", "rise", "mb", "since", "why",
+];
 
 /// One line of `raw` with control characters replaced by spaces, cut to at most `max` bytes
 /// (ending with `...` when cut and `max >= 3`).
@@ -341,6 +348,127 @@ fn half_done<S: System>(
         true => "half done: nothing seen".to_owned(),
         false => format!("half done: {}", said.join(" | ")),
     }
+}
+/// The line of the daily census (R70): all of it at the desk and in the program `host`, else the rows of `program`.
+/// What makes it doubtful stands first, so that a cut does not take it.
+fn census(s: &impl System, program: Option<&str>, now: u64) -> Option<String> {
+    let all = program.is_none_or(|p| p == "host");
+    let file = s.read(CENSUS);
+    let absent = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    if file.as_ref().is_err_and(absent) {
+        // Only a machine whose unit runs the census misses one.
+        if !all {
+            return None;
+        }
+        let unit = match s.read(CENSUS_UNIT) {
+            Ok(unit) => unit,
+            Err(e) if absent(&e) => return None,
+            Err(_) => {
+                return Some("census: no file, and ap-place.service cannot be read".to_owned());
+            }
+        };
+        let runs = String::from_utf8_lossy(&unit).contains("ap-census");
+        let said = "census: no file, though ap-place.service runs ap-census each day";
+        return runs.then(|| said.to_owned());
+    }
+    let census = file.ok();
+    let census = census.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let census = census.unwrap_or_default();
+    // Every member that carries a doubt or a count, in the form `ap-census` writes: half a census is none.
+    let list = |member: &str| census[member].as_array().map(Vec::as_slice);
+    let made = census["at"].as_str().and_then(epoch);
+    let made = made.filter(|at| *at <= now + 3600);
+    let (Some(made), Some(unread), Some(first), Some(rows)) =
+        (made, list("unread"), list("first_day"), list("rows"))
+    else {
+        return all.then(|| "census: its file cannot be read".to_owned());
+    };
+    // A row has all nine members, and each kind its numbers: nobody measured a `new` path.
+    let text = |v: &Value| v.is_string();
+    let maybe = |v: &Value| v.is_null() || v.is_string();
+    let whole = |r: &Value| {
+        let numbers = ["files", "rise", "mb"].map(|m| r[m].is_number());
+        let nulls = ["files", "rise", "mb"].map(|m| r[m].is_null());
+        let kind = match r["kind"].as_str().unwrap_or_default() {
+            "rises" => numbers == [true, true, true],
+            "over_limit" => numbers == [true, false, true] && nulls[1],
+            "first_day" => numbers == [true, false, false] && nulls[1] && nulls[2],
+            "new" => nulls == [true, true, true],
+            _ => false,
+        };
+        kind && CENSUS_ROW.iter().all(|m| r.get(m).is_some())
+            && text(&r["path"])
+            && text(&r["since"])
+            && text(&r["why"])
+            && maybe(&r["program"])
+            && maybe(&r["ends"])
+    };
+    let names = |l: &[Value]| l.iter().all(Value::is_string);
+    if !(names(unread) && names(first) && rows.iter().all(whole)) {
+        return all.then(|| "census: its file cannot be read".to_owned());
+    }
+    let mut rows: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r["kind"] != "first_day" && (all || r["program"].as_str() == program))
+        .collect();
+    let of = |kind: &str| rows.iter().filter(|r| r["kind"] == kind).count();
+    let counts = [
+        (of("rises"), "rise"),
+        (of("new"), "new"),
+        (of("over_limit"), "over limit"),
+        (if all { first.len() } else { 0 }, "of the first day"),
+    ];
+    let counts: Vec<String> = counts
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+    let mut doubts = vec![];
+    if made < now.saturating_sub(CENSUS_HOURS * 3600) {
+        doubts.push(format!("older than {CENSUS_HOURS} h: {}", utc(made)));
+    }
+    if !unread.is_empty() {
+        doubts.push(format!("{} not read", unread.len()));
+    }
+    if counts.is_empty() && (doubts.is_empty() || !all) {
+        return None;
+    }
+    // The worst: what rises most, then what is new and unmeasured, then the largest.
+    let number = |r: &Value, member: &str| r[member].as_f64().unwrap_or(0.0);
+    let place = |r: &Value| match (number(r, "rise") > 0.0, r["kind"] == "new") {
+        (true, _) => (0, number(r, "rise")),
+        (_, true) => (1, 0.0),
+        _ => (2, number(r, "mb")),
+    };
+    rows.sort_by(|a, b| {
+        let (a, b) = (place(a), place(b));
+        a.0.cmp(&b.0).then(b.1.total_cmp(&a.1))
+    });
+    let worst: Vec<String> = rows
+        .iter()
+        .take(2)
+        .map(|r| {
+            let path = clip_line(r["path"].as_str().unwrap_or("?"), 70);
+            match place(r) {
+                (0, rise) => format!("{path} (+{rise:.0} files)"),
+                (1, _) => format!("{path} (new)"),
+                (_, mb) => format!("{path} ({mb:.0} MB)"),
+            }
+        })
+        .collect();
+    let mut said = "census".to_owned();
+    if !doubts.is_empty() {
+        said.push_str(&format!(" ({})", doubts.join(", ")));
+    }
+    said.push_str(": ");
+    said.push_str(&match counts.is_empty() {
+        true => "nothing named".to_owned(),
+        false => counts.join(", "),
+    });
+    if !worst.is_empty() {
+        said.push_str(&format!("; worst: {}", worst.join(", ")));
+    }
+    Some(clip_line(&said, 330))
 }
 /// The ids of the Claude Code sessions of this host whose process lives (its start time agrees).
 fn living(s: &impl System) -> BTreeSet<String> {
@@ -732,6 +860,9 @@ pub(crate) fn brief(
             );
             add(3, 60, clip_line(&said, 220));
         }
+    }
+    if let Some(said) = census(s, here.as_ref().map(|p| p.name.as_str()), now) {
+        add(4, 60, said);
     }
     for said in [
         "rules: the owner's first rules bind you; read them once: ap status --rules",

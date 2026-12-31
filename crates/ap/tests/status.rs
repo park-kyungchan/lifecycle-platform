@@ -4408,7 +4408,9 @@ fn r43_the_brief_takes_an_intent_or_a_directory_and_a_store_and_only_reads() {
             "{names:?}"
         );
     }
-    let known = |p: &String| p == CONFIG || p == LAST || p.ends_with("/AGENTS.md");
+    let known = |p: &String| {
+        [CONFIG, LAST, CENSUS, CENSUS_UNIT].contains(&p.as_str()) || p.ends_with("/AGENTS.md")
+    };
     assert!(f.reads.borrow().iter().all(known));
     // A key that is no intent, or that names only a unit, is `unknown_intent` with exit 2.
     for k in ["no-such", "u-run"] {
@@ -5353,6 +5355,12 @@ impl Desk {
     }
 }
 const TABLE: &str = "/etc/programs.json";
+const CENSUS: &str = "/var/lib/agent-platform/place/census.json";
+const CENSUS_UNIT: &str = "/etc/systemd/system/ap-place.service";
+fn census_file(f: &mut F, at: &str, unread: Value, rows: Value) {
+    let census = json!({"at": at, "unread": unread, "first_day": ["/a", "/b", "/c"], "rows": rows});
+    f.files.insert(CENSUS.into(), census.to_string());
+}
 fn said(f: &mut F, key: &str, at: &str, topic: &str, words: &str, more: Value) {
     let mut o = json!({"topic": topic, "kind": "order", "said_at": at, "status": "current", "route": "unrouted",
         "words_verified": true, "words": words, "reading": "invented"});
@@ -5725,6 +5733,10 @@ fn r64_whatever_the_store_holds_the_brief_is_short_and_no_hold_is_silent() {
     }
     f.files
         .insert(desk.at("loom/AGENTS.md"), format!("- Must not: {long}"));
+    let row = json!({"kind": "rises", "path": format!("/root/{}", "p".repeat(900)), "program": "loom",
+        "ends": null, "files": 900, "rise": 800, "mb": 7, "since": "2025-12-30", "why": "invented"});
+    let old = "2026-01-01T00:00:00Z";
+    census_file(&mut f, old, json!(["/x"]), json!([row, row, row]));
     for i in 0..30 {
         let set = format!("2026-11-17T10:{i:02}:00Z");
         let more =
@@ -6067,6 +6079,191 @@ fn r68_open_criteria_of_ended_intents_are_not_counted_over_all_intents() {
     // Asked by its key, the ended intent still shows what the store holds.
     let one = run(&mut f, &Call::Key("old-retired".into()));
     assert_eq!(one["criteria"].as_array().unwrap().len(), 2);
+}
+
+/// The lines of the census in the brief of `place`.
+fn census_lines(desk: &Desk, f: &mut F, place: &str) -> Vec<String> {
+    let lines = desk.open(f, place).into_iter();
+    lines.filter(|l| l.starts_with("census")).collect()
+}
+/// A row as `ap-census` writes one of this kind.
+fn census_row(kind: &str, path: &str, program: Value, rise: i64, mb: f64) -> Value {
+    let (files, rise, mb) = match kind {
+        "rises" => (json!(900), json!(rise), json!(mb)),
+        "over_limit" => (json!(12), Value::Null, json!(mb)),
+        "first_day" => (json!(3), Value::Null, Value::Null),
+        _ => (Value::Null, Value::Null, Value::Null),
+    };
+    json!({"kind": kind, "path": path, "program": program, "ends": null, "files": files,
+        "rise": rise, "mb": mb, "since": "2026-11-10", "why": "invented"})
+}
+/// A desk whose third program is `host`.
+fn host_desk(f: &mut F) -> Desk {
+    let desk = Desk::new(f);
+    let table = f.files[TABLE].replace("\"hub\"", "\"host\"");
+    f.files.insert(TABLE.into(), table);
+    desk
+}
+
+// spec: specs/ap/status.md#R70
+#[test]
+fn r70_the_census_is_one_line_whole_at_the_desk_and_in_host_and_its_own_rows_elsewhere() {
+    let mut f = F::empty();
+    let desk = host_desk(&mut f);
+    let row = census_row;
+    let rows = json!([
+        row("first_day", "", Value::Null, 0, 0.0),
+        row("over_limit", "/var/log/z", json!("host"), 0, 5000.4),
+        row("rises", "/root/b", json!("loom"), 400, 30.0),
+        row("new", "/opt/x", Value::Null, 0, 3.0),
+        row("rises", "/root/a", Value::Null, 800, 1.0),
+    ]);
+    let whole = "2 rise, 1 new, 1 over limit, 3 of the first day; worst: /root/a (+800 files), /root/b (+400 files)";
+    let own = "1 rise; worst: /root/b (+400 files)";
+    // Exactly 36 hours is not old; a second more is, and what was not read is said beside it.
+    for (at, unread, head) in [
+        ("2026-11-16T00:00:00Z", json!([]), "census: "),
+        (
+            "2026-11-15T23:59:59Z",
+            json!(["/x", "/y"]),
+            "census (older than 36 h: 2026-11-15T23:59:59Z, 2 not read): ",
+        ),
+    ] {
+        census_file(&mut f, at, unread, rows.clone());
+        for place in ["", "lead/try", "hub"] {
+            let said = census_lines(&desk, &mut f, place);
+            assert_eq!(said, [format!("{head}{whole}")], "{place}");
+        }
+        assert_eq!(
+            census_lines(&desk, &mut f, "loom"),
+            [format!("{head}{own}")]
+        );
+        assert!(census_lines(&desk, &mut f, "class").is_empty());
+    }
+    // A row that does not rise shows its size, and two long paths are both seen.
+    let long = |c: &str| format!("/{}", c.repeat(300));
+    let rows = json!([
+        row("over_limit", &long("l"), json!("host"), 0, 5000.4),
+        row("rises", &long("r"), Value::Null, 301, 1.0),
+    ]);
+    census_file(&mut f, "2026-11-17T00:00:00Z", json!([]), rows);
+    let said = census_lines(&desk, &mut f, "");
+    assert!(said[0].contains("... (+301 files), /lll"), "{said:?}");
+    assert!(said[0].ends_with("... (5000 MB)"), "{said:?}");
+    // Nobody measured a new path: it is never said to be empty, and stands before what has a size.
+    let still_high = row("rises", "/root/s", Value::Null, -40, 9000.0);
+    let new = row("new", "/opt/x", Value::Null, 0, 0.0);
+    let over = row("over_limit", "/var/log/z", json!("host"), 0, 5000.4);
+    for (rows, worst) in [
+        (
+            json!([over, new, still_high]),
+            "/opt/x (new), /root/s (9000 MB)",
+        ),
+        (
+            json!([over, still_high]),
+            "/root/s (9000 MB), /var/log/z (5000 MB)",
+        ),
+        (json!([new]), "/opt/x (new)"),
+    ] {
+        census_file(&mut f, "2026-11-17T00:00:00Z", json!([]), rows);
+        let said = census_lines(&desk, &mut f, "");
+        assert!(said[0].ends_with(&format!("; worst: {worst}")), "{said:?}");
+    }
+}
+
+// spec: specs/ap/status.md#R70
+#[test]
+fn r70_a_census_that_is_gone_or_broken_is_said_and_a_machine_without_one_is_silent() {
+    let mut f = F::empty();
+    let desk = host_desk(&mut f);
+    let everywhere = ["", "hub", "loom"];
+    let silent = |f: &mut F| {
+        for place in everywhere {
+            let said = census_lines(&desk, f, place);
+            assert!(said.is_empty(), "{place}: {said:?}");
+        }
+    };
+    let said_by_the_desk = |f: &mut F, line: &str| {
+        for place in ["", "hub"] {
+            assert_eq!(census_lines(&desk, f, place), [line], "{place}");
+        }
+        assert!(census_lines(&desk, f, "loom").is_empty());
+    };
+    // Neither a unit nor a file; then a unit that does not run the census.
+    silent(&mut f);
+    let unit = "[Service]\nExecStart=/x/scripts/ap-place pass\n";
+    f.files.insert(CENSUS_UNIT.into(), unit.into());
+    silent(&mut f);
+    let unit = "[Service]\nExecStartPre=-/x/scripts/ap-census pass\n";
+    f.files.insert(CENSUS_UNIT.into(), unit.into());
+    said_by_the_desk(
+        &mut f,
+        "census: no file, though ap-place.service runs ap-census each day",
+    );
+    for broken in ["", "{", "{}", "[]", "{\"rows\": 1}"] {
+        f.files.insert(CENSUS.into(), broken.into());
+        said_by_the_desk(&mut f, "census: its file cannot be read");
+    }
+    // One member that is not as `ap-census` writes it: never a clean or a fresh census.
+    let fresh = "2026-11-17T00:00:00Z";
+    let kinds = ["rises", "new", "over_limit", "first_day"];
+    let goods = kinds.map(|kind| census_row(kind, "/a", Value::Null, 400, 1.5));
+    let whole = json!({"at": fresh, "unread": ["/x"], "first_day": [], "rows": goods});
+    f.files.insert(CENSUS.into(), whole.to_string());
+    let said = census_lines(&desk, &mut f, "");
+    assert!(
+        said[0].starts_with("census (1 not read): 1 rise, 1 new"),
+        "{said:?}"
+    );
+    let mut broken: Vec<(&str, Value)> = vec![];
+    for (member, values) in [
+        (
+            "at",
+            json!([null, 7, "", "x", "2026-11-17", "2099-01-01T00:00:00Z"]),
+        ),
+        ("unread", json!([null, {}, "x", 2, [7]])),
+        ("first_day", json!([null, {}, "x", 2, [7]])),
+        ("rows", json!([null, {}, ["x"], [{}]])),
+    ] {
+        broken.extend(
+            values
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| (member, v.clone())),
+        );
+    }
+    // Every member of a row of every kind, once missing and once of another type than `ap-census` writes.
+    for good in &goods {
+        for member in good.as_object().unwrap().keys() {
+            let mut row = good.clone();
+            row.as_object_mut().unwrap().remove(member);
+            broken.push(("rows", json!([row])));
+            let mut row = good.clone();
+            row[member] = match &good[member] {
+                Value::Null if ["files", "rise", "mb"].contains(&member.as_str()) => json!(0),
+                Value::Null => json!(7),
+                _ => json!([]),
+            };
+            broken.push(("rows", json!([row])));
+        }
+    }
+    for member in ["at", "unread", "first_day", "rows"] {
+        broken.push((member, Value::Null));
+    }
+    for (member, value) in broken {
+        let mut census = whole.clone();
+        census[member] = value;
+        f.files.insert(CENSUS.into(), census.to_string());
+        said_by_the_desk(&mut f, "census: its file cannot be read");
+    }
+    // Nothing named, but not all of it was read; then nothing to say at all.
+    let bare = json!({"at": fresh, "unread": ["/x"], "first_day": [], "rows": []});
+    f.files.insert(CENSUS.into(), bare.to_string());
+    said_by_the_desk(&mut f, "census (1 not read): nothing named");
+    let bare = json!({"at": fresh, "unread": [], "first_day": [], "rows": []});
+    f.files.insert(CENSUS.into(), bare.to_string());
+    silent(&mut f);
 }
 
 fn principle(f: &mut F, key: &str, order_key: &str, status: &str, statement: &str) {
