@@ -33,7 +33,7 @@ It moves nothing, ends no process, deletes no branch, fetches nothing and never 
   Kinds: `half` (a worktree that has not landed or holds files in no commit, and a main checkout or clone with such files, ignored ones not counted);
   `no_copy` (a repository with branches whose tip no remote-tracking ref holds, or with stashes, and each gap that the last nightly `ap-private-copy` named;
   `copies` is in `unread` unless that run ended well or failed for its gaps alone;
-  its line `in no copy, <n> named`, what it leaves out on purpose, is neither);
+  its line `in no copy, <n> named` is neither: what `host/private-copy.json` leaves out, and a home of a private program that is missing, which stands in the journal alone);
   `foreign` (a name directly in `work/` other than `AGENTS.md` and `lead` that no program of `host/programs.json` of the same checkout has as `directory` or in `also`, and a worktree outside `work/`);
   `empty`; `landed` (`why` is empty when it may go, `gone` when it went, else what keeps it).
   No row names a file. Without `pass` the program prints the list, or with `--json` its object, and writes nothing, no object into a repository either.
