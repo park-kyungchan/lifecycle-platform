@@ -338,7 +338,7 @@ class PupilTermsTest(unittest.TestCase):
             if second_names is None
             else str(second_names),
             "--lms-cache",
-            str(self.tmp / "absent-lms.sqlite") if lms_cache is None else str(lms_cache),
+            "" if lms_cache is None else str(lms_cache),
         ]
         return subprocess.run(
             cmd,
@@ -1101,7 +1101,7 @@ mod.main()
         self.assertNotIn("98765", terms)
         self.assertIn({"student_name": "Orin Dale", "student_id": "OD6789"}, data)
 
-    def test_second_names_builds_replaces_and_handles_absent_source(self) -> None:
+    def test_second_names_builds_keeps_and_handles_absent_source(self) -> None:
         self.default_store()
         second_src = self.tmp / "names.json"
         second_roster = self.target.parent / "roster-studio.json"
@@ -1171,7 +1171,7 @@ mod.main()
         after = os.stat(second_roster)
         self.assertEqual((before.st_ino, before.st_mtime_ns), (after.st_ino, after.st_mtime_ns))
 
-        # 3. Term that left is removed when the source is written whole.
+        # 3. A term that left the source stays in the list.
         second_src.write_text(
             json.dumps(["가상둘째", "Qexel Vorn", "999-0000-0123"], ensure_ascii=False),
             encoding="utf-8",
@@ -1179,9 +1179,7 @@ mod.main()
         r_left = self.run_script(second_names=second_src)
         self.assertEqual(r_left.returncode, 0, r_left.stderr)
         terms2_after = roster_terms(second_roster)
-        self.assertNotIn("가상떠남", terms2_after)
-        self.assertNotIn("000 0000 0456", terms2_after)
-        self.assertIn("가상둘째", terms2_after)
+        self.assertEqual(terms2_after, terms2)
         self.assertEqual(json.loads(r_left.stdout)["second_terms"], len(terms2_after))
 
         # 4. Absent with an old roster-studio.json: keeps existing file and still uses it.
@@ -1305,8 +1303,15 @@ mod.main()
         res_ok = self.run_script(second_names=second_src)
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
 
-    def make_lms(self, payloads: list[object], *, wal: bool = False) -> Path:
+    # Invented names that bring a cache to the floor of 100; a test looks at the names beside them.
+    FILL = frozenset(f"가상채움{n:03d}" for n in range(100))
+
+    def lms_roster(self) -> set[str]:
+        return roster_terms(self.target.parent / "roster-lms.json") - self.FILL
+
+    def make_lms(self, payloads: list[object], *, fill: int = 100) -> Path:
         path = self.tmp / "lms-cache.sqlite"
+        payloads = [*payloads, *({"student_name": name} for name in sorted(self.FILL)[:fill])]
         for name in (path.name, f"{path.name}-wal", f"{path.name}-shm"):
             (self.tmp / name).unlink(missing_ok=True)
         con = sqlite3.connect(path)
@@ -1324,7 +1329,7 @@ mod.main()
         con.close()
         return path
 
-    def test_lms_names_are_the_pupils_only_and_may_leave(self) -> None:
+    def test_lms_names_are_the_pupils_only_and_never_leave(self) -> None:
         self.default_store()
         roster = self.target.parent / "roster-lms.json"
         r = self.run_script()
@@ -1350,29 +1355,42 @@ mod.main()
         con.close()
         r = self.run_script(lms_cache=lms)
         self.assertEqual(r.returncode, 0, r.stderr)
+        four = {"Orla Pennant", "가상넷째", "가상다섯", "가상셋째"}
         self.assertEqual(
             json.loads(roster.read_text(encoding="utf-8")),
-            [{"student_name": n} for n in ("Orla Pennant", "가상넷째", "가상다섯", "가상셋째")],
+            [{"student_name": n} for n in sorted(four | self.FILL)],
         )
         self.assertEqual(stat.S_IMODE(os.lstat(roster).st_mode), 0o600)
-        self.assertEqual(json.loads(r.stdout)["lms_terms"], 4)
+        self.assertEqual(json.loads(r.stdout)["lms_terms"], 104)
+        self.assertEqual(json.loads(r.stdout)["faults"], [])
         self.assertNotIn("가상셋째", self.target.read_text(encoding="utf-8"))
         for leak in ("Orla", "가상", "roster-lms.json", str(self.tmp)):
             self.assertNotIn(leak, r.stdout + r.stderr)
 
-        # A name may leave.
-        lms = self.make_lms([{"student_name": "가상셋째"}])
+        # A name gone from the cache stays, a new one comes, and nothing is written twice.
+        lms = self.make_lms([{"student_name": "가상여섯"}])
         self.assertEqual(self.run_script(lms_cache=lms).returncode, 0)
-        self.assertEqual(roster_terms(roster), {"가상셋째"})
+        self.assertEqual(self.lms_roster(), four | {"가상여섯"})
+        before = os.stat(roster)
+        self.assertEqual(self.run_script(lms_cache=lms).returncode, 0)
+        self.assertEqual((before.st_ino, before.st_mtime_ns), (os.stat(roster).st_ino, os.stat(roster).st_mtime_ns))
 
-        # Absent source: the old file stays and is used.
+        # Only a name that is no pupil's goes.
+        data = json.loads(roster.read_text(encoding="utf-8"))
+        roster.write_text(json.dumps([*data, {"student_name": "테스트"}]), encoding="utf-8")
+        self.assertEqual(self.run_script(lms_cache=lms).returncode, 0)
+        self.assertEqual(self.lms_roster(), four | {"가상여섯"})
+
+        # Absent source: a fault, and the old file stays and is used.
         lms.unlink()
         kept = roster.read_bytes()
         make_clone(self.platforms, "repo-kept", {"hit.txt": "가상셋째\n".encode()})
         r = self.run_script(lms_cache=lms)
         self.assertEqual(r.returncode, 1)
         self.assertEqual(roster.read_bytes(), kept)
-        self.assertEqual(json.loads(r.stdout)["lms_terms"], 1)
+        summary = json.loads(r.stdout)
+        self.assertEqual((summary["lms_terms"], summary["faults"]), (105, ["lms_names_unreadable"]))
+        self.assertEqual(summary["repos"][0]["files"], 1)
 
     def test_lms_names_are_read_while_another_process_writes(self) -> None:
         self.default_store()
@@ -1388,26 +1406,36 @@ mod.main()
         r = self.run_script(lms_cache=lms)
         self.assertEqual(r.returncode, 0, r.stderr)
         # Committed only in the write-ahead log: seen; not committed: not seen.
-        self.assertEqual(
-            roster_terms(self.target.parent / "roster-lms.json"), {"가상셋째", "가상넷째"}
-        )
+        self.assertEqual(self.lms_roster(), {"가상셋째", "가상넷째"})
         writer.execute("COMMIT")
 
-    def test_lms_names_unreadable_keeps_the_old_file(self) -> None:
+    def test_a_bad_lms_source_is_told_and_stops_nothing_else(self) -> None:
         self.default_store()
+        make_clone(self.platforms, "repo-kept", {"hit.txt": "가상셋째\n".encode()})
+        second = self.tmp / "names.json"
         roster = self.target.parent / "roster-lms.json"
-        self.assertEqual(
-            self.run_script(lms_cache=self.make_lms([{"student_name": "가상셋째"}])).returncode, 0
-        )
+        r = self.run_script(lms_cache=self.make_lms([{"student_name": "가상셋째"}]))
+        self.assertEqual((r.returncode, r.stderr), (1, ""))
         kept = roster.read_bytes()
+        count = 0
 
-        def refused(label: str, path: Path) -> None:
+        def refused(label: str, path: Path, code: str = "lms_names_unreadable") -> None:
+            nonlocal count
+            count += 1
+            # Both other lists get a new name in the same run, and the scan still finds a name of the third.
+            pupil = f"Pupil Number{count}"
+            make_store(self.db, heads=[("student", f"pupil-n{k}", {"name": f"Pupil Number{k}"}) for k in range(count + 1)])
+            second.write_text(json.dumps([f"Qexel Vorn{count}"]), encoding="utf-8")
             with self.subTest(case=label):
-                r = self.run_script(lms_cache=path)
+                r = self.run_script(lms_cache=path, second_names=second)
                 self.assertEqual(r.returncode, 1)
-                self.assertEqual(r.stderr, "pupil-terms: lms_names_unreadable\n")
-                self.assertEqual(r.stdout, "")
+                self.assertEqual(r.stderr, f"pupil-terms: {code}\npupil-terms: terms_dropped\n")  # the bed's first pupils are gone too
+                summary = json.loads(r.stdout)
+                self.assertEqual(summary["faults"], [code, "terms_dropped"])
                 self.assertEqual(roster.read_bytes(), kept)
+                self.assertIn(pupil, roster_terms(self.target))
+                self.assertIn(f"Qexel Vorn{count}", roster_terms(roster.with_name("roster-studio.json")))
+                self.assertEqual(summary["repos"], [{"name": "repo-kept", "status": "ok", "files": 1, "lines": 1}])
 
         good = self.make_lms([{"student_name": "가상넷째"}])
         link = self.tmp / "link.sqlite"
@@ -1418,8 +1446,63 @@ mod.main()
         damaged.write_bytes(b"no database, student_name")
         refused("no database", damaged)
         refused("payload that is no JSON", self.make_lms(['{"student_name": "가상넷째"']))
-        refused("no name at all", self.make_lms([{"lesson": 1}]))
-        refused("only what is left out", self.make_lms([{"student_name": n} for n in ("test", "가나", "박경찬")]))
+        refused("no name at all", self.make_lms([{"lesson": 1}], fill=0), "lms_names_few")
+        left_out = [{"student_name": n} for n in ("test", "가나", "박경찬")]
+        refused("only what is left out", self.make_lms(left_out, fill=0), "lms_names_few")
+        refused("99 names", self.make_lms([], fill=99), "lms_names_few")
+
+    def test_a_bad_store_or_second_source_stops_no_other_list(self) -> None:
+        self.default_store()
+        second, lms = self.tmp / "names.json", self.make_lms([{"student_name": "가상셋째"}])
+        second.write_text(json.dumps(["Qexel Vorn"]), encoding="utf-8")
+        self.assertEqual(self.run_script(second_names=second, lms_cache=lms).returncode, 0)
+        first, two = self.target.read_bytes(), self.target.with_name("roster-studio.json")
+        make_clone(self.platforms, "repo-first", {"a.txt": b"Zelda Quillfeather\n"})
+
+        # The academy store is gone: its list stays and is searched, the other two are brought up to date.
+        self.db.rename(self.tmp / "away.sqlite")
+        second.write_text(json.dumps(["Second Newcomer"]), encoding="utf-8")
+        r = self.run_script(second_names=second, lms_cache=self.make_lms([{"student_name": "가상넷째"}]))
+        summary = json.loads(r.stdout)
+        self.assertEqual((r.returncode, summary["faults"], summary["pupils"]), (1, ["store_unreadable"], None))
+        self.assertEqual(self.target.read_bytes(), first)
+        self.assertEqual(roster_terms(two), {"Qexel Vorn", "Second Newcomer"})
+        self.assertEqual(self.lms_roster(), {"가상셋째", "가상넷째"})
+        self.assertEqual(summary["repos"][0]["files"], 1)
+        (self.tmp / "away.sqlite").rename(self.db)
+
+        # The second source is broken: the third goes on.
+        second.write_text("{bad", encoding="utf-8")
+        r = self.run_script(second_names=second, lms_cache=self.make_lms([{"student_name": "가상다섯"}]))
+        self.assertEqual((r.returncode, json.loads(r.stdout)["faults"]), (1, ["second_names_unreadable"]))
+        self.assertIn("가상다섯", self.lms_roster())
+
+        # A list that cannot be read is told once, though it is tried again for the scan; two such lists are told twice.
+        second.write_text(json.dumps(["Qexel Vorn"]), encoding="utf-8")
+        for broken in ((two,), (self.target,), (self.target, two)):
+            kept = [path.read_bytes() for path in broken]
+            for path in broken: path.write_text("{", encoding="utf-8")
+            r = self.run_script(second_names=second, lms_cache=lms)
+            self.assertEqual((r.returncode, json.loads(r.stdout)["faults"]), (1, ["target_unreadable"] * len(broken)))
+            self.assertEqual(r.stderr, "pupil-terms: target_unreadable\n" * len(broken))
+            for path, old in zip(broken, kept): path.write_bytes(old)
+
+        # Without any first list the others are still searched, and that is a fault.
+        self.target.unlink()
+        self.db.unlink()
+        make_clone(self.platforms, "repo-third", {"a.txt": "가상다섯\n".encode()})
+        r = self.run_script(lms_cache=self.make_lms([]))
+        self.assertEqual((r.returncode, json.loads(r.stdout)["terms"]), (1, 0))
+        self.assertEqual([x["files"] for x in json.loads(r.stdout)["repos"]], [0, 1])
+
+    def test_first_list_keeps_a_dropped_term_and_takes_a_new_one(self) -> None:
+        self.default_store()
+        self.assertEqual(self.run_script().returncode, 0)
+        old = roster_terms(self.target)
+        make_store(self.db, heads=[("student", "new-pupil", {"name": "Nova Pupil", "student_id": "NP7001"})])
+        r = self.run_script()
+        self.assertEqual((r.returncode, json.loads(r.stdout)["faults"]), (1, ["terms_dropped"]))
+        self.assertEqual(roster_terms(self.target), old | {"Nova Pupil", "NP7001", "new-pupil", "new_pupil"})
 
     def test_lms_names_scan_word_start_and_count_only_clone(self) -> None:
         self.default_store()

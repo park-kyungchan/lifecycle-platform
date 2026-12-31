@@ -97,6 +97,37 @@ class PupilTextsTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertEqual(json.loads(r.stdout)["hits"], [{"repo": "org/pub-a", "kind": "issue", "number": 3}])
 
+    def test_every_roster_file_is_read_with_the_word_start_rule(self):
+        self.second.unlink()
+        (self.dir / "roster-lms.json").write_text(json.dumps([{"student_name": "가상셋째"}]), encoding="utf-8")
+        (self.dir / "roster-later.json").write_text(json.dumps([{"student_name": "Quorra Later"}]), encoding="utf-8")
+        (self.dir / "notes.json").write_text("not a roster", encoding="utf-8")
+        for text, rc in (("머가상셋째", 0), ("오늘 가상셋째", 1), ("Quorra Later", 1)):
+            r = self.run_cmd({"data": {"org/pub-a/issues?": [[{"number": 4, "title": "ok", "body": text}]]}})
+            self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+            self.assertNotIn(text, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout)["hits"], [{"repo": "org/pub-a", "kind": "issue", "number": 4}])
+        (self.dir / "roster-lms.json").write_text("{broken", encoding="utf-8")
+        self.assertEqual(json.loads(self.run_cmd({"data": {}}).stdout)["error"], "second_roster_unreadable")
+
+    def test_forms_of_keys_and_personal_numbers(self):
+        # Invented and in parts: no Korean mobile number has a middle part that begins with 0.
+        mobile, key = "010-" + "0283-5163", "s" + "k-" + "q7Rz2Lx9" * 5
+        fx = {"data": {
+            "org/pub-a/issues?": [[{"number": 1, "title": "ok", "body": "line\ncall " + mobile},
+                                   {"number": 2, "title": "010-1234-5678", "body": "010-0000-0000", "pull_request": {}}]],
+            "org/pub-a/issues/comments?": [[{"id": 11, "html_url": "https://github.com/org/pub-a/issues/1#issuecomment-11", "body": key}]],
+        }}
+        r = self.run_cmd(fx)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(json.loads(r.stdout)["hits"], [
+            {"repo": "org/pub-a", "kind": "issue", "form": "kr_mobile", "number": 1},
+            {"repo": "org/pub-a", "kind": "issue_comment", "form": "model_key",
+             "url": "https://github.com/org/pub-a/issues/1#issuecomment-11"},
+        ])
+        for value in (mobile, key):
+            self.assertNotIn(value, r.stdout + r.stderr)
+
     def test_failures_never_clean(self):
         for fx in (
             {"exit": 1}, {"exit": 1, "stderr": "API rate limit exceeded"}, {"stderr": "rate limit reached"},

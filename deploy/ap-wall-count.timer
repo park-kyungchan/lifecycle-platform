@@ -1,0 +1,11 @@
+[Unit]
+Description=Count names across the wall between the two academies daily at 20:30 UTC
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/wall-count.md
+
+[Timer]
+OnCalendar=*-*-* 20:30:00 UTC
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

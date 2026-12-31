@@ -134,11 +134,12 @@ only when the user orders it, by the user's procedure and by no timer:
 
 | File | What it is |
 | --- | --- |
-| `git/system.gitconfig` | The lines of `/etc/gitconfig`: the `includeIf "gitdir:…"` lines for the scopes below, and `includeIf "hasconfig:remote.*.url:…"` lines for a clone of a listed public repository anywhere |
-| `git/clones.gitconfig` | For every repository in these scopes: `core.hooksPath` (the hook directory) and `agents.roster` (a glob of the pupil roster files, `roster*.json`), `agents.publicRoot` (the root rule below), no `push.default` (a task branch tracks `origin/main`, and `upstream` would push it to `main`) |
+| `git/system.gitconfig` | The lines of `/etc/gitconfig`: the `includeIf "gitdir:…"` lines for the scopes below, and `includeIf "hasconfig:remote.*.url:…"` lines for a clone of a repository under the root rule anywhere |
+| `git/clones.gitconfig` | For every repository in these scopes: `core.hooksPath` (the hook directory) and `agents.roster` (a glob of the pupil roster files, `roster*.json`), `agents.publicRoot` (the root rule below), `agents.publicRepository` (every repository that `github/repositories.json` calls public; a test compares the two), no `push.default` (a task branch tracks `origin/main`, and `upstream` would push it to `main`) |
 | `git/lessons.gitconfig` | For `work/edu-lessons` only, included last: Git's default hook directory again, because that repository holds the pupils' rows, has no remote, and the check would refuse its every commit |
-| `git/hooks/pre-commit` | The commit roster check |
-| `git/hooks/pre-push` | The root rule and the push roster check |
+| `git/hooks/pre-commit` | The commit roster check, the form rule, the check of Rust formatting |
+| `git/hooks/pre-push` | The root rule, the push roster check and the form rule |
+| `git/hooks/private_forms.py` | The forms of keys and personal numbers, spelled here only: both hooks run it from their own directory, `scripts/ap-pupil-texts` and the batch runners load it |
 
 **Scopes.** Every repository below `/root/workspace/work/`, `/root/workspace/archive/`
 and `/home/palantirkc/work/`, at any depth and whatever its name (but `edu-lessons`), and
@@ -211,7 +212,33 @@ so empty and deletion-only commits are checked too). It refuses with
 read the commits or stdin is malformed. When `AP_DOOR` is set and not empty and
 the roster cannot be read, `pre-push` passes and prints one line on stderr that
 says the check did not run here; with a readable roster it checks there as
-everywhere. For a repository under the root rule it refuses there too.
+everywhere. For a repository under the root rule, and for each one that
+`agents.publicRepository` lists, it refuses there too; an address that holds
+`github.com` and such a repository in an unknown form counts as listed.
+
+**The form rule** (`git/hooks/private_forms.py`; both hooks, after the roster
+check). An added line that holds one of these forms is refused with
+`private_form_staged@<path>` or `private_form_pushed@<path>`, the number of lines
+and the name of the form, never the value:
+
+| Form | What passes |
+| --- | --- |
+| `kr_mobile`: a Korean mobile number, with up to three hyphens, spaces, points or brackets between its parts or none, also with `+82` | `0000` as one of the two parts; both parts one digit repeated or a run (`1234-5678`, `1111-2222`); digits without a separator that touch a letter (but not that of an escape, as in `\n`) or a decimal point |
+| `rrn`: a resident registration number, also of a registered foreigner | no such month or day; the last six digits one digit repeated or a run |
+| `private_key`, `github_token`, `model_key`, `tailnet_key`, `google_client_secret`, `assigned_value` (32 bytes or more behind a name such as `token` or `password`) | a value that holds `example`, `fake`, `dummy`, `synthetic`, `invented`, `placeholder` or `redacted`; a web token without its signature |
+| `web_token`: a web token (`eyJ...`) with its signature, behind `Bearer` or alone | a value that holds one of these words |
+
+Measured 2026-12-31 over the last 200 commits on `origin/main` of each clone of
+`platforms/` (952 commits of seven clones): 5 commits would have been refused, all
+for a key form in a test; the form of the batch runners, which pass nothing over,
+would have refused 43 for a mobile number alone. Only new lines count: a file that
+holds a fixture may be changed and renamed, and a branch may take in `main`. So
+`pre-push` reads the commits that no remote-tracking ref of that remote holds (a merge by the lines
+that no parent has), and `pre-commit` leaves the commit that ends a merge to it.
+A path that holds a form or a listed name itself is not shown in a refusal. A
+`private_forms.py` that is missing, empty or broken refuses with `forms_unreadable`,
+also behind `AP_DOOR`. Not read by this rule: commit messages, tags, file names,
+mail addresses, and in a merge a file that holds a NUL byte.
 
 **The root rule** (`pre-push`, before the roster check). The history of the old
 private academy repository holds pupils' files and must never reach a public one.
@@ -248,6 +275,7 @@ old=/var/lib/agent-platform/git-config-before-$(date -u +%Y%m%dT%H%M%SZ)
 install -d -m 0700 "$old"
 cp -a /etc/gitconfig /usr/local/lib/agents-git "$old/"
 install -d -m 0755 /usr/local/lib/agents-git/hooks
+install -m 0644 git/hooks/private_forms.py /usr/local/lib/agents-git/hooks/   # before the hooks, which refuse without it
 install -m 0644 git/clones.gitconfig git/lessons.gitconfig /usr/local/lib/agents-git/
 install -m 0755 git/hooks/pre-commit git/hooks/pre-push /usr/local/lib/agents-git/hooks/
 install -m 0644 git/system.gitconfig /etc/gitconfig
@@ -271,7 +299,8 @@ copy from `$old` (or removes those lines). Compare each installed file with
 `cmp`. Read the result with
 `git config --show-scope --show-origin --get core.hooksPath` in a scope directory.
 
-To update only `pre-push` by hand (and undo it):
+To update only `pre-push` by hand (and undo it), when `private_forms.py` beside it
+is already that of the same commit:
 
 ```bash
 cp -a /usr/local/lib/agents-git/hooks/pre-push /var/lib/agent-platform/pre-push.before
@@ -289,12 +318,15 @@ of `/etc/gitconfig`, after the `includeIf` lines, so it wins.
 **What the check does not see.** `git push --no-verify` (and
 `git commit --no-verify` if the push is also skipped); `-c core.hooksPath=…`;
 `-c agents.roster=…`; `GIT_CONFIG_NOSYSTEM`; `ap merge` and `ap deliver` (they
-call Git with `-c core.hooksPath=/dev/null`); commit messages at commit time
+call Git with `-c core.hooksPath=/dev/null`: `ap deliver` pushes nothing, and
+`ap merge` pushes the merge of two commits that GitHub holds already, so what a
+head pushed from another machine brings lands unread by these hooks); commit messages at commit time
 (`pre-commit` does not read them; `pre-push` does); compressed content (a
 packed archive, an image); a merge on GitHub (makes no local commit or push);
 a push from inside a stage sandbox where `AP_DOOR` is set and the roster cannot
 be read (`pre-push` does not run through the door); commits already on the
 remote before the push (and, for a new ref, commits already held by a
 remote-tracking ref of that remote); a clone placed outside the matched
-directories. A push to an address without a remote name, or to a remote that
+directories, unless a remote's `url` names a repository under the root rule (above).
+A push to an address without a remote name, or to a remote that
 was never fetched, checks the whole history.

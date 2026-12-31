@@ -57,6 +57,7 @@ for hook in pre-commit pre-push; do
   cp "$repo_root/git/hooks/$hook" "$scratch/lib/hooks/$hook"
   chmod 0755 "$scratch/lib/hooks/$hook"
 done
+cp "$repo_root/git/hooks/private_forms.py" "$scratch/lib/hooks/"
 
 cat >"$scratch/global.gitconfig" <<CFG
 [user]
@@ -852,9 +853,9 @@ pass_if "pre-push mktemp fails with AP_DOOR: commits_unreadable" out_has '^commi
 py_body="$scratch/pre-push-body.py"
 sed -n "/^python3 -I - .*<<'PY'/,/^PY$/p" "$repo_root/git/hooks/pre-push" | sed '1d;$d' >"$py_body"
 pass_if "pre-push load_roster catches Exception not BaseException" \
-  python3 - "$py_body" "$scratch/terms-int" "$scratch/refs-int" "$scratch/address-int" <<'PY'
+  python3 - "$py_body" "$scratch/terms-int" "$scratch/refs-int" "$scratch/address-int" "$scratch/lib/hooks/private_forms.py" <<'PY'
 import sys
-body_path, terms_path, refs_path, address_path = sys.argv[1:5]
+body_path, terms_path, refs_path, address_path, forms_path = sys.argv[1:6]
 open(address_path, "w").close()
 with open(refs_path, "wb") as f:
     f.write(b"refs/heads/main " + b"a" * 40 + b" refs/heads/main " + b"0" * 40 + b"\n")
@@ -862,7 +863,7 @@ src = open(body_path, "r").read()
 # Replace load_roster with one raising KeyboardInterrupt; verify AP_DOOR=1 does not return 4 (pass).
 import os
 os.environ["AP_DOOR"] = "1"
-sys.argv = [body_path, terms_path, refs_path, "origin", address_path]
+sys.argv = [body_path, terms_path, refs_path, "origin", address_path, forms_path]
 ns = {}
 try:
     exec(compile(src.replace("def load_roster(terms_path):", "def load_roster(terms_path):\n    raise KeyboardInterrupt()\n\ndef _orig_load_roster(terms_path):"), body_path, "exec"), ns)
@@ -994,6 +995,165 @@ stage "$ws" enc.txt 'clean'
 git -C "$ws" commit -q --no-verify -m 'Ünal Bergström'
 push_try "$ws"
 meta_refused "pre-push non-UTF-8 logOutputEncoding" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+# --- 5y. the form rule: invented values, in parts, so that this file passes its own check -----
+mobile="010-""0283-5163"
+rrn="990909-""3482915"
+key="s""k-q7Rz2Lx9q7Rz2Lx9q7Rz2Lx9q7Rz2Lx9"
+printf '%s\n' "$mobile" "$rrn" "$key" >>"$scratch/leakterms"
+form_refused() { # description, code, path, count, form, how the line ends
+  pass_if "$1: exit status" equals "$rc" 1
+  pass_if "$1: output" out_has "^$2@$3: $4 added lines hold the form $5${6:-}\$"
+  pass_if "$1: the way out is told once" equals "$(grep -c '^private_form: ' "$scratch/out" || true)" 1
+  pass_if "$1: no value in the output" leak_free
+}
+
+new_ws
+stage "$ws" a.txt "call $mobile"
+commit_try "$ws"
+form_refused "form: a mobile number staged" private_form_staged a.txt 1 kr_mobile
+pass_if "form: nothing but the refusal and the way out" equals "$(out_lines)" 2
+stage "$ws" a.txt "$rrn"$'\n'"$rrn and $mobile"
+commit_try "$ws"
+form_refused "form: resident numbers staged" private_form_staged a.txt 2 rrn
+stage "$ws" a.txt "$key"
+commit_try "$ws"
+form_refused "form: a key staged" private_form_staged a.txt 1 model_key
+stage "$ws" a.txt "$mobile and Zelda Quillfeather"
+commit_try "$ws"
+form_refused "form: beside a name" private_form_staged a.txt 1 kr_mobile
+pass_if "form: beside a name, the name is told too" out_has '^private_term_staged@a.txt: 1 added lines'
+stage "$ws" a.txt $'010-0000-0000 010-1234-5678 01000000000\n000000-0000000'
+commit_try "$ws"
+pass_if "form: zeros and 1234-5678 pass" equals "$rc" 0
+
+# A path that holds a term is not shown.
+new_ws
+stage "$ws" 'Zelda Quillfeather.txt' "$mobile"
+commit_try "$ws"
+pass_if "form: a path with a term is refused" out_has '^private_form_staged: 1 added lines hold the form kr_mobile$'
+pass_if "form: a path with a term is not shown" leak_free
+
+# Nor is a path that holds a form itself: beside a form, beside a name, and at a file of bad format.
+number=${mobile//-/}
+printf '%s\n' "$number" >>"$scratch/leakterms"
+new_push_pair
+stage "$ws" "$number.txt" "$rrn"$'\n''Zelda Quillfeather'
+commit_try "$ws"
+pass_if "form: a path with a form is refused" out_has '^private_form_staged: 1 added lines hold the form rrn$'
+pass_if "form: a path with a form, beside a name" out_has '^private_term_staged: 1 added lines hold a roster name or id$'
+pass_if "form: a path with a form is not shown" leak_free
+git -C "$ws" commit -q --no-verify -m bypass
+push_try "$ws"
+pass_if "form: a pushed path with a form is refused" out_has '^private_form_pushed: 1 added lines hold the form rrn '
+pass_if "form: a pushed path with a form, beside a name" out_has '^private_term_pushed: 1 added lines hold a roster name or id '
+pass_if "form: a pushed path with a form is not shown" leak_free
+
+# What stands in a file already is no new line: another line changes, the file gets another name.
+new_push_pair
+printf '%s\n' "$mobile" two three four five six seven >"$ws/old.txt"
+git -C "$ws" add old.txt
+git -C "$ws" commit -q --no-verify -m seed-form
+git -C "$ws" push -q --no-verify origin main
+printf 'eight\n' >>"$ws/old.txt"
+git -C "$ws" add old.txt
+commit_try "$ws"
+pass_if "form: a change beside an old line passes" equals "$rc" 0
+git -C "$ws" mv old.txt new.txt
+commit_try "$ws"
+pass_if "form: a renamed file passes" equals "$rc" 0
+push_try "$ws"
+pass_if "form: a push of both passes" equals "$rc" 0
+
+# The file of forms is missing or broken: refused.
+for broken in absent 'def' '' 'raise SystemExit(0)'; do
+  cp "$repo_root/git/hooks/private_forms.py" "$scratch/lib/hooks/"
+  new_push_pair
+  if [[ "$broken" == absent ]]; then rm "$scratch/lib/hooks/private_forms.py"; else printf '%s\n' "$broken" >"$scratch/lib/hooks/private_forms.py"; fi
+  stage "$ws" c.txt clean
+  commit_try "$ws"
+  refused_with "form: private_forms.py '$broken': commit" '^forms_unreadable: ' 1
+  git -C "$ws" commit -q --no-verify -m clean
+  push_try "$ws"
+  pass_if "form: private_forms.py '$broken': push refused" equals "$rc" 1
+  pass_if "form: private_forms.py '$broken': push says why" out_has '^forms_unreadable: '
+  runner=(env AP_DOOR=1 git)
+  push_try "$ws" -c "agents.roster=$scratch/nowhere/*.json"
+  runner=(git)
+  pass_if "form: private_forms.py '$broken': push refused behind AP_DOOR" equals "$rc" 1
+  pass_if "form: private_forms.py '$broken': push says why behind AP_DOOR" out_has '^forms_unreadable: '
+done
+cp "$repo_root/git/hooks/private_forms.py" "$scratch/lib/hooks/"
+
+# A push: past the commit hook, added and taken out again, behind AP_DOOR without a roster.
+new_push_pair
+stage "$ws" b.txt "$mobile"
+git -C "$ws" commit -q --no-verify -m bypass
+stage "$ws" b.txt clean
+commit_try "$ws"
+push_try "$ws"
+form_refused "form: pushed, though taken out later" private_form_pushed b.txt 1 kr_mobile ' \([0-9a-f]+\)'
+runner=(env AP_DOOR=1 git)
+push_try "$ws" -c "agents.roster=$scratch/nowhere/*.json"
+runner=(git)
+pass_if "form: behind AP_DOOR without a roster: refused" equals "$rc" 1
+pass_if "form: behind AP_DOOR without a roster: no path" out_has '^private_form_pushed: 1 added lines hold the form kr_mobile '
+pass_if "form: behind AP_DOOR without a roster: no value" leak_free
+
+# A branch that takes in main, where a fixture stands already, brings nothing new, with or without a
+# conflict; a line that the merge itself adds is new.
+new_push_pair
+stage "$ws" base.txt base
+commit_try "$ws"
+git -C "$ws" push -q origin main
+git -C "$ws" checkout -q -b side
+stage "$ws" base.txt side
+commit_try "$ws"
+git -C "$ws" push -q origin side
+git -C "$ws" checkout -q main
+stage "$ws" base.txt main
+stage "$ws" fixture.txt "$mobile"
+git -C "$ws" commit -q --no-verify -m fixture
+git -C "$ws" push -q --no-verify origin main
+git -C "$ws" checkout -q side
+git -C "$ws" merge -q --no-edit main >/dev/null 2>&1 || true
+stage "$ws" base.txt both
+commit_try "$ws"
+pass_if "form: the commit that ends a merge passes" equals "$rc" 0
+rc=0
+git -C "$ws" push -q origin side >"$scratch/out" 2>&1 || rc=$?
+pass_if "form: a push that takes in main passes" equals "$rc" 0
+git -C "$ws" checkout -q -b side2 side~1
+git -C "$ws" merge -q --no-edit main >/dev/null 2>&1 || true
+stage "$ws" base.txt "both $rrn"
+git -C "$ws" commit -q --no-verify -m merge
+rc=0
+git -C "$ws" push -q origin side2 >"$scratch/out" 2>&1 || rc=$?
+form_refused "form: a line that a merge adds" private_form_pushed base.txt 1 rrn ' \([0-9a-f]+\)'
+
+# --- 5x. the public repositories: no push without a readable roster -------------
+pass_if "clones file: agents.publicRepository are those that github/repositories.json calls public" \
+  equals "$(git config --file "$repo_root/git/clones.gitconfig" --get-all agents.publicRepository | sort | paste -sd ' ')" \
+  "$(python3 -c 'import json, sys; print(*sorted(r for r, v in json.load(open(sys.argv[1]))["visibility"].items() if v == "public"))' \
+    "$repo_root/../github/repositories.json")"
+new_push_pair
+stage "$ws" c.txt clean
+commit_try "$ws"
+door_push() { # address: gives the hook a clean push behind AP_DOOR without a roster
+  rc=0
+  (cd "$ws" && printf 'refs/heads/main %s refs/heads/main %040d\n' "$(git rev-parse HEAD)" 0 \
+    | AP_DOOR=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=agents.roster GIT_CONFIG_VALUE_0="$scratch/nowhere/*.json" \
+      "$scratch/lib/hooks/pre-push" origin "$1") >"$scratch/out" 2>&1 || rc=$?
+}
+while IFS= read -r public; do
+  for address in "https://github.com/$public.git" "git@github.com:$public.git" "https://github.com/$public/tree/main"; do
+    door_push "$address"
+    refused_with "public $address: AP_DOOR with an unreadable roster" '^roster_unreadable: ' 1
+  done
+done < <(git config --file "$repo_root/git/clones.gitconfig" --get-all agents.publicRepository)
+door_push "https://github.com/park-kyungchan/academy-platform.git"
+pass_if "private repository: AP_DOOR with an unreadable roster passes" equals "$rc" 0
+pass_if "private repository: AP_DOOR with an unreadable roster is told" out_has 'did not run here'
 
 # --- 5z. pre-push: the root rule of agents.publicRoot --------------------------
 listed=park-kyungchan/academy-tools

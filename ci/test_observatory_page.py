@@ -2844,7 +2844,7 @@ class ObservatoryWordsCliTest(unittest.TestCase):
         fake_jwt = "eyJ" + ("a" * 14) + ".eyJ" + ("b" * 14) + ".sig"
         fake_bearer = "Bearer " + "syn-" + ("b1" * 10)
         fake_mobile = "-".join(("010", "0000", "0000"))
-        # _RRN_RE requires [1-4] as the 7th digit after the hyphen, so 000000-1000000 is the nearest synthetic form.
+        # RRN_RE requires [1-8] as the 7th digit after the hyphen, so 000000-1000000 is the nearest synthetic form.
         fake_rrn = "-".join(("000000", "1000000"))
         money_krw_sign = "1,200\uc6d0"
         money_30manwon = "30\ub9cc\uc6d0"
@@ -2968,6 +2968,19 @@ class ObservatoryWordsCliTest(unittest.TestCase):
             json.dumps(self._valid_word(id="q-hangul-prefix", what="prefix \uac00BetaSecond ok")),
         )
         self.assertEqual(rc, 0, out)
+
+        # A third roster file beside them is read by the same rule, and a broken one refuses.
+        third = self.roster_dir / "roster-lms.json"
+        third.write_text(json.dumps([{"student_name": "GammaThird"}]), encoding="utf-8")
+        for what, code in (("prefix \uac00GammaThird ok", None), ("Ask GammaThird later.", "pupil_term")):
+            rc, out, _ = self._run_words(
+                ["put", "--words", str(self.words_dir)], json.dumps(self._valid_word(id="q-third", what=what))
+            )
+            self.assertEqual((rc, out.get("code")), (1 if code else 0, code))
+        third.write_text("{broken", encoding="utf-8")
+        rc, out, _ = self._run_words(["put", "--words", str(self.words_dir)], json.dumps(self._valid_word()))
+        self.assertEqual((rc, out.get("code")), (1, "roster_unreadable"))
+        third.unlink()
 
         # Standalone Korean won character without a leading number and a version like 1.2.3 are allowed
         rc, out, _ = self._run_words(

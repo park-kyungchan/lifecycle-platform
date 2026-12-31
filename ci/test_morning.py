@@ -220,6 +220,18 @@ class Morning(unittest.TestCase):
         self.assertIn(told, self.morning("2027-01-02"))
         self.assertNotIn(told, self.morning("2027-01-03"))  # the bill, unread on each of these days, holds nothing back
 
+    # spec: specs/ap/morning.md#R3
+    def test_a_name_of_any_roster_file_is_not_said(self):
+        said, named = "어제 저녁 수업 화면이 이십 분 동안 열리지 않았습니다.", "가상셋째 학생이 어제 저녁 수업에 오지 않았습니다."
+        self.store = {**self.store, "finding": [
+            {**self.finding(key, "owner:told", 0, "open", text, "info"), "first_seen_at": "2026-12-31T10:00:00Z"}
+            for key, text in (("t1", said), ("t2", named))]}
+        self.put("roster-lms.json", [{"student_name": "가상셋째"}])
+        text = self.morning("2026-12-31")
+        self.assertIn(said, text)
+        self.assertNotIn("가상셋째", text)
+        self.assertIn("그 밖에 1가지", text)
+
     # spec: specs/ap/morning.md#R2
     def test_the_reading_counts_what_the_rows_say(self):
         self.put("copies.json", {"ont-backup": "done", "ap-live-copy": "failed"})

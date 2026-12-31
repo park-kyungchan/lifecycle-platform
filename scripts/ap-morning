@@ -61,9 +61,8 @@ def own_words(text, guard):
         and not guard(text) else None
 
 def read_guard(path):
-    texts, second = load("ap-pupil-texts"), Path(path).with_name("roster-studio.json")
-    a = texts.load_roster(Path(path), "roster")
-    b = texts.load_roster(second, "roster") if texts.path_exists_strict(second, "roster") else ()
+    texts = load("ap-pupil-texts")
+    a, b = texts.load_roster(Path(path), "roster"), texts.load_other_rosters(Path(path), "roster")
     return lambda text: texts.has_term(text, a, b)
 
 def read_landed(since):
