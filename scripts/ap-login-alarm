@@ -11,6 +11,7 @@ FROM_RE = re.compile(r"\bfrom\s+['\"]?([^'\",\s]+)['\"]?", re.IGNORECASE)
 ON_RE = re.compile(r"\bon\s+['\"]?([^'\",\s]+)['\"]?", re.IGNORECASE)
 PAM_FAIL, MAX_AUTH = "error: PAM: Authentication failure", "error: maximum authentication attempts exceeded"
 def _err(e): return str(e) if isinstance(e, RuntimeError) else type(e).__name__
+def _mail_err(e): return f"HTTP_{e.code}" if isinstance(e, urllib.error.HTTPError) else _err(e)
 def _need(ok, code):
     if not ok: raise RuntimeError(code)
 def _issue(key, msg, err, prev_i, cur_i, ev, errs):
@@ -136,7 +137,7 @@ def read_tailnet(prev_nodes, prev_lock, prev_i, cur_i, errs):
         if prev_lock is not None and (cur_l["enabled"] != prev_lock.get("enabled") or sha != prev_lock.get("sha256")): ev.append(f"테일넷 신뢰 키 변경 (enabled={cur_l['enabled']}, count={cur_l['count']})")
     except (RuntimeError, ValueError) as e: _issue("tailnet:lock_failed", "테일넷 신뢰 키 상태 읽기 실패", f"tailnet:lock:{_err(e)}", prev_i, cur_i, ev, errs)
     return ev, [], patch
-def send_mail(cfg, tok, url, subject, body, leaving=lambda: None, plain=None):  # leaving() runs just before the call that lets the mail go; plain goes when body is refused
+def send_mail(cfg, tok, url, subject, body, leaving=lambda: None, plain=None):  # leaving() runs just before the call that lets the mail go; plain() gives the text that goes when body is refused
     u = urllib.parse.urlsplit(url); _need(u.username is None and u.password is None and "@" not in u.netloc and bool(u.hostname) and (u.scheme == "https" or (u.scheme == "http" and u.hostname in ("127.0.0.1", "::1"))), "bad_mcp_url"); sid = []; op = urllib.request.build_opener(type("_NoRedirect", (urllib.request.HTTPRedirectHandler,), dict.fromkeys(("redirect_request", *(f"http_error_{c}" for c in (301, 302, 303, 307, 308))), lambda *a: None)))
     def rpc(i, method, params):
         h = {"Authorization": "Bearer " + tok, "Content-Type": "application/json", "User-Agent": "ap-login-alarm/1",
@@ -170,9 +171,9 @@ def send_mail(cfg, tok, url, subject, body, leaving=lambda: None, plain=None):  
         box = tool(2, "account_current", {})["data"]["mailboxes"][0]; bid, dest = bid or box["resourceId"], dest or box["address"]
     leaving(); send = lambda i, text: tool(i, "send_email", {"mailboxResourceId": bid, "to": dest if isinstance(dest, list) else [dest], "subject": subject, "text": text, "displayName": cfg.get("displayName", "ap-login-alarm")})
     try: send(3, body)
-    except urllib.error.HTTPError as e:
-        if plain is None or e.code not in (400, 403, 406, 413, 422): raise  # these say that the mail did not go; after any other failure it may have
-        send(4, plain); return e.code
+    except (urllib.error.HTTPError, RuntimeError) as e:  # the codes below say that the mail did not go; after any other failure it may have
+        if plain is None or not re.fullmatch(r"(HTTP|send_email_status)_(400|403|406|413|422)", _mail_err(e)): raise
+        send(4, plain()); return _mail_err(e)
 def read_config(path):
     cfg = json.loads(_read_private(path).decode("utf-8")); _need(isinstance(cfg, dict), "bad_config")
     known, tf = cfg.get("known_sources", []), cfg.get("token_file", DEF_TOK)
@@ -207,11 +208,9 @@ def main(argv=None):
         parts = (["처음 보는 접속\n" + "\n".join(f"- {x}" for x in unusual)] if unusual else []) + (["평소 기기\n" + "\n".join(f"- {x}" for x in usual)] if usual else [])
         subject, body = "[ap-login-alarm] 접속·변경 알림", "\n\n".join(parts)
     if subject is not None:
-        plain = None if first else f"처음 보는 접속 {len(unusual)}건, 평소 기기 {len(usual)}건\n메일 서비스가 자세한 내용을 거절해 개수만 보냅니다. Claude에게 \"로그인 경보 자세히 보여줘\"라고 하세요."
-        try:
-            if refused := send_mail(cfg, tok, args.mcp_url, subject, body, plain=plain): errors.append(f"mail:HTTP_{refused}:counts_only"); _atomic_write(os.path.join(args.state_dir, f"refused-{now}.txt"), body.encode("utf-8"))
-            sent = True
-        except Exception as e: print(json.dumps({"ok": False, "errors": errors + [f"mail:{f'HTTP_{e.code}' if isinstance(e, urllib.error.HTTPError) else _err(e)}"], "mail": "failed"})); return 1
+        plain = None if first else lambda: (_atomic_write(os.path.join(args.state_dir, f"refused-{state['since']}.txt"), body.encode("utf-8")), f"처음 보는 접속 {len(unusual)}건(그중 로그인 성공 {sum(x.startswith('로그인 (') for x in unusual)}건), 평소 기기 {len(usual)}건\n메일 서비스가 자세한 내용을 거절해 개수만 보냅니다. Claude에게 \"로그인 경보 자세히 보여줘\"라고 하세요.")[1]
+        try: refused = send_mail(cfg, tok, args.mcp_url, subject, body, plain=plain); sent = True; errors += [f"mail:{refused}:counts_only"] if refused else []
+        except Exception as e: print(json.dumps({"ok": False, "errors": errors + [f"mail:{_mail_err(e)}"], "mail": "failed"})); return 1
     new_state = {**(state or {}), **ok}
     if new_state and (first or ok) and (sent or not (unusual or usual)) and new_state != state: _atomic_write(sp, json.dumps(new_state, sort_keys=True).encode("utf-8"))
     print(json.dumps({"ok": not errors, "first": first, "unusual": len(unusual), "usual": len(usual), "mail": "sent" if sent else "none", "errors": errors}))

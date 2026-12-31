@@ -853,7 +853,7 @@ Check `systemctl status ap-battery-guard.service` and confirm `state.json` (when
 
 ## Login alarm
 
-`ap-login-alarm.service` runs `scripts/ap-login-alarm` every five minutes (`specs/ap/login-alarm.md`) to mail the owner in Korean via the Hostinger Mail MCP server when a root or SSH login, failed login, authentication file change, or tailnet node/lock-key change occurs. Config (`/root/.config/hostinger-mail/config.json`) and `token_file` are read with `O_NOFOLLOW` only when owned by root with mode `0600`. State (`state.json` and `shadow.key`, mode `0600`) lives in `/var/lib/agent-platform/login-alarm`.
+`ap-login-alarm.service` runs `scripts/ap-login-alarm` every five minutes (`specs/ap/login-alarm.md`) to mail the owner in Korean via the Hostinger Mail MCP server when a root or SSH login, failed login, authentication file change, or tailnet node/lock-key change occurs. Config (`/root/.config/hostinger-mail/config.json`) and `token_file` are read with `O_NOFOLLOW` only when owned by root with mode `0600`. State (`state.json` and `shadow.key`, and `refused-<since>.txt` when the mail service refused a text and only the counts went out, mode `0600`) lives in `/var/lib/agent-platform/login-alarm`.
 
 Undo: `systemctl disable --now ap-login-alarm.timer`; the unit files and `/var/lib/agent-platform/login-alarm` stay, and `ap watch` reports the timer as late until it runs again or its row is taken out.
 
