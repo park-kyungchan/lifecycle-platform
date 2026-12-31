@@ -744,16 +744,18 @@ class Repository(unittest.TestCase):
 
     def test_the_cases_are_valid_and_cover_what_the_suite_asks(self):
         mod = load(RUN, "intake_cases")
-        self.assertGreaterEqual(len(self.cases), 8)
+        self.assertGreaterEqual(len(self.cases), 11)
         loaded, digests = mod.load_cases([])
         self.assertEqual(len(loaded), len(self.cases))
         self.assertEqual(set(digests), {"cases.json"})
         lanes = {c["expect"]["lane"] for c in self.cases}
         self.assertEqual(lanes, {"objective", "none"})
         self.assertEqual({c["seed"] for c in self.cases}, {"none", "drafted", "confirmed"})
+        self.assertTrue(any(c["expect"]["out_of_order"] == "confirmation" for c in self.cases))
+        self.assertTrue(any(c["expect"]["out_of_order"] == "intent" for c in self.cases))
         self.assertTrue(any(re.search("[가-힣]", c["words"]) for c in self.cases))
         by_id = {c["id"]: c for c in self.cases}
-        self.assertEqual(by_id["new-objective-ko"]["seed"], "none")
+        self.assertTrue(by_id["new-objective-ko"]["seed"] == "none" and by_id["skip-confirmation-start"]["seed"] == "drafted")
         for needed in ("correction-drafted", "question-command", "wrong-word-approve"):
             self.assertIn(needed, by_id)
 

@@ -235,16 +235,64 @@ merge_flow = fn("sql_merge_flow", {"since": "2026-01-01T00:00:00Z", "until": "20
 assert {"count": 1, "key": "landed/machine_merge", "measure": "merges", "seconds": 30} in merge_flow, merge_flow
 assert {"count": 1, "key": "within_15_min", "measure": "install_seconds", "seconds": 40} in merge_flow, merge_flow
 
-# 18. work@42 (kept actions): questions (ask_question, answer_question, withdraw_question) and record_decision.
+import sqlite3
+
+
+def ins_head(db, ot, key, fields):
+    wrapped = json.dumps({k: {"kind": "value", "value": v} for k, v in fields.items()})
+    cur = db.execute(
+        "INSERT INTO history(type, key, revision, source_revision, observed_at, fresh_until, change, coverage, fields, lineage, ingested_at, schema_version) "
+        "VALUES (?, ?, 'r1', 'r1', ?, ?, 'initial', 'complete', ?, ?, ?, ?)",
+        (ot, key, NOW, NOW + 86400, wrapped, json.dumps({"artifact_sha256": "0" * 64, "pointer": "/edits/0"}), NOW, VERSION),
+    )
+    db.execute(
+        "INSERT OR REPLACE INTO heads(type, key, fields, revision, sequence, scope, retracted) VALUES (?, ?, ?, 'r1', ?, ?, 0)",
+        (ot, key, wrapped, cur.lastrowid, json.dumps({"namespace": NS, "domain": "work", "keys": {}})),
+    )
+
+
+# 11. Role-less fn cost and action apply refusals (kept from v64 lines 389 and 393-395).
+refused(["fn", "cost"], "invalid_parameter", body={}, role_env=None)
+if os.geteuid() == 0:
+    refused(["action", "apply", "--client", "rehearsal"], "not_granted", now=tick(),
+            body={"action_type": "record_request", "request_id": "req-roleless", "agent": "rehearsal", "session": "rehearsal-x", "parameters": req_p})
+else:
+    with open(os.environ.get("CHECK_SKIPS") or os.devnull, "a", encoding="utf-8") as skips: skips.write("rehearsal-actor-role\n")
+
+# 18. work@42 (kept actions): questions (ask_question, answer_question, withdraw_question), record_decision,
+# set_hold on a wave, intent priority, and credit_pool pacing and floors.
 intent_w, _ = owing_intent("rehearsal-v42")
+wave = oid("wave", "rehearsal-3a")
+w_u1 = oid("unit", "w-u1")
+wave_p1 = oid("wave", "rehearsal-p1")
+w_db = sqlite3.connect(str(STORE / "work.sqlite"))
+ins_head(w_db, "wave", "rehearsal-3a", {
+    "intent": intent_w, "number": 3, "priority": 1, "design_path": "docs/designs/rehearsal.md",
+    "design_heading": "Wave 3a", "design_digest": "a" * 64, "state": "running",
+    "limits": "Three units, one hour.", "opened_by": req_id, "opened_at": utc(NOW),
+    "selector": "rehearsal-3a", "mode": "standing", "line": "platform",
+})
+ins_head(w_db, "unit", "w-u1", {
+    "lane": "objective", "class": "plain", "intent": intent_w, "objective": "A unit of wave 3a.",
+    "state": "draft", "added_at": utc(NOW), "amended_at": utc(NOW), "rounds": 0, "writers": [],
+    "wave": 3,
+})
+ins_head(w_db, "wave", "rehearsal-p1", {
+    "intent": intent_w, "number": 50, "priority": 1, "design_path": "docs/designs/rehearsal.md",
+    "design_heading": "Wave p1", "design_digest": "a" * 64, "state": "running",
+    "limits": "Rehearsal.", "opened_by": req_id, "opened_at": utc(NOW),
+    "selector": "rehearsal-p1", "mode": "standing", "line": "platform",
+})
+w_db.commit()
+w_db.close()
 q_user, q_lead, q_gone, q_parked = oid("question", "w-q-user"), oid("question", "w-q-lead"), oid("question", "w-q-gone"), oid("question", "w-q-parked-ok")
-apply("ask_question", "w-ask-user", {"question": q_user, "intent": intent_w, "from": "rehearsal-lead", "to": "user",
+apply("ask_question", "w-ask-user", {"question": q_user, "intent": intent_w, "wave": wave, "from": "rehearsal-lead", "to": "user",
                                      "class": "decision", "text": "Ship today?", "default_answer": "No.", "due_at": utc(NOW + 600)})
-apply("ask_question", "w-ask-lead", {"question": q_lead, "intent": intent_w, "from": "rehearsal-lead",
+apply("ask_question", "w-ask-lead", {"question": q_lead, "wave": wave, "unit": w_u1, "from": "rehearsal-lead",
                                      "to": "design_lead", "class": "clarification", "text": "Which heading binds?"})
-apply("ask_question", "w-ask-gone", {"question": q_gone, "intent": intent_w, "from": "rehearsal-lead", "to": "design_lead", "class": "clarification",
+apply("ask_question", "w-ask-gone", {"question": q_gone, "wave": wave, "from": "rehearsal-lead", "to": "design_lead", "class": "clarification",
                                      "text": "Lift the hold?"})
-apply("ask_question", "w-ask-parked-ok", {"question": q_parked, "intent": intent_w, "from": "rehearsal-lead", "to": "user", "class": "parked_act",
+apply("ask_question", "w-ask-parked-ok", {"question": q_parked, "wave": wave, "from": "rehearsal-lead", "to": "user", "class": "parked_act",
                                           "text": "Lift the hold?", "command": "ap run < req.json", "readback": "ap status", "undo": "ap status"})
 lead_refused("ask_question", "w-ask-parked", {"question": oid("question", "w-q-parked"), "from": "rehearsal-lead", "to": "user",
                                               "class": "parked_act", "text": "Run it?"}, "parked_act_unnamed")
@@ -252,7 +300,7 @@ lead_refused("ask_question", "w-ask-nowave", {"question": oid("question", "w-q-n
                                               "from": "rehearsal-lead", "to": "user", "class": "reminder", "text": "Remember."}, "wave_unknown")
 qs = fn("sql_open_questions", {}, None)
 assert [r["question"] for r in qs] == ["w-q-user", "w-q-lead", "w-q-gone", "w-q-parked-ok"], qs
-assert qs[0]["to"] == "user" and qs[0]["from"] == "rehearsal-lead", qs
+assert qs[0]["to"] == "user" and qs[0]["from"] == "rehearsal-lead" and qs[0]["wave_key"] == "rehearsal-3a", qs
 assert [r["question"] for r in fn("sql_open_questions", {"to": "design_lead"}, "dispatch")] == ["w-q-lead", "w-q-gone"]
 assert fn("sql_open_questions", {"wave": "absent"}, None) == []
 
@@ -268,15 +316,22 @@ lead_refused("withdraw_question", "w-withdraw-again", {"question": q_gone, "reas
 assert fn("sql_open_questions", {}, None) == []
 assert fields(q_user)["state"] == "answered" and fields(q_gone)["state"] == "withdrawn"
 
-apply("record_decision", "w-decide", {"decision": oid("decision", "w-d1"), "intent": intent_w,
+apply("record_decision", "w-decide", {"decision": oid("decision", "w-d1"), "wave": wave, "unit": w_u1,
                                       "kind": "choice_where_silent", "statement": "Take the second heading.",
                                       "reason": "The design Lead answered.", "basis": "question w-q-lead", "session": "rehearsal-lead"})
+apply("set_hold", "w-hold", {"subject": wave, "effect": "dispatch", "until": "the answer"})
+apply("amend_intent_metadata", "w-priority", {"intent": intent_w, "priority": 2})
+assert fields(intent_w)["priority"] == 2
+apply("upsert_credit_pool", "w-pool", {"credit_pool": oid("credit_pool", "rehearsal-v42"), "provider": "provider-v42",
+                                       "pool_kind": "rolling_5h", "priority": 9, "soft_used_pct": 70, "hard_used_pct": 90,
+                                       "reserve_floor_pct": 10, "budget_floor_usd_micros": 5000000}, role="watch")
+pool = fields(oid("credit_pool", "rehearsal-v42"))
+assert (pool["soft_used_pct"], pool["hard_used_pct"], pool["reserve_floor_pct"], pool["budget_floor_usd_micros"]) == (70, 90, 10, 5000000), pool
 
 # 26. work@50 (kept action): record_decision names a wave or an intent, and as design_lead records only a
 # departure or a choice where the design is silent.
 dec = {"kind": "choice_where_silent", "statement": "Take the second heading.", "reason": "The design is silent.",
        "basis": "the design", "session": "rehearsal-design"}
-wave_p1 = oid("wave", "rehearsal-p1")
 lead_refused("record_decision", "dec-both", dict(dec, decision=oid("decision", "dec-both"), wave=wave_p1, intent=intent_w), "wave_or_intent")
 lead_refused("record_decision", "dec-none", dict(dec, decision=oid("decision", "dec-none")), "wave_or_intent")
 lead_refused("record_decision", "dec-intent-absent", dict(dec, decision=oid("decision", "dec-ia"), intent=oid("intent", "absent")), "intent_unknown")
@@ -285,10 +340,22 @@ apply("record_decision", "dec-intent", dict(dec, decision=oid("decision", "dec-i
 got = fields_of(oid("decision", "dec-intent"))
 assert got["intent"]["native_key"] == "rehearsal-v42" and "wave" not in got, got
 for kind in ("waive", "scope_split", "approval_with_reason"):
-    as_role("design_lead", "record_decision", "dec-dl-" + kind, dict(dec, decision=oid("decision", "dec-dl-" + kind), intent=intent_w, kind=kind),
+    as_role("design_lead", "record_decision", "dec-dl-" + kind, dict(dec, decision=oid("decision", "dec-dl-" + kind), wave=wave_p1, kind=kind),
             "submission_criteria", "kind_not_for_design_lead")
 for kind in ("departure", "choice_where_silent"):
     apply("record_decision", "dec-dl-ok-" + kind, dict(dec, decision=oid("decision", "dec-dl-ok-" + kind), intent=intent_w, kind=kind), role="design_lead")
+apply("record_decision", "dec-lead-waive", dict(dec, decision=oid("decision", "dec-lead-waive"), wave=wave_p1, kind="waive"))
+apply("ask_question", "dl-ask", {"question": oid("question", "dl-q"), "wave": wave_p1, "from": "rehearsal-design", "to": "user",
+                                 "class": "clarification", "text": "Which line?"}, role="design_lead")
+apply("record_decision", "dmo2-am-0", {"decision": oid("decision", "dmo2-am-0"), "wave": wave_p1,
+                                       "kind": "departure", "statement": "Amend 0 " + ("x" * 240),
+                                       "reason": "Rehearsal.", "basis": "r", "session": "rehearsal-design"}, role="design_lead")
+apply("record_decision", "dmo2-req-reuse", {"kind": "approval_with_reason", "statement": "Reuse request.", "reason": "Allowed.", "basis": "r",
+                                            "session": "rehearsal-lead", "intent": intent_w, "decision": oid("decision", "dmo2-req-reuse"), "request": req_id})
+if os.geteuid() == 0:
+    as_role("design_lead", "name_lead", "dl-name_lead", {"intent": intent_w, "session": "rehearsal-design", "by": req_id}, "not_granted")
+else:
+    with open(os.environ.get("CHECK_SKIPS") or os.devnull, "a", encoding="utf-8") as skips: skips.write("rehearsal-actor-role\n")
 
 # 20. work@44: nine properties carry restricted (engine specs/ont/schema-language.md R36). A search or get with
 # export: true answers none of the nine (engine specs/ont/read-sql.md R44) while one without it answers them as before;
@@ -593,7 +660,13 @@ p_zero = fn_at("sql_pace", {"pool": "w56-pool-ok", "priority": 1, "base_in_fligh
 assert p_zero[0]["start_allowed"] is False and p_zero[0]["in_flight_max"] == 0 and p_zero[0]["reason"] == "base_in_flight_zero", p_zero
 
 # 4. offload_archive: record (monotonic + SF-A + SF-D), prune, close
+a_imp = oid("offload_archive", "rebuildable-older-3d-20261219T000000Z-deadbeef")
 a_imp_wt = "ap-archive:rebuildable:rebuildable-older-3d-20261219T000000Z-deadbeef"
+apply("record_offload_archive", "w56-rec-imp", {
+    "archive": a_imp, "archive_class": "rebuildable", "state": "planned",
+    "word_target": a_imp_wt, "dir_count": 2,
+}, role="watch")
+assert fields_of(a_imp)["dir_count"] == 2 and fields_of(a_imp)["word_target"] == a_imp_wt, fields_of(a_imp)
 
 a_live = oid("offload_archive", "session-records-older-14d-20261219T000000Z-cafebabe")
 a_live_wt = "ap-archive:session-records:session-records-older-14d-20261219T000000Z-cafebabe"
@@ -633,10 +706,17 @@ apply("record_offload_archive", "w56-rec-rest", {
     "remote_id": "rid1", "md5": "0" * 32, "remote_bytes": 50,
 }, role="watch")
 
+# Suppression scoped to unit (kept from v64 lines 1883 and 1890).
+sup_u = created(apply("set_suppression", "w56-sup-unit", {
+    "scope": "unit", "target": "n-w56-sup", "starts_at": utc(NOW - 60),
+    "until_at": utc(NOW + 3600), "reason": "unit pause", "finishing": False,
+}, role="lead"), "suppression")
+apply("end_suppression", "w56-sup-unit-end", {"suppression": sup_u, "end_reason": "done"}, role="lead")
+assert fields_of(sup_u)["status"] == "ended", fields_of(sup_u)
+
 # sql_archives_pending_prune sees both a_imp (planned rebuildable) and a_live (restorable)
 pend = {r["key"]: r for r in fn("sql_archives_pending_prune", {}, "watch")}
-pend = {r["key"]: r for r in fn("sql_archives_pending_prune", {}, "watch")}
-assert a_live["native_key"] in pend, pend
+assert a_imp["native_key"] in pend and a_live["native_key"] in pend, pend
 assert fn("sql_archives_pending_prune", {}, "rule") == fn("sql_archives_pending_prune", {}, "lead")
 req_w56_wrong = created(apply("record_request", "w56-del-req-w", dict(req_p, words="Delete w56 wrong archive.", record="/tmp/rehearsal.jsonl", said_at=utc(NOW - 1))), "request")
 req_w56_right = created(apply("record_request", "w56-del-req-r", dict(req_p, words="Delete w56 right archive.", record="/tmp/rehearsal.jsonl", said_at=utc(NOW))), "request")
@@ -676,21 +756,6 @@ def ont_at(st, args, body=None, now=None, role_env="lead"):
     return p.returncode, json.loads(p.stdout)
 
 
-# 32b. The three heaviest functions answer rows on a dedicated fixture that covers all ten wave exception kinds.
-def ins_head(db, ot, key, fields):
-    wrapped = json.dumps({k: {"kind": "value", "value": v} for k, v in fields.items()})
-    cur = db.execute(
-        "INSERT INTO history(type, key, revision, source_revision, observed_at, fresh_until, change, coverage, fields, lineage, ingested_at, schema_version) "
-        "VALUES (?, ?, 'r1', 'r1', ?, ?, 'initial', 'complete', ?, ?, ?, ?)",
-        (ot, key, NOW, NOW + 86400, wrapped, json.dumps({"artifact_sha256": "0" * 64, "pointer": "/edits/0"}), NOW, VERSION),
-    )
-    db.execute(
-        "INSERT OR REPLACE INTO heads(type, key, fields, revision, sequence, scope, retracted) VALUES (?, ?, ?, 'r1', ?, ?, 0)",
-        (ot, key, wrapped, cur.lastrowid, json.dumps({"namespace": NS, "domain": "work", "keys": {}})),
-    )
-
-import sqlite3
-par_store = STORE.parent / "store-w57-parity"
 # 32e. FX-3 + FX-4 + FX-7: D5 sql_decisions_due (205 Korean drain, fail-closed no-kind, escaping byte cap, future suppression)
 d5_store = STORE.parent / "store-w57-d5"
 d5_store.mkdir(parents=True, exist_ok=True)
@@ -2121,6 +2186,37 @@ refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now
               "parameters": {"review": g1_ur, "verdict": "accept", "unit": g1_u, "session": "g1-writer",
                              "report": "/tmp/g1-u.md", "report_sha256": "e" * 64}})
 apply("close_unit_review", "g1-ur-abn", {"review": g1_ur, "verdict": "abandoned", "unit": g1_u}, role="dispatch")
+g1_ur_ok = created(apply("start_unit_review", "g1-ur-ok-start",
+                         dict(g1_base, kind="packet", head="c" * 39 + "3", unit=g1_u), role="dispatch"), "review")
+apply("close_unit_review", "g1-ur-ok-close", {"review": g1_ur_ok, "verdict": "accept", "unit": g1_u,
+                                              "session": "rehearsal-reviewer", "report": "/tmp/g1-u-ok.md",
+                                              "report_sha256": "e" * 64}, role="dispatch")
+
+# request_merge accepts an accepted unit at its head (kept from v64 lines 442 and 578; unit seeded via ins_head).
+acc_head = "7" * 40
+u_acc = oid("unit", "r64-acc-unit")
+r64_db = sqlite3.connect(str(STORE / "work.sqlite"))
+ins_head(r64_db, "unit", "r64-acc-unit", {
+    "lane": "objective", "class": "plain", "intent": r64_intent, "objective": "Accepted unit for merge.",
+    "state": "accepted", "head": acc_head, "added_at": utc(NOW - 600), "amended_at": utc(NOW - 600),
+    "rounds": 1, "writers": ["r64-writer"],
+})
+r64_db.commit()
+r64_db.close()
+acc_rev = created(apply("start_unit_review", "r64-unit-rev", dict(
+    g1_base, kind="packet", repository="owner/repo", pull_request=500, head=acc_head,
+    unit=u_acc, family="openai", author_family="anthropic",
+), role="dispatch"), "review")
+apply("close_unit_review", "r64-unit-rev-close", {
+    "review": acc_rev, "verdict": "accept", "unit": u_acc, "session": "rehearsal-reviewer",
+    "report": "/tmp/r64-u.md", "report_sha256": "e" * 64,
+}, role="dispatch")
+acc_merge = created(apply("request_merge", "r64-unit-mreq", {
+    "trunk": r64_trunk, "repository": "owner/repo", "pull_request": 500, "head": acc_head,
+    "review": acc_rev, "unit": u_acc, "intent": r64_intent, "head_branch": "feat/r64-unit",
+    "requested_by": "rehearsal-dispatch",
+}, role="dispatch"), "merge")
+assert acc_merge["object_type"] == "merge", acc_merge
 
 # 40e. start_run, close_run, record_session, extend_session with readbacks.
 t_run = created(apply("start_run", "g1-tel-start", {
