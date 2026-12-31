@@ -53,6 +53,7 @@ It reads only: it deletes, moves, sends and opens nothing, and it names no file 
   in the second case the old file is kept as `census.json.unread`, once the new one is ready and not before, and `unread` says so without making a new first day silently.
 - R8: Scheduled run.
   `deploy/ap-place.service` runs `scripts/ap-census pass` before `ap-place` as `ExecStartPre=-`, for 900 seconds at most: a pass that fails or hangs does not keep `ap-place` from running, and no stop limit of the unit changes.
+  The unit sets `MemoryHigh` below `MemoryMax`, so that the names of files which the kernel caches during the walk are let go in time: a process killed for memory ends the whole unit, `ap-place` included, whatever the `-` says.
   A pass that failed shows in `unread` of its file, or in an `at` that is more than a day old.
 
 ## Not included

@@ -695,6 +695,8 @@ exit 1
         self.assertIn("ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-place pass --from 2027-01-10", svc)
         self.assertIn("ExecStartPre=-/usr/bin/timeout 900 /usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-census pass", svc)
         self.assertFalse([line for line in svc if line.startswith("TimeoutStop")])
+        limit = {k: int(v[:-1]) for k, _, v in (line.partition("=") for line in svc) if k in ("MemoryHigh", "MemoryMax") and v.endswith("M")}
+        self.assertLess(limit["MemoryHigh"], limit["MemoryMax"])
 
 
 if __name__ == "__main__":

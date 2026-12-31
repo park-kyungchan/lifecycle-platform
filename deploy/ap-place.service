@@ -12,7 +12,10 @@ Slice=agents.slice
 Nice=19
 IOSchedulingClass=idle
 CPUQuota=50%
-MemoryMax=512M
+# The walks fill the unit's memory with names the kernel caches. At MemoryHigh it is made to let them go; a unit that has
+# MemoryMax alone can reach it inside the filesystem, where the kernel cannot, and is killed (2026-12-31).
+MemoryHigh=384M
+MemoryMax=768M
 TimeoutStartSec=3600
 UMask=0077
 Environment=TZ=UTC
