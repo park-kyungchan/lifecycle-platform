@@ -168,13 +168,13 @@ class PrivateCopyTest(unittest.TestCase):
     def write_programs(self, **copies) -> None:
         self.programs.write_text(json.dumps([{"name": n, "directory": str(self.work / n), "also": [], "intent": n, "repositories": [], "data": "pupils" if n == "studio" else "none", "copy": c} for n, c in copies.items()]), encoding="utf-8")
 
-    def write_cfg(self, copy_sets=None, left_out=None) -> None:
+    def write_cfg(self, copy_sets=None, left_out=None, real=None) -> None:
         if copy_sets is None:
             copy_sets = {
                 "edu-lessons": {"trees": [str(self.edu)], "databases": []},
                 "small": {"trees": [str(self.small)], "databases": [str(self.db)]},
             }
-        self.cfg_path.write_text(json.dumps({"copy": copy_sets, "left_out": left_out or {}}), encoding="utf-8")
+        self.cfg_path.write_text(json.dumps({"copy": copy_sets, "left_out": left_out or {}, **({} if real is None else {"real": real})}), encoding="utf-8")
 
     def run_copy(self, extra_args=(), extra_env=None, lock_file=None) -> subprocess.CompletedProcess[str]:
         env = {
@@ -372,6 +372,44 @@ class PrivateCopyTest(unittest.TestCase):
         self.write_cfg()
         bad = self.run_copy()
         self.assertEqual((bad.returncode, "programs_invalid" in bad.stderr), (2, True), bad.stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_only_the_real_the_owner_named_is_copied_and_whole(self) -> None:
+        task, other, word = self.work / "edu-task", self.work / "edu-other", "act-rq-" + "0a" * 16
+        real = task / "real"
+        for path in (task / "a.md", real / "rows.json", real / "w" / "real" / "deep.json", real / "big" / "b.json", task / "wt" / "real" / "no.json",
+                     other / "a.md", other / "real" / "no.json"):
+            path.parent.mkdir(parents=True, exist_ok=True); path.write_text(path.name, encoding="utf-8")
+        sets = {"tasks": {"trees": [str(task), str(other)], "databases": []}, "rows": {"trees": [str(real)], "databases": []},
+                "rows-big": {"trees": [str(real / "big")], "databases": []}}
+        self.write_cfg(copy_sets={k: sets[k] for k in ("rows", "tasks", "rows-big")}, real={str(real): word})
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)  # the gaps of the fixture; no set failed
+        self.assertEqual([line.split(":")[0] for line in res.stdout.splitlines() if ": sent " in line], ["tasks", "rows", "rows-big"])  # real last
+        took = {f.name.split("-2")[0]: {"/" + n for n in self.decrypt_members(f)} for f in (self.remote / "fake" / "vps-private-copy-enc").iterdir()}
+        self.assertEqual(took, {"tasks": {str(task / "a.md"), str(other / "a.md")}, "rows": {str(real / "rows.json"), str(real / "w" / "real" / "deep.json")},
+                                "rows-big": {str(real / "big" / "b.json")}})
+        said = next(line for line in res.stdout.splitlines() if line.startswith("private-copy: in no copy"))
+        for named in (task, other): self.assertIn(f"{named} (below real/)", said)  # the real/ that nobody named stays out, and is said
+        shutil.rmtree(task / "wt")
+        said = next(line for line in self.run_copy(extra_args=("--set", "rows-big"), extra_env={"FAKE_REMOTE_ROOT": str(self.root / "second")}).stdout.splitlines() if line.startswith("private-copy: in no copy"))
+        self.assertNotIn(f"{task} (below real/)", said)
+
+        link = self.work / "edu-link" / "real"
+        link.parent.mkdir(); link.symlink_to(real)
+        linked = {**sets, "link": {"trees": [str(link)], "databases": []}}
+        for case, trees, named, code in (
+            ("no word", sets, {str(real): "he said so"}, "config_invalid"),
+            ("a directory of another name", sets, {str(task): word}, "config_invalid"),
+            ("named but copied whole by no set", {k: v for k, v in sets.items() if k != "rows"}, {str(real): word}, "config_invalid"),
+            ("a link", linked, {str(real): word, str(link): word}, "config_invalid"),
+            ("another real", {**sets, "x": {"trees": [str(other / "real")], "databases": []}}, {str(real): word}, "forbidden_path_configured"),
+            ("nobody named it", sets, {}, "forbidden_path_configured"),
+        ):
+            with self.subTest(case=case):
+                self.write_cfg(copy_sets=trees, real=named)
+                bad = self.run_copy()
+                self.assertEqual((bad.returncode, code in bad.stderr), (2, True), bad.stderr)
 
     # spec: specs/ap/archive.md#R66
     def test_a_real_below_a_copied_worktree_or_outside_work_is_named(self) -> None:
@@ -698,7 +736,9 @@ class PrivateCopyTest(unittest.TestCase):
     # spec: specs/ap/archive.md#R66
     def test_config_and_systemd_units(self) -> None:
         cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
-        self.assertEqual(set(cfg.keys()), {"copy", "left_out"})
+        self.assertEqual(set(cfg.keys()), {"copy", "left_out", "real"})
+        # The one directory named real that leaves this host, with the request that holds his word: one more is a change of this test
+        self.assertEqual(cfg["real"], {"/root/workspace/work/edu-lesson-marble/real": "act-rq-de6a2580774d6c1230be2687096096fe"})
         self.assertEqual(cfg["copy"]["edu-lessons"], {"trees": ["/root/workspace/work/edu-lessons"], "databases": []})
         self.assertEqual(
             cfg["copy"]["small"],
@@ -722,13 +762,13 @@ class PrivateCopyTest(unittest.TestCase):
         self.assertEqual(cfg["copy"]["bundles-open"], {"trees": ["/root/workspace/archive/bundles/open"], "databases": []})
         self.assertEqual(cfg["copy"]["studio-commits"], {"trees": ["/root/workspace/platforms/studio/.git"], "databases": []})
         self.assertEqual(set(cfg["copy"]), {"edu-lessons", "small", "bundles-open", "studio-commits", "academy-tasks", "academy-papers",
-                                            "lesson-marble", "lesson-marble-faces", "lesson-marble-looks"})
+                                            "lesson-marble", "lesson-marble-faces", "lesson-marble-looks",
+                                            "lesson-real", "lesson-real-rehearsal", "lesson-real-install", "lesson-real-stores", "lesson-real-days"})
         # Every exemption word for word: one more, or one that no longer waits, is a change of this test
         work, archive, tools, asked = "/root/workspace/work/", "/root/workspace/archive/", "/root/workspace/tools/", "; the owner has not been asked"
         marble, checkout = work + "edu-lesson-marble/", "made again by checking out commit {} of academy-platform, which is on GitHub"
         expected_left_out = {
             work + ".claude": "made again by Claude Code: only the lock of its scheduled jobs",
-            marble + "real": "not copied: no directory named real leaves this host (specs/ap/archive.md R66); 2.0 GB, rehearsal stores and the readings of real use, which exist only here",
             marble + "wt": "not copied: worktrees, 1.2 GB; edits not committed there and commits not pushed are in no copy",
             marble + "interview/kit/.venv": "made again by installing the packages; 55 MB",
             marble + "tools/pc-browser.pack": "made again by tools/pc-browser.sh --pack; 99 MB",
