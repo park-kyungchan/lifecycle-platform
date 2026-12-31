@@ -26,7 +26,7 @@ A bare `agy -p` leaves no record, so its tokens are lost to every measure; do no
 Use a swarm when reading or drafting spans many sources, splits into independent pieces, and a sample can judge it. For one bounded question, a single run is cheaper.
 
 Fill [swarm-brief.md](assets/swarm-brief.md) as `swarm.brief.md` in a new directory and copy only safe sources into `src/`. Start it with `herdr tab create --cwd <dir> --label <name> --no-focus`, then run:
-`herdr pane run <pane> "ag-a --sandbox --model gemini-4-neon-high -i '/swarm Read swarm.brief.md in this directory and do exactly that. every worker you add runs on model gemini-helium-high; only you and one worker named verifier stay on Neon; no narrator'"`
-Send Enter for the trust prompt of the directory you made.
+`herdr pane run <pane> "AP_REQUEST_SKIP=1 ag-a --sandbox --model gemini-4-neon-high -i '/swarm Read swarm.brief.md in this directory and do exactly that. every worker you add runs on model gemini-helium-high; only you and one worker named verifier stay on Neon; no narrator'"`
+`AP_REQUEST_SKIP=1` is not optional: without it all that you type into that pane is stored as words of the user, verified. Send Enter for the trust prompt of the directory you made.
 
 Take the draft only when `refuted` in `draft/verdict.json` is `0` and `sha256sum` of the draft equals `sha256` in that verdict. Then try it once on the real thing yourself.
