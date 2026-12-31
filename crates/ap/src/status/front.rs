@@ -25,6 +25,9 @@ const NO_NEXT_STEP: &str = "none recorded; write it with ap intent, op note";
 const CENSUS: &str = "/var/lib/agent-platform/place/census.json";
 const CENSUS_UNIT: &str = "/etc/systemd/system/ap-place.service";
 const CENSUS_HOURS: u64 = 36;
+const CENSUS_ROW: [&str; 9] = [
+    "kind", "path", "program", "ends", "files", "rise", "mb", "since", "why",
+];
 
 /// One line of `raw` with control characters replaced by spaces, cut to at most `max` bytes
 /// (ending with `...` when cut and `max >= 3`).
@@ -376,7 +379,13 @@ fn census(s: &impl System, program: Option<&str>, now: u64) -> Option<String> {
         if !all {
             return None;
         }
-        let unit = s.read(CENSUS_UNIT).ok()?;
+        let unit = match s.read(CENSUS_UNIT) {
+            Ok(unit) => unit,
+            Err(e) if absent(&e) => return None,
+            Err(_) => {
+                return Some("census: no file, and ap-place.service cannot be read".to_owned());
+            }
+        };
         let runs = String::from_utf8_lossy(&unit).contains("ap-census");
         let said = "census: no file, though ap-place.service runs ap-census each day";
         return runs.then(|| said.to_owned());
@@ -393,14 +402,25 @@ fn census(s: &impl System, program: Option<&str>, now: u64) -> Option<String> {
     else {
         return all.then(|| "census: its file cannot be read".to_owned());
     };
-    let amount = |v: &Value| v.is_null() || v.is_number();
+    // A row has all nine members, and each kind its numbers: nobody measured a `new` path.
+    let text = |v: &Value| v.is_string();
+    let maybe = |v: &Value| v.is_null() || v.is_string();
     let whole = |r: &Value| {
-        let kind = r["kind"].as_str().unwrap_or_default();
-        ["rises", "new", "over_limit", "first_day"].contains(&kind)
-            && r["path"].is_string()
-            && (r["program"].is_null() || r["program"].is_string())
-            && amount(&r["rise"])
-            && amount(&r["mb"])
+        let numbers = ["files", "rise", "mb"].map(|m| r[m].is_number());
+        let nulls = ["files", "rise", "mb"].map(|m| r[m].is_null());
+        let kind = match r["kind"].as_str().unwrap_or_default() {
+            "rises" => numbers == [true, true, true],
+            "over_limit" => numbers == [true, false, true] && nulls[1],
+            "first_day" => numbers == [true, false, false] && nulls[1] && nulls[2],
+            "new" => nulls == [true, true, true],
+            _ => false,
+        };
+        kind && CENSUS_ROW.iter().all(|m| r.get(m).is_some())
+            && text(&r["path"])
+            && text(&r["since"])
+            && text(&r["why"])
+            && maybe(&r["program"])
+            && maybe(&r["ends"])
     };
     let names = |l: &[Value]| l.iter().all(Value::is_string);
     if !(names(unread) && names(first) && rows.iter().all(whole)) {
@@ -432,21 +452,26 @@ fn census(s: &impl System, program: Option<&str>, now: u64) -> Option<String> {
     if counts.is_empty() && (doubts.is_empty() || !all) {
         return None;
     }
+    // The worst: what rises most, then what is new and unmeasured, then the largest.
     let number = |r: &Value, member: &str| r[member].as_f64().unwrap_or(0.0);
+    let place = |r: &Value| match (number(r, "rise") > 0.0, r["kind"] == "new") {
+        (true, _) => (0, number(r, "rise")),
+        (_, true) => (1, 0.0),
+        _ => (2, number(r, "mb")),
+    };
     rows.sort_by(|a, b| {
-        let rise = number(b, "rise").total_cmp(&number(a, "rise"));
-        rise.then_with(|| number(b, "mb").total_cmp(&number(a, "mb")))
+        let (a, b) = (place(a), place(b));
+        a.0.cmp(&b.0).then(b.1.total_cmp(&a.1))
     });
     let worst: Vec<String> = rows
         .iter()
         .take(2)
         .map(|r| {
             let path = clip_line(r["path"].as_str().unwrap_or("?"), 70);
-            let rise = number(r, "rise");
-            if rise > 0.0 {
-                format!("{path} (+{rise:.0} files)")
-            } else {
-                format!("{path} ({:.0} MB)", number(r, "mb"))
+            match place(r) {
+                (0, rise) => format!("{path} (+{rise:.0} files)"),
+                (1, _) => format!("{path} (new)"),
+                (_, mb) => format!("{path} ({mb:.0} MB)"),
             }
         })
         .collect();

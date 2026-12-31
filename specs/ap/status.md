@@ -115,7 +115,7 @@ What a word, a rule or a refusal code means is answered by `ap explain` (`specs/
 - R68: A count or list of `open` criteria over more than one intent holds only those of intents that are neither `met` nor `retired`: the open criteria of a retired intent ended with it (`specs/ap/intent.md` R31). In `ap` this is the member `criteria` of R6 and its line in `--text`. An answer about one intent asked by its key (R14, R45) still shows that intent's criteria as the store holds them, whatever its status.
 - R69: Retired with the short brief and removal of the directory form line.
 - R70: The brief of R63 holds at most one line `census` of what the daily `ap-census` wrote to `/var/lib/agent-platform/place/census.json`.
-  At the desk and in the program `host` it counts all rows by kind (`rise`, `new`, `over limit`) and the names of `first_day`, then names the two worst paths: the largest `rise` first, then the largest `mb`, each path cut to 70 bytes.
+  At the desk and in the program `host` it counts all rows by kind (`rise`, `new`, `over limit`) and the names of `first_day`, then names the two worst paths, each cut to 70 bytes: the largest `rise` above 0 first, then a `new` one, said as new because nobody measured it, then the largest `mb`.
   In another program it counts and names only the rows whose `program` is that program, and without one there is no line.
   An `at` more than 36 hours old and the number of entries in `unread` stand in the same line before the counts.
   Without the file the desk and `host` say so when `/etc/systemd/system/ap-place.service` runs `ap-census`; on a machine where it does not, nothing is said.
