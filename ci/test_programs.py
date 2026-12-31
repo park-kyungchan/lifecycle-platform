@@ -66,7 +66,7 @@ class ProgramsTest(unittest.TestCase):
 
     # spec: specs/ap/archive.md#R66
     def test_the_folders_of_academy_and_phone_are_in_a_set(self) -> None:
-        copy_sets, left_out = self.private.load_config(str(self.private.DEFAULT_CONFIG))
+        copy_sets, left_out, _real = self.private.load_config(str(self.private.DEFAULT_CONFIG))
         with mock.patch("os.path.lexists", return_value=True):
             self.private.add_program_sets(copy_sets, left_out, self.programs, "/absent")
         for name, homes in (("learning", ["learning"]), ("academy", ["academy"]), ("phone", ["phone", "phone-backend-arch"])):

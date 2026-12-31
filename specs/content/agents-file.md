@@ -14,10 +14,15 @@ Purpose: every agent of every CLI on this host loads `content/AGENTS.md`, instal
   In the skills and references: policy and whole-host designs are reviewed, a counsel never stands in for the user, confirmations come as typed messages, every schema version is installed only after the user accepted it in a typed message, a review or design run never skips permission prompts, an approval covers only the act it names, what only the user can give, what always blocks a change, that a headless prompt is not recorded as words of the user, that no secret or student name enters a prompt, that a report shows no credential and no private data, and that a creative studio tool is used only when the user names it.
   `ci/check-content.py` looks for a few words of each in one line of its file (`owner_rule_missing`, the table `OWNER_RULES`); the sentence around them is free.
 - R11: What the text quotes exists. In backticks and in fences, a verb of `ap`, the word after it and its long flags stand in the help text of the crate (`unknown_ap_command`, `unknown_ap_flag`); a function, a view and an action that a call of `ont` names stand in `ontology/work.schema.json` (`unknown_ontology_name`), and the call gives every required parameter and no unknown one (`quoted_call_parameters`, `quoted_call_malformed`); any other name with an underscore is a name of the schema or a literal of the source (`unknown_ontology_name`). A file, a section and a route that the text names exist (`route_to_missing_file`, `route_to_missing_reference`, `route_to_missing_section`, `broken_relative_link`, `unknown_readme_section`).
+- R12: One list, the section "Rules a strong model may skip" of `content/skills/lead/references/orders.md`, names the rules that a strong model may skip.
+  Each row quotes the rule in words that stand in the file it links, and gives what the model does instead and the reason.
+  The section says which models are strong, that every other model keeps every rule, and what nobody skips.
+  No row names a hold, a stop, a credential, private data, the front end, a counsel, a review, a deletion, the owner's word or a line that R10 guards.
 
 ## Interface
 
 `ci/check-content.py` holds R4, R5, R10, R11, skill frontmatter (`skill_without_frontmatter`), and the last sentence of R8, each with a test in `ci/test_check_content.py` that plants the fault. The rest of R8 and R9 are held by the reviewer of the change.
+R12 is held by the class `SkippableRules` of `ci/test_check_content.py`, which reads the list itself and plants its faults.
 
 ## Not included
 
