@@ -71,6 +71,7 @@ def load_programs(path, copy_path):
         name = p["name"]
         homes = [os.path.normpath(p["directory"]), *(os.path.normpath(x) for x in p.get("also", ()))]
         for pl in validate_places(p.get("places", [])):
+            if pl["at"] in places: raise ValueError("a place stands in two rows")
             places[pl["at"]] = (pl, name); homes.append(pl["at"])
         claims += [(h, name) for h in homes]
         if p.get("data") in ("pupils", "owner"): priv += homes + ["/root/workspace/platforms/" + r for r in p.get("repositories", ())]; names.append(name)

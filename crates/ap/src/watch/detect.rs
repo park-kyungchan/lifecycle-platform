@@ -31,7 +31,7 @@ const DUMP_COVERED: [&str; 2] = ["ap-pg-dump.service", "ap-pg-dump-hot.service"]
 /// The timers `services` reads, each with its interval in seconds (R11). `ap-deliver`, `ont-backup`
 /// and `ap-watch` are always read; every other timer is read only once installed (`LoadState` not
 /// `not-found`). `ci/test_systemd_timers.py` holds that no timer of `deploy/` is missing.
-pub const TIMERS: [(&str, u64); 29] = [
+pub const TIMERS: [(&str, u64); 30] = [
     ("ap-deliver", 600),
     ("ont-backup", 3_600),
     ("ap-watch", 300),
@@ -61,6 +61,7 @@ pub const TIMERS: [(&str, u64); 29] = [
     ("ap-morning", 86_400),
     ("ap-place", 86_400),
     ("ap-shelf", 86_400),
+    ("ap-wall-count", 86_400),
 ];
 /// Delivery's refusals that signal only after 30 minutes of the same end and code.
 const PASSING: [&str; 4] = [
