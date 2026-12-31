@@ -348,9 +348,10 @@ class PrivateCopyTest(unittest.TestCase):
         self.assertEqual(said, "private-copy: in no copy, 5 named: " + ", ".join((
             str(self.work / "academy"), f"{self.edu} (below real/)", f"{self.work / 'learning'} (below real/)", "<academy directory>", str(self.archive / "edu-named"))))
 
-        shutil.rmtree(self.work / "learning"); shutil.rmtree(self.archive / "learning-unit")
-        gone = self.run_copy(extra_args=("--set", "learning"))
-        self.assertIn("learning: missing_source (tree)", gone.stderr)
+        shutil.rmtree(self.work / "learning")  # its finished outcome is still there
+        self.assertIn("learning: missing_source (tree)", self.run_copy(extra_args=("--set", "learning")).stderr)
+        shutil.rmtree(self.archive / "learning-unit")
+        self.assertIn("learning: missing_source (tree)", self.run_copy(extra_args=("--set", "learning")).stderr)
         # A home that is not there yet: the set takes the others, without their worktrees, and the run names it
         rows = json.loads(self.programs.read_text(encoding="utf-8")); rows[1]["also"] = [str(self.work / "older")]
         self.programs.write_text(json.dumps(rows), encoding="utf-8")
@@ -360,6 +361,7 @@ class PrivateCopyTest(unittest.TestCase):
         one = self.run_copy(extra_args=("--set", "learning"))
         self.assertRegex(one.stdout, r"learning: sent .* 1 of 1 files equal")
         self.assertIn(f"{self.work / 'learning'} (home missing)", one.stdout)
+        self.assertIn(f", {self.work / 'older' / 'wt'}", one.stdout)  # in no copy, so named
         self.assertNotIn("home missing", one.stderr)
         self.write_cfg(copy_sets={"learning": {"trees": [str(self.small)], "databases": []}})
         self.assertIn("program_set_named_twice", self.run_copy().stderr)
@@ -707,15 +709,16 @@ class PrivateCopyTest(unittest.TestCase):
                                             "lesson-marble", "lesson-marble-faces", "lesson-marble-looks"})
         # Every exemption word for word: one more, or one that no longer waits, is a change of this test
         work, archive, tools, asked = "/root/workspace/work/", "/root/workspace/archive/", "/root/workspace/tools/", "; the owner has not been asked"
-        marble, checkout = work + "edu-lesson-marble/", "made again by checking out commit {} of academy-platform"
+        marble, checkout = work + "edu-lesson-marble/", "made again by checking out commit {} of academy-platform, which is on GitHub"
         expected_left_out = {
             work + ".claude": "made again by Claude Code: only the lock of its scheduled jobs",
             marble + "real": "not copied: no directory named real leaves this host (specs/ap/archive.md R66); 2.0 GB, rehearsal stores and the readings of real use, which exist only here",
-            marble + "wt": "not copied: worktrees, 1.2 GB, made again by checking out their branches; an edit not committed there is in no copy",
+            marble + "wt": "not copied: worktrees, 1.2 GB; edits not committed there and commits not pushed are in no copy",
             marble + "interview/kit/.venv": "made again by installing the packages; 55 MB",
             marble + "tools/pc-browser.pack": "made again by tools/pc-browser.sh --pack; 99 MB",
             marble + "tools/private-db/parts": "made again by downloading rclone and pgvector; 58 MB",
-            **{marble + d + "old-tree.pack": "made again by trials-undo/packs.py from its commit; 54 MB" for d in ("trials-undo/", "trials-undo/r94/")},
+            **{marble + d + "old-tree.pack": f"made again by git archive of commit {c} of academy-platform, which is on GitHub; 54 MB"
+               for d, c in (("trials-undo/", "5edd79a6"), ("trials-undo/r94/", "08477f70"))},
             **{marble + "trials-undo/r94/tree-" + c: checkout.format(c) for c in ("08477f70", "54b14b32", "ab1a59d6", "d5c9f956", "f1821e97")},
             work + "edu-python-course": "waits for its move to learning/sources, which the set learning copies",
             **{archive + f"edu-lessons-backup-{at}.tgz": "not copied: its commits and files are in the set edu-lessons, but for one file of local settings"

@@ -180,7 +180,7 @@ def add_program_sets(copy_sets: dict[str, tuple[list[str], list[str]]], left_out
         if not trees: continue
         if row.name in copy_sets: raise CopyError("program_set_named_twice")
         copy_sets[row.name] = (trees, [])
-        left_out.update({f"{t}/wt": "made again by checking out its worktrees" for t in trees})
+        left_out.update({f"{t}/wt": "not copied: worktrees; edits not committed there and commits not pushed are in no copy" for t in trees})
 
 
 def _load_recipient(path: str) -> str:
@@ -467,7 +467,7 @@ def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[s
             elif own and not loose and _holds_real(full): quiet.append(f"{shown(full)} (below real/)")
             if copied:
                 for inner, said in left_out.items():
-                    if not inner.startswith(full + "/") or said.startswith("made again by "): continue
+                    if not inner.startswith(full + "/") or said.startswith("made again by ") or not os.path.lexists(inner): continue
                     quiet.append(inner)
                     if said.startswith("waits for ") and _dir_is_live(inner, cutoff): gaps.append(shown(full))
                 continue
