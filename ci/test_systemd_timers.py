@@ -389,7 +389,7 @@ class SystemdTimersInvariantTest(unittest.TestCase):
         night_services = validate_night_slice_units(DEPLOY_DIR)
         self.assertEqual(
             night_services,
-            ["ap-disk-series", "ap-live-copy", "ap-pg-dump", "ap-private-copy", "ap-storage-check"],
+            ["ap-disk-series", "ap-live-copy", "ap-pg-dump", "ap-private-copy", "ap-shelf", "ap-storage-check"],
         )
 
     def test_rejects_night_slice_with_cpu_quota_or_outside_window(self) -> None:

@@ -2806,6 +2806,7 @@ fn r11_new_timers_are_read_once_installed() {
         ("ap-login-alarm", 300),
         ("ap-morning", 86_400),
         ("ap-place", 86_400),
+        ("ap-shelf", 86_400),
     ];
     // Absent (LoadState=not-found in F::quiet()): none of the new timers opens a finding.
     let mut f = F::quiet();
