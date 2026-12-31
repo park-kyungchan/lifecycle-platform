@@ -7,9 +7,9 @@ daily work, plus Ontology-owned program state. Files remain authoritative for
 source-owned types; actions alone write the Ontology-owned types.
 
 Versions 2 to 29 and past rehearsal logs are kept in Git history; the present types and actions are declared in
-`ontology/work.schema.json` (version 64).
+`ontology/work.schema.json` (version 65).
 
-In `work@64`, `installed_binaries` is the sole source and `installed_artifact`
+In `work@65`, `installed_binaries` is the sole source and `installed_artifact`
 is the sole source-owned object type: four paths under `/usr/local/bin` are
 declared (`ap`, `vps-ops`, `ont`, `ont-program-pilot`), and only those that
 exist become objects. All other object types are owned by the Ontology and
@@ -67,7 +67,7 @@ and without `ONT_AGENT` or `ONT_ROLE`, applies each version step in `(before, af
 - `ont_describe` and `ont_action_list` must stay within the MCP 262,144-byte response limit.
 
 ## Directories the sources must never read
-`work@64` has no glob or `markdown_fields` source under `work/` (the version 1
+`work@65` has no glob or `markdown_fields` source under `work/` (the version 1
 sources were retired in version 29). Any future glob or `markdown_fields` source
 added under `work/` must carry an `exclude` list; a pattern prunes a directory
 only when it matches the directory itself, so write it per depth:
@@ -944,3 +944,20 @@ Additive and not breaking.
 - `see_finding_again` and `reopen_finding` gain optional parameter `summary` (`nonempty_text`, `max_bytes: 600`; empty string refused `invalid_parameter`, omitted keeps prior summary); each rule sets `summary` to `$summary` when supplied and leaves the stored text unchanged when omitted (`engine/specs/ont/action.md` R65).
 - `ap watch` passes `cut(&sig.summary, SUMMARY)` on `see_finding_again`, `reopen_finding`, and the severity follow-up `see_finding_again` after reopen (and in `ap watch --triage-records`), keeping the existing `>57 min` / severity-rise gate.
 - `ontology/migrate` carries nothing for the pair `63 64`.
+
+## Version 65: retire unused unit, wave, session, attestation and check-run actions, functions and views
+
+Breaking (removals only; no object type, property, link or value type changes, so no head is touched).
+
+- **Actions removed (35):**
+  - Unit (22): `add_unit`, `amend_unit`, `ready_unit`, `mark_plan_reviewed`, `defer_unit`, `undefer_unit`, `start_unit`, `record_head`, `stop_unit`, `resume_unit`, `accept_unit`, `approve_unit`, `approve_unit_by_policy`, `merge_unit`, `record_use`, `drop_unit`, `note_unit_wait`, `reopen_unit`, `carry_review`, `complete_unit`, `record_approval_packet`, `plan_finding_as_unit`.
+  - Wave (4): `open_wave`, `take_wave`, `block_wave`, `close_wave`.
+  - Other (9): `start_agent_session`, `transition_agent_session`, `upsert_repository`, `mark_design_reviewed`, `import_offload_archive`, `record_restore_attestation`, `record_key_canary`, `stamp_offload_verified_at`, `record_check_run`.
+- **Functions removed (34):** `sql_cost_by_role`, `sql_unit_trace`, `sql_open_sessions`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_waste`, `sql_relevels`, `sql_ci_flow`, `sql_merge_queue`, `sql_wave_brief`, `sql_wave_result`, `sql_wave_exceptions`, `sql_wave_cap_room`, `sql_wave_key`, `sql_wave_paths_overlap`, `sql_handover_bytes`, `sql_list_size`, `sql_list_widest`, `sql_first_units_valid`, `sql_design_depth`, `sql_design_depth_level`, `sql_design_forest`, `sql_design_amendments`, `sql_design_ledger`, `sql_forest_brief`, `sql_orchestrator_queue`, `sql_active_suppressions`, `sql_ontology_governance_metrics`, `sql_attestation_fresh_for_class`, `sql_legacy_flag_ok`, `horizon`, `sql_work_brief`, `sql_next_units`, `sql_write_set_overlap`.
+- **Views removed (3):** `units_live`, `wave_handover`, `waves_of_intent`.
+- **Role removed (1):** `attest_verifier` (its two actions were removed).
+- **`record_decision`:** removes parameters `depth`, `proposed_depth`, `depth_intents`, `depth_paths`, `depth_method` and their five rule entries; replaces the five `depth_*` criteria with `depth_retired` (refusing kind `depth` while keeping the enum value for stored decisions). `request` stays.
+- **`sql_decisions_due`:** removes the `object_unit` arm, `plan_finding_as_unit|`, and `approve_unit, packet_missing, use_owed, ` from its description.
+- **Probe (section 2.2):** on the question-set scratch store built under version 64, `ont log` for `start_unit`, `stop_unit` and `merge_unit` (`outcome: "applied"`, `limit: 1000`) returned identical exit status (0), row counts (2, 1, 1) and `withheld` (0) before and after installing version 65, so all three were removed (`KEEP = set()`).
+- **Existing objects and migration:** no object type, property, link or value type changes; existing `unit`, `wave` and `agent_session` objects remain readable. `ontology/migrate` carries nothing for the pair `64 65`.
+- **Fixtures (P1, P2):** `ci/question_set/history.json` holds the 10 retired unit actions and 2 supporting functions (`sql_wave_cap_room`, `sql_wave_paths_overlap`) copied from version 64; `ci/history_schema.py` merges them back at version `current - 1` so `ci/question_set/build` can seed units and then install `ontology/work.schema.json` before running questions.

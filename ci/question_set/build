@@ -179,10 +179,23 @@ def build(argv):
     (store / "roles.json").write_text(principals)
     (store / "roles.json").chmod(0o644)
     f = Fixture(binary, str(store), namespace)
-    code, answer = f.call(["schema", "install", schema_path])
+    history_script = Path(__file__).resolve().parent.parent / "history_schema.py"
+    hist_schema = out / "history-schema.json"
+    p = subprocess.run([sys.executable, "-I", "-B", str(history_script), schema_path],
+                       text=True, capture_output=True, timeout=CALL_SECONDS)
+    if p.returncode != 0:
+        raise Stop(1, status="failed", code="history_schema_failed", exit=p.returncode)
+    hist_schema.write_text(p.stdout, encoding="utf-8")
+    try:
+        code, answer = f.call(["schema", "install", str(hist_schema)])
+    finally:
+        hist_schema.unlink(missing_ok=True)
     if code != 0 or not isinstance(answer, dict) or answer.get("status") != "ok":
         raise Stop(1, status="failed", code="install_failed", exit=code, refusal=(answer or {}).get("code") if isinstance(answer, dict) else None)
     walk(f)
+    code, answer = f.call(["schema", "install", schema_path, "--accepted-by", "question-set"])
+    if code != 0 or not isinstance(answer, dict) or answer.get("status") != "ok":
+        raise Stop(1, status="failed", code="install_failed", exit=code, refusal=(answer or {}).get("code") if isinstance(answer, dict) else None)
     say({"actions": f.step, "sql_store": str(store), "status": "ok"})
     return 0
 

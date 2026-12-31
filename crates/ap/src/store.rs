@@ -488,12 +488,9 @@ actions!(
     waive_criterion,
     close_intent,
     retire_intent,
-    end_delegation,
-    complete_unit
+    end_delegation
 );
-/// Schema version 11 on: a store action (`start_unit`,
-/// `resume_unit`, `record_head`, `stop_unit`, `accept_unit`, `reopen_unit`, `merge_unit`), with the
-/// actor's role.
+/// Schema version 11 on: a store action, with the actor's role.
 pub fn unit_action(
     s: &mut impl System,
     store: Option<&str>,

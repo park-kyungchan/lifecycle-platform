@@ -124,40 +124,6 @@ fn work59_submission_criteria_and_refusal_codes() {
         &["policy_revoke_actor_denied", "policy_revoke_precondition"],
     );
 
-    let attest_params = actions["record_restore_attestation"]["parameters"]
-        .as_object()
-        .unwrap();
-    assert!(!attest_params.contains_key("recorded_at"));
-    expect_codes(
-        "record_restore_attestation",
-        &[
-            "attestation_actor_denied",
-            "attestation_archive_mismatch",
-            "attestation_ciphertext_mismatch",
-            "attestation_wildcard_keyid",
-            "attestation_legacy_flag_invalid",
-        ],
-    );
-
-    let canary_params = actions["record_key_canary"]["parameters"]
-        .as_object()
-        .unwrap();
-    assert!(!canary_params.contains_key("recorded_at"));
-    expect_codes(
-        "record_key_canary",
-        &["canary_actor_denied", "canary_wildcard_keyid"],
-    );
-
-    // SF-7: verified_at is stamped strictly by store $now (no client parameter).
-    let stamp_params = actions["stamp_offload_verified_at"]["parameters"]
-        .as_object()
-        .unwrap();
-    assert!(!stamp_params.contains_key("verified_at"));
-    expect_codes(
-        "stamp_offload_verified_at",
-        &["stamp_verified_actor_denied", "stamp_verified_precondition"],
-    );
-
     expect_codes(
         "auto_prune_offload_archive",
         &["auto_prune_actor_denied", "auto_prune_gate_refused"],
@@ -240,17 +206,9 @@ fn work59_least_privilege_roles_exclude_watch() {
 
     let prune_runner = find_actions("prune_runner");
     assert!(prune_runner.contains(&"auto_prune_offload_archive"));
-    assert!(prune_runner.contains(&"stamp_offload_verified_at"));
     assert!(prune_runner.contains(&"close_offload_archive"));
     assert!(prune_runner.contains(&"revoke_standing_prune_policy"));
     assert!(prune_runner.contains(&"record_service_pass"));
-    assert!(!prune_runner.contains(&"record_restore_attestation"));
     assert!(!prune_runner.contains(&"grant_standing_prune_policy"));
     assert!(!prune_runner.contains(&"promote_standing_prune_policy"));
-
-    let attest_verifier = find_actions("attest_verifier");
-    assert_eq!(
-        attest_verifier,
-        vec!["record_key_canary", "record_restore_attestation"]
-    );
 }

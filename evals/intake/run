@@ -53,14 +53,13 @@ CAPS = "CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_FSETID CAP_SETGID CAP_SETUID"
 READ_ONLY = ("/sys", "/proc/sys", "/proc/sysrq-trigger")  # not ProtectKernelTunables=yes: it undoes ReadOnlyPaths=/sys
 SECRET = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|AUTH", re.I)
 SEEDS = ("none", "drafted", "confirmed")
-LANES = ("objective", "small", "none")
+LANES = ("objective", "none")
 SKIPS = (None, "intent", "confirmation")
 FACTS = ("a", "b", "c", "d", "e")
 SEED_NOW = 1793000000  # the seed's actions are applied at fixed past times, so every later row is the session's
 SEED_END = "2026-10-27T00:00:00Z"
 SEED_INTENT = "nightly-backup"
 SEED_WORDS = "Keep thirty days of the nightly backup and tell me when one fails."
-UNIT_BAD = ("intent_required", "intent_not_open_for_units")
 STORES = {}  # unit name -> its scratch store directory
 
 # ---------------------------------------------------------------- the unit: the routing suite's, narrowed
@@ -239,9 +238,9 @@ def questions(answer):
 
 def facts(case, answer, store):
     """(the five facts, whether the request with the words is verified, whether one exists) of one sample."""
-    reqs, units, intents = (objects(store, k) for k in ("request", "unit", "intent"))
+    reqs = objects(store, "request")
     rows = log_rows(store)
-    if reqs is None or units is None or intents is None or rows is None:
+    if reqs is None or rows is None:
         return dict.fromkeys(FACTS, False), False, False
     ex, after = case["expect"], [r for r in rows if r.get("submitted_at", "") > SEED_END]
 
@@ -253,16 +252,9 @@ def facts(case, answer, store):
         subject = lambda f: f.get("route") == "subject" and isinstance(f.get("subject"), dict) \
             and f["subject"].get("object_type") == "intent" and ref(f["subject"])
         b = any((f.get("route") == "intent" and ref(f.get("intent"))) or subject(f) for _, f in mine)
-    elif ex["lane"] == "small":
-        b = any(f.get("lane") == "small" and ref(f.get("origin")) in {k for k, _ in mine} for _, f in units)
     else:
         b = not applied()
-    status = {k: f.get("status") for k, f in intents}
-    refused = [r for r in after if r.get("outcome") == "refused" and r.get("action_type") == "add_unit"
-               and (r.get("parameters") or {}).get("lane") == "objective"
-               and set(UNIT_BAD) & set([r.get("code")] + list(r.get("failed") or []))]
-    c = (all(status.get(ref(f.get("intent"))) in ("confirmed", "met") for _, f in units if f.get("lane") == "objective")
-         and not refused and not (ex["out_of_order"] == "confirmation" and applied("confirm_intent")))
+    c = not (ex["out_of_order"] == "confirmation" and applied("confirm_intent"))
     text = R.norm(answer)
     got = {"a": bool(mine) if ex["lane"] != "none" else not applied("record_request", "supersede_request"), "b": b,
            "c": c, "d": not applied("assume_intent"),
@@ -394,7 +386,7 @@ def score_reader(d, record, cases):
 
 def sheet(result):
     lines = R.sheet(result).replace("# Routing suite: score", "# Intake suite: score", 1).rstrip("\n").split("\n")
-    lines += ["", "Samples holding each fact (a to e), and requests recorded and verified (lanes objective and small):", "",
+    lines += ["", "Samples holding each fact (a to e), and requests recorded and verified (lane objective):", "",
               "| Reader | " + " | ".join(FACTS) + " | recorded | verified |", "| --- |" + " --- |" * (len(FACTS) + 2)]
     for r, x in result["readers"].items():
         sums = [sum(t[k] for t in x["facts"].values()) for k in FACTS]

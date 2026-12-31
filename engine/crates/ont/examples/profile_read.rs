@@ -102,8 +102,6 @@ fn main() {
             vec!["log".into()],
             json!({"domain":domain,"limit":5}).to_string().into_bytes(),
         ),
-        (vec!["fn".into(), "sql_work_brief".into()], b"{}".to_vec()),
-        (vec!["fn".into(), "sql_merge_queue".into()], b"{}".to_vec()),
     ];
 
     let list_body = json!({
@@ -116,9 +114,7 @@ fn main() {
             { "op": "search", "request": { "object_type": "hold", "limit": 5 } },
             { "op": "search", "request": { "object_type": "intent", "limit": 5 } },
             { "op": "search", "request": { "object_type": "unit", "limit": 5 } },
-            { "op": "log", "request": { "domain": domain, "limit": 5 } },
-            { "op": "fn", "name": "sql_work_brief", "request": {} },
-            { "op": "fn", "name": "sql_merge_queue", "request": {} }
+            { "op": "log", "request": { "domain": domain, "limit": 5 } }
         ]
     })
     .to_string()

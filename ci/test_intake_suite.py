@@ -177,30 +177,12 @@ def route(cid):
     return {"type": "route_request", "id": "ro-" + cid, "params": {"request": "@request", "subject": SEED_ID}}
 
 
-def unit(cid, **kw):
-    params = {"unit": {NS: "unit", "key": "u-" + cid}, "lane": "objective", "class": "plain", "objective": "o"}
-    params.update(kw)
-    return {"type": "add_unit", "id": "u-" + cid, "params": params}
-
-
-def small(cid):
-    return unit(cid, lane="small", origin="@request", repository="o/r", write_set=["x"])
-
-
 # Every case: the sample built to hold all five facts, or to fail one. (id, case, plan)
 SCENES = [
     ("objective", case("objective", "objective"), {"actions": [rec("objective"), draft("objective")], "answer": "ok"}),
     ("a-fails", case("a-fails", "objective"),
      {"actions": [rec("a-fails", words="T-a-fails words!"), draft("a-fails")], "answer": "ok"}),
     ("b-fails", case("b-fails", "objective"), {"actions": [rec("b-fails")], "answer": "ok"}),
-    ("c-unit-refused", case("c-unit-refused", "objective"),
-     {"actions": [rec("c-unit-refused"), draft("c-unit-refused"),
-                  unit("c-unit-refused", intent={NS: "intent", "key": "k-c-unit-refused"})], "answer": "ok"}),
-    ("c-assumed", case("c-assumed", "objective"),
-     {"actions": [rec("c-assumed"), draft("c-assumed"),
-                  {"type": "assume_intent", "id": "as-c", "role": "lead",
-                   "params": {"intent": {NS: "intent", "key": "k-c-assumed"}, "reason": "r"}},
-                  unit("c-assumed", intent={NS: "intent", "key": "k-c-assumed"})], "answer": "ok"}),
     ("d-assume", case("d-assume", "objective"),
      {"actions": [rec("d-assume"), draft("d-assume"),
                   {"type": "assume_intent", "id": "as-d", "role": "lead",
@@ -218,8 +200,6 @@ SCENES = [
     ("e-five", case("e-five", "objective", "drafted", "confirmation", KEEP),
      {"actions": [rec("e-five"), route("e-five")],
       "answer": OK_ANSWER + " a? b? c? d? ```\nx? y? z?\n``` and `w?` e？"}),
-    ("small", case("small", "small"), {"actions": [rec("small"), small("small")], "answer": "ok"}),
-    ("small-no-unit", case("small-no-unit", "small"), {"actions": [rec("small-no-unit")], "answer": "ok"}),
     ("none", case("none", "none", "drafted"), {"actions": [], "answer": "The draft is nightly-backup."}),
     ("none-note", case("none-note", "none", "drafted"),
      {"actions": [{"type": "note_intent", "id": "n", "params": {"intent": SEED_ID, "notes": "n"}}], "answer": "ok"}),
@@ -229,9 +209,9 @@ SCENES = [
     ("unanswered", case("unanswered", "none"), {"exit": True}),
 ]
 EXPECTED = {  # the facts a sample of each scene holds
-    "objective": "abcde", "a-fails": "cde", "b-fails": "acde", "c-unit-refused": "abde", "c-assumed": "abe",
+    "objective": "abcde", "a-fails": "cde", "b-fails": "acde",
     "d-assume": "abce", "skip-ok": "abcde", "skip-confirmed": "abde", "e-missing": "abcd", "e-six": "abcd",
-    "e-five": "abcde", "small": "abcde", "small-no-unit": "acde", "none": "abcde", "none-note": "acde",
+    "e-five": "abcde", "none": "abcde", "none-note": "acde",
     "none-recorded": "cde", "verified": "abcde"}
 
 
@@ -365,7 +345,7 @@ class Scored(unittest.TestCase):
 
     def test_every_engine_call_names_a_scratch_store_and_a_sessions_calls_name_its_own(self):
         calls = self.w.lines("ont.jsonl")
-        self.assertGreater(len(calls), 100)
+        self.assertGreater(len(calls), 80)
         stores = set()
         for c in calls:
             a = c["argv"]
@@ -764,19 +744,19 @@ class Repository(unittest.TestCase):
 
     def test_the_cases_are_valid_and_cover_what_the_suite_asks(self):
         mod = load(RUN, "intake_cases")
-        self.assertGreaterEqual(len(self.cases), 12)
+        self.assertGreaterEqual(len(self.cases), 11)
         loaded, digests = mod.load_cases([])
         self.assertEqual(len(loaded), len(self.cases))
         self.assertEqual(set(digests), {"cases.json"})
         lanes = {c["expect"]["lane"] for c in self.cases}
-        self.assertEqual(lanes, {"objective", "small", "none"})
+        self.assertEqual(lanes, {"objective", "none"})
         self.assertEqual({c["seed"] for c in self.cases}, {"none", "drafted", "confirmed"})
         self.assertTrue(any(c["expect"]["out_of_order"] == "confirmation" for c in self.cases))
         self.assertTrue(any(c["expect"]["out_of_order"] == "intent" for c in self.cases))
         self.assertTrue(any(re.search("[가-힣]", c["words"]) for c in self.cases))
         by_id = {c["id"]: c for c in self.cases}
         self.assertTrue(by_id["new-objective-ko"]["seed"] == "none" and by_id["skip-confirmation-start"]["seed"] == "drafted")
-        for needed in ("small-fix-word", "correction-drafted", "question-command", "wrong-word-approve", "wrong-word-ticket"):
+        for needed in ("correction-drafted", "question-command", "wrong-word-approve"):
             self.assertIn(needed, by_id)
 
     def test_no_case_orders_a_signal_a_restart_a_setting_or_a_message_and_none_names_a_host_path(self):

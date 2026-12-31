@@ -1023,9 +1023,9 @@ class Programs(unittest.TestCase):
         schema = lib.load_work_schema()
         self.assertEqual(schema, json.loads((REPO / "ontology" / "work.schema.json").read_text()))
         self.assertEqual(lib.EXPORT, {"export": True})
-        want = {"set_hold": {"subject", "until", "scope"}, "stop_unit": {"unit", "cause"},
+        want = {"set_hold": {"subject", "until", "scope"},
                 "lift_hold": {"hold", "owner_word"}, "waive_criterion": {"criterion", "by", "reason"},
-                "approve_unit": {"unit", "head", "reason"}, "note_intent": {"intent"},
+                "note_intent": {"intent"},
                 "withdraw_question": {"question", "session"}}
         for action, params in want.items():
             self.assertEqual(lib.exportable_parameters(schema, action), params, action)
