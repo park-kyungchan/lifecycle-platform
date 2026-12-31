@@ -12,7 +12,7 @@ Read this when work shall run on the Google subscription or the cloud credits, o
 
 `ap-batch-vertex` and `ap-batch-claude` take work that is not urgent, at half price (audits, extraction, evaluations, embeddings). Run `describe` first; when the command is not on the path, it is `/var/lib/agent-platform/deliver/lifecycle-platform/scripts/<name> describe`.
 
-- Academy work goes to batch with `--academy`, pupil data included, by the user's word of 2026-12-24 (`specs/ap/batch-runners.md` R15); send what the job needs. Without the flag, `submit` on both runners and `collect` on `ap-batch-claude` refuse Academy paths (`collect` on `ap-batch-vertex` takes no `--academy` and does not check the output path).
+- Academy work goes to batch with `--academy`, pupil data included, by the user's word of 2026-12-24 (`specs/ap/batch-runners.md` R15); send what the job needs. Without the flag, `submit` on both runners and `collect` on `ap-batch-claude` refuse Academy paths (`collect` on `ap-batch-vertex` takes no `--academy` and does not check the output path). With or without it both refuse a path of another program that holds pupils' or the owner's data (studio, phone, learning), and a file with a name of Studio's list, wherever it lies (R18).
 - Interactive Claude runs on `/root/.claude`, never on stage API keys; `anthropic-stage-key` stays on hold `act-rq-5803d722`.
 - Many videos go through `ap-batch-vertex transcribe`, which keeps the ledger, not through `/usr/local/bin/ap-yt-transcribe`.
 

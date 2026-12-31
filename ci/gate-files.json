@@ -33,6 +33,7 @@
     "scripts/ap-adhoc-run",
     "scripts/ap-batch-claude",
     "scripts/ap-batch-vertex",
+    "scripts/ap_batch_wall.py",
     "scripts/ap-battery-guard",
     "scripts/ap-effect-trace",
     "scripts/ap-expect",

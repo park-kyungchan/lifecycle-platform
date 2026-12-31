@@ -17,6 +17,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -343,6 +344,28 @@ def check_no_project_or_bucket_override(args: argparse.Namespace) -> None:
 def policy_path() -> Path:
     env = os.environ.get("AP_POLICY_FILE", "").strip()
     return Path(env) if env else Path(DEFAULT_POLICY_PATH)
+
+
+def wall(name: str, *args: Any) -> Any:
+    """One call of scripts/ap_batch_wall.py: beside this file or, for the installed runner, which stands alone, in the clone
+    that the policy names; what it refuses, and that it cannot be read, is a refusal here (rules: R18)."""
+    places = [Path(__file__).resolve().parent]
+    try:
+        clone = json.loads(policy_path().read_text(encoding="utf-8"))["repositories"]["park-kyungchan/lifecycle-platform"]["clone"]
+        places.append(Path(clone) / "scripts")
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        path = next(p / "ap_batch_wall.py" for p in places if (p / "ap_batch_wall.py").is_file())
+        spec = importlib.util.spec_from_file_location("ap_batch_wall", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        fail("wall_unreadable", type(exc).__name__)
+    try:
+        return getattr(module, name)(*args)
+    except module.WallError as exc:
+        fail(exc.code, exc.detail)
 
 
 def ledger_path() -> Path:
@@ -783,6 +806,7 @@ def prepare_requests(
     over cap (defaulting an absent value), and compute conservative half-rate batch estimate in USD micros."""
     if not path.is_file():
         fail("requests_not_found", str(path))
+    names = wall("Names", academy)
     raw_bytes = path.read_bytes()
     raw_text = raw_bytes.decode("utf-8")
     out_lines: list[bytes] = []
@@ -802,6 +826,8 @@ def prepare_requests(
             hit_line, hit_form = hit
             code = "input_secret" if hit_form in SECRET_FORMS else "input_personal_data"
             fail(code, {"line": hit_line, "form": hit_form})
+        if names.in_object(obj):
+            fail("input_personal_data", {"line": idx, "form": "listed_name"})
         if not isinstance(obj, dict):
             fail("requests_invalid_shape", f"line {idx}: expected JSON object")
         if contains_unsupported_input(obj):
@@ -1395,6 +1421,7 @@ def release_reservation(lp: Path, rid: str, reason: str) -> None:
 def cmd_submit(args: argparse.Namespace) -> None:
     if is_academy_or_pii_path(args.requests, args.academy):
         fail("academy_path", "refusing Academy/PII path for Vertex batch")
+    wall("check_paths", args.academy, args.requests)
     check_no_project_or_bucket_override(args)
     policy_data, vertex_cfg = load_vertex_policy()
     model_res = resolve_model_resource(args.model, vertex_cfg["models"])
