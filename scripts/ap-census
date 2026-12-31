@@ -7,7 +7,7 @@ Usage:
 
 AP_SHELF_ROOT prefixes every path (tests). AP_CENSUS_NOW overrides UTC epoch seconds (tests).
 """
-import argparse, datetime as dt, fcntl, json, os, re, stat, subprocess, sys
+import argparse, datetime as dt, fcntl, importlib.machinery, importlib.util, json, os, re, stat, subprocess, sys
 
 DAY, MIN_RISE, DATED, MB = 86400, 300, 4, 1024 * 1024
 FIXED_PARENTS = ("/", "/root", "/opt", "/etc/systemd/system", "/var/lib", "/var/lib/agent-platform", "/var/backups", "/root/workspace")
@@ -17,6 +17,20 @@ UNIT_RE = re.compile(r"(?<![A-Za-z0-9_.@-])([A-Za-z0-9_.-]+@?\.(?:timer|service|
 ENDS_DAYS_RE = re.compile(r"^[^,]+, [1-9][0-9]* days$")
 ARCHIVE = "/root/workspace/archive"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _load_beside(name):
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), f"{name}.py")
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    if spec is None: raise RuntimeError(f"{name}_spec")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    loader.exec_module(module)
+    return module
+
+
+ap_programs = _load_beside("ap_programs")
 
 
 def _prefixed(p): return os.path.join(os.path.abspath(os.environ["AP_SHELF_ROOT"]), p.lstrip("/")) if os.environ.get("AP_SHELF_ROOT") else p
@@ -130,7 +144,10 @@ def dpkg_owned(paths, unread):
     return owned
 
 
-def collect_unowned(parents, claims, units, unread, priv):
+def _is_real_dir(p): return os.path.isdir(_prefixed(p)) and not os.path.islink(_prefixed(p))
+
+
+def collect_unowned(parents, claims, units, unread, priv, programs=()):
     pset, claim_paths, cands = set(parents), [c for c, _ in claims], []
     for parent in parents:
         try:
@@ -139,7 +156,9 @@ def collect_unowned(parents, claims, units, unread, priv):
         except OSError: unread.append(clean_path(parent, priv)); continue
         for name in names:
             p = "/" + name if parent == "/" else parent + "/" + name
-            if not unit_owned(p, units) and not any(c == p or (c not in pset and (below(c, p) or below(p, c))) for c in claim_paths):
+            if (not unit_owned(p, units)
+                    and not (parent == ARCHIVE and ap_programs.outcome_of(programs, name) is not None and _is_real_dir(p))
+                    and not any(c == p or (c not in pset and (below(c, p) or below(p, c))) for c in claim_paths)):
                 cands.append(p)
     by_dpkg = dpkg_owned(cands, unread)
     if by_dpkg is None: return None
@@ -215,7 +234,9 @@ def load_old(path):
 
 def survey(old_kind, before, now, unread):
     today = ts_fmt(now, "%Y-%m-%d")
-    claims, places, priv = load_programs(_prefixed(REPO + "/host/programs.json"), _prefixed(REPO + "/host/private-copy.json"))
+    programs_path = _prefixed(REPO + "/host/programs.json")
+    claims, places, priv = load_programs(programs_path, _prefixed(REPO + "/host/private-copy.json"))
+    programs = ap_programs.load(programs_path)
     if old_kind == "ok":  # what became private since is cut in what was written before, too
         def recut(q): return clean_path(plain(q), priv)
         rows, peaks = {}, {}
@@ -226,7 +247,7 @@ def survey(old_kind, before, now, unread):
         before = {**before, "rows": list(rows.values()), "peaks": peaks, "first_day": sorted({recut(q) for q in before["first_day"]})}
     units = deploy_units(_prefixed(REPO + "/deploy"), unread, priv)
     parents = listed_parents(unread, priv)
-    unowned = collect_unowned(parents, claims, units, unread, priv)
+    unowned = collect_unowned(parents, claims, units, unread, priv, programs)
     rows, prev = [], before.get("rows", []) if old_kind == "ok" else []
     if unowned is None:  # without dpkg nothing can be called new: what was known stays, and there is no first day
         if old_kind != "ok": raise SystemExit("ap-census: dpkg does not answer, so there is no first day yet")
