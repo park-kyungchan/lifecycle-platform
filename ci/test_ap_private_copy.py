@@ -528,6 +528,7 @@ class PrivateCopyTest(unittest.TestCase):
         unrelated.write_bytes(b"keep")
         other_set.write_bytes(b"keep")
 
+        before = set(folder.iterdir())
         bad = self.run_copy(extra_args=("--set", "edu-lessons"), extra_env={"FAKE_RCLONE_BAD_READBACK": "1"})
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("readback_mismatch", bad.stderr)
@@ -535,9 +536,9 @@ class PrivateCopyTest(unittest.TestCase):
         log_text = self.rclone_log.read_text() if self.rclone_log.exists() else ""
         self.assertNotIn("deletefile", log_text)
         # Remove the failed upload so the next immutable upload creates a clean 15th copy.
-        for p in list(folder.iterdir()):
-            if p.name.startswith("edu-lessons-202612"):
-                p.unlink()
+        failed = set(folder.iterdir()) - before
+        self.assertEqual(len(failed), 1)
+        failed.pop().unlink()
 
         ok = self.run_copy(extra_args=("--set", "edu-lessons"))
         self.assertEqual(ok.returncode, 0, ok.stderr)
