@@ -9,6 +9,7 @@ import datetime as dt
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2789,6 +2790,9 @@ class TestVertexBatchRunner(unittest.TestCase):
         (clone_dir / "evals").mkdir(parents=True)
         clone_prices = clone_dir / "evals" / "prices.tsv"
         clone_prices.write_text(self.prices.read_text(encoding="utf-8"), encoding="utf-8")
+        forms = clone_dir / "host" / "git" / "hooks" / "private_forms.py"
+        forms.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / "host" / "git" / "hooks" / "private_forms.py", forms)
         installed_bin = self.base / "installed" / "bin" / "ap-batch-vertex"
         installed_bin.parent.mkdir(parents=True)
         installed_bin.write_text(VERTEX_BIN.read_text(encoding="utf-8"), encoding="utf-8")

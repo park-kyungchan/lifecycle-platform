@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # The roster check: refuses a commit that stages a roster name or id, and
-# refuses when the roster cannot be read. Installed as
+# refuses when the roster cannot be read; and an added line that holds the form
+# of a key or of a Korean mobile or resident number (private_forms.py beside this
+# file; a line of a renamed file is not added). Installed as
 # /usr/local/lib/agents-git/hooks/pre-commit and run by Git through
 # core.hooksPath for the scopes in git/system.gitconfig.
 # It also refuses a staged non-deleted .rs file that rustfmt --edition 2024
@@ -31,6 +33,11 @@ roster_unreadable() {
 
 staged_unreadable() {
   echo 'staged_unreadable: Git could not read the staged changes' >&2
+  exit 1
+}
+
+forms_unreadable() {
+  echo 'forms_unreadable: private_forms.py beside this hook cannot be read or run' >&2
   exit 1
 }
 
@@ -158,7 +165,23 @@ if (( total > 0 )); then
   done <"$paths"
 fi
 
-# 4. Rust formatting: check each staged non-deleted .rs file via stdin.
+# 4. The forms of keys and personal numbers in the added lines. Its output holds
+# no value and no path that holds a term; what Python says of a fault is dropped.
+# The commit that ends a merge stages the other side's lines too, which are not
+# new: pre-push judges it, by the lines that no parent has.
+if ! git rev-parse --quiet --verify MERGE_HEAD >/dev/null 2>&1; then
+  git -c core.quotePath=false diff --cached -M --text --no-color --no-ext-diff --no-textconv \
+      --src-prefix=a/ --dst-prefix=b/ -U0 --diff-filter=ACMRT 2>/dev/null \
+    | python3 -I -B "${BASH_SOURCE[0]%/*}/private_forms.py" "$terms" >&2 2>/dev/null
+  case "${PIPESTATUS[*]}" in
+    "0 10") ;;
+    "0 11") refused=1 ;;
+    "0 "*) forms_unreadable ;;
+    *) staged_unreadable ;;
+  esac
+fi
+
+# 5. Rust formatting: check each staged non-deleted .rs file via stdin.
 # Run rustfmt from / with RUSTUP_AUTO_INSTALL=0 so a worktree's
 # rust-toolchain.toml cannot choose the binary or trigger a download.
 has_rustfmt=0
