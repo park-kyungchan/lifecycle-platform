@@ -358,6 +358,7 @@ class PrivateCopyTest(unittest.TestCase):
         for rel in ("a.md", "wt/one/a.rs"):
             path = self.work / "older" / rel
             path.parent.mkdir(parents=True, exist_ok=True); path.write_text(rel, encoding="utf-8")
+        shutil.rmtree(self.remote / "fake")  # a copy of the same second has the same name, and --immutable refuses it
         one = self.run_copy(extra_args=("--set", "learning"))
         self.assertRegex(one.stdout, r"learning: sent .* 1 of 1 files equal")
         self.assertIn(f"{self.work / 'learning'} (home missing)", one.stdout)
