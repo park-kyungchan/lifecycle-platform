@@ -10,6 +10,8 @@ Write it into a file, in English. It leaves nothing open about **what** is wante
 - the cases that decide, one line each (state or input, expected result; refusals, empty input, a repeat and an interruption among them), which the worker makes tests first, shows failing on the base, and may not weaken;
 - only the context and tools it needs (`palantir/docs/foundry/ai-fde/best-practices.md:21-23`), but quoted: a worker on the PC sees only its worktree and the files you name, and a worktree does not see the `AGENTS.md` of the program, so its "must not" stands here.
 
+An order for a repository whose `check` has the modes `quick` and `touched` (`lifecycle-platform`) ends with them: the worker runs `ap check <worktree> -- ./check touched` once when Rust or a test changed, then `./check quick`, and hands over only what both let pass; whoever pushes runs `./check quick` again on the head it pushes.
+
 Before the first order of a larger work goes out, a fresh light run reads only what the worker will see and lists what it would have to guess. Answer each guess about what is wanted; mark each about the way as the worker's to decide. What a worker finds on the way and was not asked to do, it lists at the end and leaves alone.
 
 - **To Opus** leave the **how** open: the skill [claude-print](../../claude-print/SKILL.md), "Write the prompt". For a change to something that stands, say that whatever is not named stays as it is, and point to the checks that already hold it.

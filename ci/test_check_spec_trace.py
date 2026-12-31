@@ -636,6 +636,37 @@ class RulesBeforeGuardedCodeTest(unittest.TestCase):
         self.write({A: old_long + changed})
         self.assertEqual([x for x in run(str(self.root), env=clean).stdout.splitlines() if x.startswith("not_wrapped@")], [])
 
+    def test_wrap_staged_mends_the_commit_and_only_its_changed_lines(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "GIT_"))}
+        old_long = "- R1: " + "alpha " * 55 + "first. Second.\n"
+        new_long = "- R2: " + "beta " * 60 + "one. Two.\n"
+        self.start(old_long, {"ci/check-spec-trace.py": SCRIPT.read_text()})
+        staged = lambda: self.git("show", f":{A}") + "\n"
+        mended = old_long + new_long.replace("one. Two.", "one.\n  Two.")
+        self.write({A: old_long + new_long})
+        # A merge, a commit of a path and a stage's commit are left alone.
+        for more in ({"GIT_INDEX_FILE": ".git/next-index-7.lock"}, {"GIT_CONFIG_COUNT": "0"}):
+            self.assertEqual(run("--wrap-staged", cwd=self.root, env={**env, **more}).stdout, "")
+        merging = self.root / ".git" / "MERGE_HEAD"
+        merging.write_text(self.git("rev-parse", "HEAD") + "\n")
+        self.assertEqual(run("--wrap-staged", cwd=self.root, env=env).stdout, "")
+        merging.unlink()
+        self.assertEqual(staged(), old_long + new_long)
+        # The staged text and the working file that equals it are mended.
+        r = run("--wrap-staged", cwd=self.root, env=env)
+        self.assertEqual((r.returncode, r.stdout), (0, f"wrapped@{A}\n"), r.stderr)
+        self.assertEqual((staged(), (self.root / A).read_text()), (mended, mended))
+        self.assertEqual(self.git("status", "--porcelain"), f"M  {A}")
+        self.assertEqual(run("--wrap-staged", cwd=self.root, env=env).stdout, "")
+        # A working file with more changes than the staged ones keeps them.
+        self.write({A: old_long + new_long})
+        (self.root / A).write_text(old_long + new_long + "more\n")
+        self.assertEqual(run("--wrap-staged", cwd=self.root, env=env).stdout, f"wrapped@{A}\n")
+        self.assertEqual((staged(), (self.root / A).read_text()), (mended, old_long + new_long + "more\n"))
+        # A repository whose own check lacks the rule is left alone.
+        self.write({A: old_long + new_long, "ci/check-spec-trace.py": "# another\n"})
+        self.assertEqual(run("--wrap-staged", cwd=self.root, env=env).stdout, "")
+
     def test_retired_rule_checks_joined_text(self):
         self.start("- R1: Retired with something\n  very long.\n- R2: Retired with old.\n  Extra sentence.\n")
         r = run(str(self.root))

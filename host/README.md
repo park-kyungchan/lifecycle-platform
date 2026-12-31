@@ -137,8 +137,8 @@ only when the user orders it, by the user's procedure and by no timer:
 | `git/system.gitconfig` | The lines of `/etc/gitconfig`: the `includeIf "gitdir:…"` lines for the scopes below, and `includeIf "hasconfig:remote.*.url:…"` lines for a clone of a repository under the root rule anywhere |
 | `git/clones.gitconfig` | For every repository in these scopes: `core.hooksPath` (the hook directory) and `agents.roster` (a glob of the pupil roster files, `roster*.json`), `agents.publicRoot` (the root rule below), `agents.publicRepository` (every repository that `github/repositories.json` calls public; a test compares the two), no `push.default` (a task branch tracks `origin/main`, and `upstream` would push it to `main`) |
 | `git/lessons.gitconfig` | For `work/edu-lessons` only, included last: Git's default hook directory again, because that repository holds the pupils' rows, has no remote, and the check would refuse its every commit |
-| `git/hooks/pre-commit` | The commit roster check, the form rule, the check of Rust formatting |
-| `git/hooks/pre-push` | The root rule, the push roster check and the form rule |
+| `git/hooks/pre-commit` | The commit roster check, the form rule, the check of Rust formatting, then the wrap of changed specifications |
+| `git/hooks/pre-push` | The root rule, the push roster check and the form rule, then the question for `./check quick` |
 | `git/hooks/private_forms.py` | The forms of keys and personal numbers, spelled here only: both hooks run it from their own directory, `scripts/ap-pupil-texts` and the batch runners load it |
 
 **Scopes.** Every repository below `/root/workspace/work/`, `/root/workspace/archive/`
@@ -193,6 +193,14 @@ stderr after all refusals:
 `format_not_checked: <n> staged .rs files (generated, not parsed, or rustfmt did not run); the hosted check decides`.
 A path that holds a roster term is neither checked nor counted.
 
+Last, and only for a commit that passed all of this, `pre-commit` runs the
+installed copy of `ci/check-spec-trace.py` beside it with `--wrap-staged`: in a
+repository whose own copy has that rule, the changed long lines of the staged
+specifications are wrapped in the commit, and in the working file when it is the
+staged one (`wrapped@<path>`). It refuses nothing, and without that copy the
+commit goes on as it is. It leaves alone a merge, `git commit <path>` and a
+stage's commit (`ap hook pre-commit`); `./check quick` wraps there.
+
 `pre-push` checks what a push brings to the remote, so that a name introduced by
 `merge`, `rebase`, `cherry-pick`, `am` or `--no-verify` is caught too:
 deletions (all-zero local sha) pass; an update of a ref checks the added lines
@@ -240,6 +248,15 @@ A path that holds a form or a listed name itself is not shown in a refusal. A
 also behind `AP_DOOR`. Not read by this rule: commit messages, tags, file names,
 mail addresses, and in a merge a file that holds a NUL byte.
 
+**The quick check** (`pre-push`, after every rule above and only for a push that
+they let through; `specs/ap/check.md` R54). A branch whose own `check` has the mode
+`quick` is refused with `quick_check_missing` until `./check quick` was green for
+the tree of its head. The hook reads the file `quick-ok` in the common Git
+directory and runs nothing of the repository. It asks nothing of a deletion, a tag,
+a commit that `origin/main` holds, a push behind `AP_DOOR`, or a repository without
+that mode; `AP_NO_QUICK=1 git push` sends a head that is red on purpose, with the
+guard as strict as ever.
+
 **The root rule** (`pre-push`, before the roster check). The history of the old
 private academy repository holds pupils' files and must never reach a public one.
 `agents.publicRoot` in `git/clones.gitconfig` lists `<owner>/<repo> <root commit>`.
@@ -276,6 +293,7 @@ install -d -m 0700 "$old"
 cp -a /etc/gitconfig /usr/local/lib/agents-git "$old/"
 install -d -m 0755 /usr/local/lib/agents-git/hooks
 install -m 0644 git/hooks/private_forms.py /usr/local/lib/agents-git/hooks/   # before the hooks, which refuse without it
+install -m 0644 ../ci/check-spec-trace.py /usr/local/lib/agents-git/hooks/   # pre-commit wraps with it; again when its wrap rule changes
 install -m 0644 git/clones.gitconfig git/lessons.gitconfig /usr/local/lib/agents-git/
 install -m 0755 git/hooks/pre-commit git/hooks/pre-push /usr/local/lib/agents-git/hooks/
 install -m 0644 git/system.gitconfig /etc/gitconfig
