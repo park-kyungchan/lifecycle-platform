@@ -212,11 +212,13 @@ fn directories(dir: &str) -> Vec<String> {
     names.sort();
     names
 }
+/// What a look at a worktree found, as `Trees` says it.
+type Seen = Option<Option<bool>>;
 /// The worktrees at these paths, looked at until `LOOKS` after the start: none when there was no time, else whether
 /// one holds a commit or a file that is not in `origin/main`, and none inside when Git could not say.
 struct Trees<'a>(&'a [(String, String)], Instant);
 impl Work for Trees<'_> {
-    type Out = Option<Option<bool>>;
+    type Out = Seen;
     fn one(&self, s: &mut impl System, i: usize) -> Self::Out {
         if s.now().saturating_duration_since(self.1) > LOOKS {
             return None;
@@ -312,7 +314,7 @@ fn look<S: System>(
     s: &mut impl System,
     another: Option<&(impl Fn() -> S + Sync)>,
     trees: &[(String, String)],
-) -> Vec<Option<Option<bool>>> {
+) -> Vec<Seen> {
     let start = s.now();
     all(s, another, &Trees(trees, start), trees.len())
 }
@@ -320,7 +322,7 @@ fn look<S: System>(
 fn half_done(
     s: &impl System,
     scope: &[Program],
-    (trees, looked): (&[(String, String)], Vec<Option<Option<bool>>>),
+    (trees, looked): (&[(String, String)], Vec<Seen>),
     units: &[&str],
     now: u64,
 ) -> String {
