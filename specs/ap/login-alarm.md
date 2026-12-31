@@ -29,7 +29,9 @@ Purpose: `scripts/ap-login-alarm`, run every five minutes by `deploy/ap-login-al
 - R3: Mail and formatting.
   At most one mail is sent per run over HTTPS JSON-RPC to `https://mcp.mail.hostinger.com/mcp` (supporting `text/event-stream` responses split only on `\r\n`, `\n`, or `\r`, keeping `Mcp-Session-Id`, and refusing HTTP redirects so the token is never forwarded, failing with `mail:HTTP_<code>`).
   The MCP URL is parsed with `urlsplit`, refusing any username or password and admitting only `https` with a hostname or `http` to loopback hostnames `127.0.0.1` and `::1` (`bad_mcp_url`).
-  A watched file stands in the mail under its Korean name (`계정 목록(passwd)`), never as its path: the web firewall of the mail service refuses a body that holds `/etc/passwd` or `/etc/shadow` with HTTP 403, and a refused mail also holds back every later event.
+  A watched file stands in the mail under its Korean name (`계정 목록(passwd)`), never as its path: the web firewall of the mail service refuses a body that holds `/etc/passwd` or `/etc/shadow` with HTTP 403.
+  When the service refuses the `send_email` call of a later run itself with HTTP 400, 403, 406, 413 or 422 (the mail did not go), the same run sends one mail with the two counts alone and the hint to ask an agent for the details, so that one refused text never holds back every later event.
+  The refused text is then kept in `<state-dir>/refused-<epoch seconds>.txt` (mode `0600`), the state advances, the error is `mail:HTTP_<code>:counts_only`, and the run exits `1`. When the counts are refused too, the run ends as any failed mail: no state is written.
   A tool call succeeds only when `isError` is false and the parsed JSON `status` is an exact integer from `200` to `299` (missing, string, boolean, or other values fail and leave state unchanged).
   Config (`/root/.config/hostinger-mail/config.json` by default) and `token_file` are read with `O_NOFOLLOW` and accepted only when owned by root with mode `0600` (no group/other bits).
   Accepted logins whose source is in `known_sources` appear under `"평소 기기"`; all other events appear above it under `"처음 보는 접속"`.
@@ -46,4 +48,4 @@ CLI: `scripts/ap-login-alarm [--config <path>] [--state-dir <path>] [--mcp-url <
 
 - Changes to `sshd`, `login`, `pam`, or `authorized_keys`.
 - Storing or calling `ont` (the unit runs without `Environment=ONT_ROLE=`).
-- Sending more than one mail per run or retrying inside the same run.
+- Sending more than one mail per run, or sending the same text again inside the same run.

@@ -104,6 +104,8 @@ class _FakeMcpState:
     def __init__(self) -> None:
         self.calls: list[dict] = []
         self.fail_code: int = 0
+        self.refuse_text: tuple[str, ...] = ()
+        self.refuse_code: int = 403
         self.use_sse: bool = False
         self.sse_eol: str = "\n"
         self.sse_extra: str = ""
@@ -127,6 +129,11 @@ def _start_fake_mcp(state: _FakeMcpState):
             if state.redirect_code:
                 self.send_response(state.redirect_code)
                 self.send_header("Location", state.redirect_location)
+                self.end_headers()
+                return
+            text = body.get("params", {}).get("arguments", {}).get("text", "")
+            if any(p in text for p in state.refuse_text):
+                self.send_response(state.refuse_code)
                 self.end_headers()
                 return
             if state.fail_code or any(p in json.dumps(body) for p in ("/etc/passwd", "/etc/shadow")):
@@ -929,6 +936,47 @@ class LoginAlarmTest(unittest.TestCase):
         link_cfg.symlink_to(self.cfg_path)
         with self.assertRaises(OSError):
             self.mod.read_config(str(link_cfg))
+
+    # spec: specs/ap/login-alarm.md#R3
+    def test_refused_text_goes_as_counts_and_holds_nothing_back(self) -> None:
+        t0 = 1798592400
+        self.assertEqual(self.run_alarm(now=t0)[0], 0)
+        login = {"__REALTIME_TIMESTAMP": str((t0 + 60) * 1_000_000), "_UID": "0", "SYSLOG_IDENTIFIER": "sshd"}
+        self.write_journal({"entries": [{**login, "__CURSOR": "r-1", "MESSAGE": "Accepted publickey for root from 192.0.2.66 port 50000 ssh2"}]})
+        before = (self.state_dir / "state.json").read_text(encoding="utf-8")
+
+        # A failure after which the mail may have gone, and a refusal of everything: nothing is sent instead, nothing advances.
+        self.mcp_state.refuse_text = ("192.0.2.66",)
+        for code in (500, 429, 401):
+            self.mcp_state.calls.clear()
+            self.mcp_state.refuse_code = code
+            rc, out, _ = self.run_alarm(now=t0 + 300)
+            self.assertEqual((rc, json.loads(out)["errors"]), (1, [f"mail:HTTP_{code}"]))
+            self.assertEqual(len(self.sent_mails()), 1)
+        self.mcp_state.refuse_text, self.mcp_state.refuse_code = ("192.0.2.66", "처음 보는 접속"), 403
+        self.assertEqual(json.loads(self.run_alarm(now=t0 + 300)[1])["mail"], "failed")
+        self.assertEqual((self.state_dir / "state.json").read_text(encoding="utf-8"), before)
+        self.assertEqual(list(self.state_dir.glob("refused-*")), [])
+
+        # Only the text is refused: the counts go, the text stays here, and the next event goes out whole.
+        self.mcp_state.calls.clear()
+        self.mcp_state.refuse_text = ("192.0.2.66",)
+        rc, out, err = self.run_alarm(now=t0 + 300)
+        self.assertEqual((rc, json.loads(out)["mail"], json.loads(out)["errors"]), (1, "sent", ["mail:HTTP_403:counts_only"]))
+        refused, counts = [m["text"] for m in self.sent_mails()]
+        self.assertIn("192.0.2.66", refused)
+        self.assertNotIn("192.0.2.66", counts)
+        self.assertIn("처음 보는 접속 1건, 평소 기기 0건", counts)
+        kept = self.state_dir / f"refused-{t0 + 300}.txt"
+        self.assertEqual(kept.read_text(encoding="utf-8"), refused)
+        self.assertEqual(stat.S_IMODE(kept.stat().st_mode), 0o600)
+        self.assert_no_secrets(out + err + refused + counts)
+
+        self.mcp_state.calls.clear()
+        self.write_journal({"entries": [{**login, "__CURSOR": "r-2", "MESSAGE": "Accepted publickey for root from 192.0.2.77 port 50000 ssh2"}]})
+        self.assertEqual(self.run_alarm(now=t0 + 600)[0], 0)
+        self.assertEqual(len(self.sent_mails()), 1)
+        self.assertIn("192.0.2.77", self.sent_mails()[0]["text"])
 
     def test_units_spec_and_line_budget(self) -> None:
         lines = SCRIPT.read_text(encoding="utf-8").splitlines()
