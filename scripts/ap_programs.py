@@ -85,7 +85,7 @@ def private_paths(path: str | os.PathLike[str] = PRIVATE, roots: tuple[str, ...]
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         left = {os.path.normpath(p) for p in data["left_out"]}
         trees = {os.path.normpath(p) for s in data["copy"].values() for p in s["trees"]}
-        named = frozenset(left | trees | {os.path.normpath(p) for s in data["copy"].values() for p in s["databases"]})
+        named = frozenset(left | trees | {os.path.normpath(p) for s in data["copy"].values() for p in s["databases"] if not p.startswith("postgres:")})  # a database of a container is no path
         for root in map(os.path.normpath, roots):
             for p in named:
                 entry = os.path.join(root, os.path.relpath(p, root).split("/")[0])

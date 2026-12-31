@@ -28,6 +28,20 @@
       ],
       "databases": []
     },
+    "bundles-asks": {
+      "trees": [
+        "/root/workspace/archive/bundles/asks"
+      ],
+      "databases": []
+    },
+    "studio-data": {
+      "trees": [
+        "/var/lib/studio"
+      ],
+      "databases": [
+        "postgres:studio-pg/studio/studio"
+      ]
+    },
     "studio-commits": {
       "trees": [
         "/root/workspace/platforms/studio/.git"
@@ -161,7 +175,9 @@
     "/root/workspace/work/edu-python-course": "waits for its move to learning/sources, which the set learning copies",
     "/root/workspace/archive/edu-lessons-backup-20261128T215119Z.tgz": "not copied: its commits and files are in the set edu-lessons, but for one file of local settings",
     "/root/workspace/archive/edu-lessons-backup-20261128T220532Z.tgz": "not copied: its commits and files are in the set edu-lessons, but for one file of local settings",
-    "/root/workspace/archive/bundles": "not copied: open/ is the set bundles-open; asks/ holds commits of private repositories; the owner has not been asked",
+    "/root/workspace/archive/bundles": "not copied: a file directly in it; its folders open/ and asks/ are the sets bundles-open and bundles-asks",
+    "/var/lib/studio/pg": "not copied: the files of the running database, whose dump is in the set studio-data",
+    "/var/lib/studio/run": "made again by the container studio-pg: its socket",
     "/root/workspace/tools/line-gateway": "made again by checking out its history (.git in the set small)",
     "/root/workspace/tools/rea": "made again by downloading the tools",
     "/root/workspace/tools/rea-android": "made again by downloading the tools"

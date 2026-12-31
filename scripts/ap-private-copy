@@ -25,7 +25,8 @@ DEFAULT_WORK_ROOT, DEFAULT_ARCHIVE_ROOT, DEFAULT_TOOLS_ROOT = "/root/workspace/w
 MAX_SET_BYTES = 500 * 1024 * 1024
 GAP_LIVE_SECONDS = 14 * 86400
 GAP_SKIP_DIRS = frozenset({".git", "node_modules", "target", ".venv", "wt"})
-FORBIDDEN = ("/etc/line-gateway/env", "/var/lib/studio", "/var/lib/phoneagent")
+FORBIDDEN = ("/etc/line-gateway/env", "/var/lib/phoneagent")
+PG_RE = re.compile(r"postgres:([a-z0-9][a-z0-9_-]*)/([a-z][a-z0-9_]*)/([a-z][a-z0-9_]*)")  # container, user, database
 SET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 CRED = re.compile(
     r"(^|[._-])(credentials?|secrets?|service[-_]account|tokens?|cookies?|password)([._-].*)?\.(json|ya?ml|toml|ini|conf|txt)$"
@@ -165,7 +166,8 @@ def load_config(path: str) -> tuple[dict[str, tuple[list[str], list[str]]], dict
             raise CopyError("config_invalid")
         if not (isinstance(spec["trees"], list) and isinstance(spec["databases"], list)) or not (spec["trees"] or spec["databases"]):
             raise CopyError("config_invalid")
-        copy_sets[name] = ([_validate_path(p, real=real) for p in spec["trees"]], [_validate_path(p, real=real) for p in spec["databases"]])
+        copy_sets[name] = ([_validate_path(p, real=real) for p in spec["trees"]],
+                           [p if isinstance(p, str) and PG_RE.fullmatch(p) else _validate_path(p, real=real) for p in spec["databases"]])
     if real - {p for trees, _ in copy_sets.values() for p in trees}: raise CopyError("config_invalid")  # named, but copied whole by no set
     left_out: dict[str, str] = {}
     for p, reason in raw_left.items():
@@ -213,12 +215,29 @@ def _run_quiet(cmd: list[str], **kw) -> int:
     except OSError: return 127
 
 
+def _dump_pg(refusal: str, container: str, user: str, db: str, dst: str) -> str:
+    """One database of a running container, as pg_dump writes it, read back once by pg_restore. Roles are not in it: the program's installer makes them."""
+    try:
+        with open(dst, "wb") as fh:
+            made = subprocess.run(["docker", "exec", container, "pg_dump", "-w", "-U", user, "-Fc", db], stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.DEVNULL, timeout=600)
+        with open(dst, "rb") as fh:
+            read = subprocess.run(["docker", "exec", "-i", container, "pg_restore", "-f", "/dev/null"], stdin=fh, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
+        if made.returncode or read.returncode or not os.path.getsize(dst): raise CopyError(refusal)
+        return _sha(dst)
+    except (OSError, subprocess.SubprocessError):
+        raise CopyError(refusal)
+
+
 def _backup_dbs(name: str, dbs: list[str], tmp: str) -> dict[str, str]:
     want: dict[str, str] = {}
     os.mkdir(os.path.join(tmp, "db"), 0o700)
     for idx, p in enumerate(dbs):
-        base = os.path.basename(p)
+        base = os.path.basename(p) + (".pgdump" if PG_RE.fullmatch(p) else "")
         dst = os.path.join(tmp, "db", base)
+        if "db/" + base in want: raise CopyError(f"{name}: duplicate_db_name ({idx})")
+        if pg := PG_RE.fullmatch(p):
+            want["db/" + base] = _dump_pg(f"{name}: db_backup_failed ({idx})", *pg.groups(), dst)
+            continue
         try:
             if os.path.getsize(p) == 0: raise CopyError(f"{name}: db_empty ({idx})")
             src, out = sqlite3.connect(Path(p).as_uri() + "?mode=ro", uri=True), sqlite3.connect(dst)
@@ -229,9 +248,7 @@ def _backup_dbs(name: str, dbs: list[str], tmp: str) -> dict[str, str]:
                 out.close(); src.close()
             if not row or row[0] != "ok": raise CopyError(f"{name}: db_integrity_failed ({idx})")
             if os.path.getsize(dst) == 0: raise CopyError(f"{name}: db_empty ({idx})")
-            key = "db/" + base
-            if key in want: raise CopyError(f"{name}: duplicate_db_name ({idx})")
-            want[key] = _sha(dst)
+            want["db/" + base] = _sha(dst)
         except (OSError, sqlite3.Error):
             raise CopyError(f"{name}: db_backup_failed ({idx})")
     return want
@@ -250,11 +267,12 @@ def _fetch_key(secret: str, project: str) -> bytes:
 
 def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespace, skip: frozenset[str] = frozenset(), real: frozenset[str] = frozenset()) -> str:
     if any(os.path.islink(r) or not os.path.isdir(r) for r in trees): raise CopyError(f"{name}: missing_source (tree)")
-    if any(os.path.islink(p) or not os.path.isfile(p) for p in dbs): raise CopyError(f"{name}: missing_source (database)")
+    files = [p for p in dbs if not PG_RE.fullmatch(p)]
+    if any(os.path.islink(p) or not os.path.isfile(p) for p in files): raise CopyError(f"{name}: missing_source (database)")
     if not os.path.isfile(opts.recipient) or os.path.getsize(opts.recipient) == 0: raise CopyError(f"{name}: recipient_missing")
 
     total_bytes = 0
-    for p in dbs:
+    for p in files:
         try: total_bytes += os.path.getsize(p)
         except OSError: raise CopyError(f"{name}: missing_source (database)")
     for r in trees:
@@ -274,6 +292,8 @@ def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespa
     signal.signal(signal.SIGTERM, _on_signal); signal.signal(signal.SIGINT, _on_signal)
     try:
         want = _backup_dbs(name, dbs, tmp)
+        total_bytes += sum(os.path.getsize(os.path.join(tmp, k)) for k in want if k.endswith(".pgdump"))
+        if total_bytes > MAX_SET_BYTES: raise CopyError(f"{name}: set_too_large ({total_bytes})")
         tar_path, names_path = os.path.join(tmp, "a.tar"), os.path.join(tmp, "names")
         before, after, left, rc, bad = {}, {}, 0, -1, False
         for attempt in range(4):
