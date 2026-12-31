@@ -4,7 +4,7 @@ Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/spe
 
 [Service]
 Type=oneshot
-# The census only reads; what it could not read stands in its own file, and its end does not keep the pass below from running.
+# The census only reads; what it could not read stands in its own file, and its end does not keep the pass below from running, unless it is killed for memory, which ends the unit.
 ExecStartPre=-/usr/bin/timeout 900 /usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-census pass
 # Until the day named here it only writes its list.
 ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-place pass --from 2027-01-10
@@ -15,7 +15,7 @@ CPUQuota=50%
 # The walks fill the unit's memory with names the kernel caches. At MemoryHigh it is made to let them go; a unit that has
 # MemoryMax alone can reach it inside the filesystem, where the kernel cannot, and is killed (2026-12-31).
 MemoryHigh=384M
-MemoryMax=768M
+MemoryMax=512M
 TimeoutStartSec=3600
 UMask=0077
 Environment=TZ=UTC
