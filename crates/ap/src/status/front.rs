@@ -215,11 +215,13 @@ fn directories(dir: &str) -> Vec<String> {
     names.sort();
     names
 }
+/// What a look at a worktree found, as `Trees` says it.
+type Seen = Option<Option<bool>>;
 /// The worktrees at these paths, looked at until `LOOKS` after the start: none when there was no time, else whether
 /// one holds a commit or a file that is not in `origin/main`, and none inside when Git could not say.
 struct Trees<'a>(&'a [(String, String)], Instant);
 impl Work for Trees<'_> {
-    type Out = Option<Option<bool>>;
+    type Out = Seen;
     fn one(&self, s: &mut impl System, i: usize) -> Self::Out {
         if s.now().saturating_duration_since(self.1) > LOOKS {
             return None;
@@ -290,17 +292,14 @@ fn plans_out(s: &impl System, home: &str, now: u64) -> Vec<String> {
     }
     out
 }
-/// What is half done in `scope`: worktrees, plans that are out, units that stopped or wait.
-fn half_done<S: System>(
-    s: &mut impl System,
-    another: Option<&(impl Fn() -> S + Sync)>,
-    (scope, many): (&[Program], bool),
-    units: &[&str],
-    now: u64,
-) -> String {
+/// The worktrees in the homes of `here`, or of every program: the name the brief shows, and the path.
+fn worktrees((here, programs): &Placed) -> Vec<(String, String)> {
+    let many = here.is_none();
     let mut trees = vec![];
-    let (mut older, mut plans) = (0, vec![]);
-    for p in scope {
+    for p in here
+        .as_ref()
+        .map_or(programs.as_slice(), std::slice::from_ref)
+    {
         for name in directories(&format!("{}/wt", p.directory)) {
             let path = format!("{}/wt/{name}", p.directory);
             let shown = if many {
@@ -310,12 +309,32 @@ fn half_done<S: System>(
             };
             trees.push((shown, path));
         }
+    }
+    trees
+}
+/// What Git says of each worktree.
+fn look<S: System>(
+    s: &mut impl System,
+    another: Option<&(impl Fn() -> S + Sync)>,
+    trees: &[(String, String)],
+) -> Vec<Seen> {
+    let start = s.now();
+    all(s, another, &Trees(trees, start), trees.len())
+}
+/// What is half done in `scope`: worktrees, plans that are out, units that stopped or wait.
+fn half_done(
+    s: &impl System,
+    scope: &[Program],
+    (trees, looked): (&[(String, String)], Vec<Seen>),
+    units: &[&str],
+    now: u64,
+) -> String {
+    let (mut older, mut plans) = (0, vec![]);
+    for p in scope {
         let wt = |h: &String| directories(&format!("{h}/wt")).len();
         older += p.also.iter().map(wt).sum::<usize>();
         plans.extend(plans_out(s, &p.directory, now));
     }
-    let start = s.now();
-    let looked = all(s, another, &Trees(&trees, start), trees.len());
     let mut open = vec![];
     let mut late = 0;
     for ((name, _), seen) in trees.iter().zip(looked) {
@@ -530,13 +549,15 @@ fn as_program((key, i): &Found) -> Program {
         data: String::new(),
     }
 }
+/// The program of a directory, if one has it, and all programs.
+type Placed = (Option<Program>, Vec<Program>);
+/// Whether `dir` is the work root or lies at the desk of the head Lead.
+fn at_desk(dir: &str, work: &str) -> bool {
+    dir.trim_end_matches('/') == work || within(dir, &format!("{work}/lead"))
+}
 /// The program of `dir` (none in the work root and at the desk of the head Lead, `lead/`), and all programs. Without
 /// a row the deepest directory of an open intent decides, then the newest.
-fn place(
-    table: Option<&[Program]>,
-    intents: &[Found],
-    (dir, work): (&str, &str),
-) -> (Option<Program>, Vec<Program>) {
+fn place(table: Option<&[Program]>, intents: &[Found], (dir, work): (&str, &str)) -> Placed {
     let mut newest: Vec<&Found> = intents.iter().collect();
     newest.sort_by_key(|(k, i)| {
         let touched = text(&i["amended_at"]).max(text(&i["noted_at"]));
@@ -546,7 +567,7 @@ fn place(
         Some(rows) => rows.to_vec(),
         None => newest.iter().take(3).map(|f| as_program(f)).collect(),
     };
-    if dir.trim_end_matches('/') == work || within(dir, &format!("{work}/lead")) {
+    if at_desk(dir, work) {
         return (None, programs);
     }
     let named = table.and_then(|rows| programs::of(rows, dir)).cloned();
@@ -583,20 +604,37 @@ pub(crate) fn brief(
     let now = now.map_or(0, |d| d.as_secs());
     let host = || Host;
     let another = s.parallel_quota_probes().then_some(&host);
-    let asked = Asks(store, asks(now), hook);
-    let mut answers = all(s, another, &asked, asked.1.len()).into_iter();
-    let mut next = || answers.next().unwrap_or(Ok((vec![], false)));
-    let (mut holds, intents, units) = (next()?.0, next()?.0, next()?.0);
-    let (questions, mut urgent) = (next()?.0, next()?.0);
-    let (words, unfiled) = (next(), next());
-
     let (table, broken) = match programs::read(s) {
         Table::Rows(rows) => (Some(rows), false),
         Table::Absent => (None, false),
         Table::Broken => (None, true),
     };
     let work = s.work_root().to_string_lossy().into_owned();
-    let (here, programs) = place(table.as_deref(), &intents, (&dir, &work));
+    // Where the table alone settles the place, Git is asked together with the store, not after it.
+    let settled = table.as_deref().map(|t| place(Some(t), &[], (&dir, &work)));
+    let settled = settled.filter(|(own, _)| own.is_some() || at_desk(&dir, &work));
+    let early = settled.as_ref().map(worktrees);
+    let asked = Asks(store, asks(now), hook);
+    let (answers, looked) = match (another, &early) {
+        (Some(host), Some(trees)) => std::thread::scope(|scope| {
+            let looks = scope.spawn(|| look(&mut host(), another, trees));
+            let answers = all(s, another, &asked, asked.1.len());
+            let looked = looks.join();
+            let looked = looked.unwrap_or_else(|e| std::panic::resume_unwind(e));
+            (answers, Some(looked))
+        }),
+        _ => (all(s, another, &asked, asked.1.len()), None),
+    };
+    let mut answers = answers.into_iter();
+    let mut next = || answers.next().unwrap_or(Ok((vec![], false)));
+    let (mut holds, intents, units) = (next()?.0, next()?.0, next()?.0);
+    let (questions, mut urgent) = (next()?.0, next()?.0);
+    let (words, unfiled) = (next(), next());
+
+    let placed = settled.unwrap_or_else(|| place(table.as_deref(), &intents, (&dir, &work)));
+    let trees = early.unwrap_or_else(|| worktrees(&placed));
+    let looked = looked.unwrap_or_else(|| look(s, another, &trees));
+    let (here, programs) = placed;
     let mut lines: Vec<Line> = vec![];
     let mut add = |rank: u8, floor: usize, text: String| lines.push(Line { rank, floor, text });
 
@@ -684,7 +722,7 @@ pub(crate) fn brief(
         add(9, 60, clip_line(&said, 200));
     }
     let stopped: Vec<&str> = stopped.iter().map(|(k, _)| k.as_str()).collect();
-    let half = half_done(s, another, (scope, here.is_none()), &stopped, now);
+    let half = half_done(s, scope, (&trees, looked), &stopped, now);
     add(7, 90, clip_line(&half, 300));
     for p in scope {
         let step = next_step(notes(p));
@@ -764,14 +802,17 @@ pub(crate) fn brief(
         let mine = here
             .as_ref()
             .map_or(String::new(), |p| format!(", {} of this program", mine(p)));
-        let n = questions.len();
-        add(
-            4,
-            0,
-            format!(
-                "questions that wait for the owner: {n}{mine} (ont fn sql_open_questions to=user)"
-            ),
+        let count = format!(
+            "questions that wait for the owner: {}{mine}",
+            questions.len()
         );
+        // At the desk the count stays, whatever else gives way; the call may be cut.
+        let (rank, floor) = match here {
+            None => (9, count.len() + " (...".len()),
+            Some(_) => (4, 0),
+        };
+        let said = format!("{count} (ont fn sql_open_questions to=user)");
+        add(rank, floor, said);
     }
 
     // What the hook writes as topic: the first directory below the work root, or `work` for the root itself.

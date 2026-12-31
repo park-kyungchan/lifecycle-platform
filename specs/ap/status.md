@@ -94,10 +94,11 @@ What a word, a rule or a refusal code means is answered by `ap explain` (`specs/
   `waits for approval`: the number of `accepted` units of the intent of class `contract` or `effect` whose `approved_head` is not their `head`, each with its head (R26);
   `half done`: plans that are out (a `ledger.jsonl` in `<home>/try/<outcome>/<plan>.d/` with a piece given and nothing back since the last check), the other units `stopped` or `accepted` of the intent, the worktrees in `<home>/wt` that hold a commit or a file that is not in `origin/main` (`?` when Git cannot say;
   no lock is taken and no hook runs;
-  no look begins after two seconds, and what was not looked at is counted), and the number of worktrees in the homes of `also`;
+  no look begins after two seconds, and what was not looked at is counted;
+  where the table alone settles the place, Git is asked at the same time as the store, not after it), and the number of worktrees in the homes of `also`;
   `next` (the line `next:` of `notes`, or the next line with words after a bare one, else the first line with words) and `due` (the line `due:`);
   the active holds (R64) as `must not (until: <until>): <effect>`, or `must not: no hold is active`; the line `- Must not:` of the `AGENTS.md` of the home;
-  the newest two open `urgent` findings, the others counted with the member `findings` of `ap status --all`; the number of open questions to the user;
+  the newest two open `urgent` findings, the others counted with the member `findings` of `ap status --all`; the number of open questions to the user, which at the desk stays whole while other lines give way (R64);
   the newest three of the owner's words of the last three days that are verified, not set aside, and were typed in a home of the program or routed to its intent; the number of unrouted requests typed there; at the desk also the directories of the work root that belong to no program;
   the census (R70);
   the call that prints the first rules; `more`.
