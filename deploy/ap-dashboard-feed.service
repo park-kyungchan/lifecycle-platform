@@ -16,6 +16,11 @@ User=kcpalantir-feed
 Group=kcpalantir-feed
 Restart=on-failure
 RestartSec=40
+# Exit 5: pushed, but the day's KV writes are above 80 % of the free plan; a restart would write once more.
+RestartPreventExitStatus=5
+# The count of the day's KV writes (specs/ap/watch.md R62).
+StateDirectory=ap-dashboard-feed
+StateDirectoryMode=0700
 ExecStart=/usr/bin/python3 -I -B /usr/local/bin/ap-dashboard-feed --schema /usr/local/share/agent-platform/lifecycle-arch-snapshot-v1.schema.json
 LoadCredential=ingest_hmac_secret:/etc/agent-platform/kcpalantir-hmac.secret
 LoadCredential=cf_access_client_id:/etc/agent-platform/kcpalantir-cf-id.secret
