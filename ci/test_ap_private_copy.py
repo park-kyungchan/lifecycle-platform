@@ -806,7 +806,6 @@ class PrivateCopyTest(unittest.TestCase):
             **{marble + d + "old-tree.pack": f"made again by git archive of commit {c} of academy-platform, which is on GitHub; 54 MB"
                for d, c in (("trials-undo/", "5edd79a6"), ("trials-undo/r94/", "08477f70"))},
             **{marble + "trials-undo/r94/tree-" + c: checkout.format(c) for c in ("08477f70", "54b14b32", "ab1a59d6", "d5c9f956", "f1821e97")},
-            work + "edu-python-course": "waits for its move to learning/sources, which the set learning copies",
             **{archive + f"edu-lessons-backup-{at}.tgz": "not copied: its commits and files are in the set edu-lessons, but for one file of local settings"
                for at in ("20261128T215119Z", "20261128T220532Z")},
             archive + "bundles": "not copied: a file directly in it; its folders open/ and asks/ are the sets bundles-open and bundles-asks",
