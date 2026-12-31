@@ -13826,17 +13826,9 @@ fn pc_r63_the_record_the_account_and_the_start_of_the_run() {
     assert_eq!(f.store().bodies("start_run").len(), 1);
     let events: Vec<&String> = f.events.iter().filter(|e| *e != "probe").collect();
     assert_eq!(
-        &events[..6],
-        [
-            "ont get",
-            "ont search",
-            "ont get",
-            "ont record_host_readings",
-            "ont start_run",
-            "launch"
-        ]
+        &events[..4],
+        ["ont get", "ont search", "ont start_run", "launch"]
     );
-    assert_eq!(v["host_reading"], "recorded");
 }
 
 impl Fake {
@@ -13882,12 +13874,8 @@ fn pc_r58_an_active_hold_on_host_pc_keeps_the_look_here_with_pc_held_and_no_ping
         assert!(f.here_ran());
         assert_eq!(v["attempts"][0]["host"], "local");
         assert_eq!(v["account"], f.p("a1"));
-        // Nothing of the probe: no reading, no bound.
-        assert_eq!(
-            (&v["host_reading"], &v["host_bound"]),
-            (&Value::Null, &Value::Null)
-        );
-        assert!(f.store().bodies("record_host_readings").is_empty());
+        // Nothing of the probe: no bound.
+        assert_eq!(v["host_bound"], Value::Null);
         // One search of the active holds, before any other call of the placement.
         let searches = f.searches();
         assert_eq!(searches.len(), 1, "{searches:?}");
@@ -13923,7 +13911,7 @@ fn pc_r58_a_hold_read_that_fails_keeps_the_look_here_with_pc_hold_unread() {
         f.pc();
         f.mode("a1", "answer");
         std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
-        let (r, _) = pc_unit_look(&mut f, "x.md");
+        let r = pc_unit_look(&mut f, "x.md");
         f.way("search", vec![way]);
         let (v, status) = f.run(&r).unwrap();
         assert_eq!(status, 0, "{v}");
@@ -13935,7 +13923,6 @@ fn pc_r58_a_hold_read_that_fails_keeps_the_look_here_with_pc_hold_unread() {
         assert!(f.ts_calls().is_empty(), "{:?}", f.ts_calls());
         assert!(f.here_ran());
         assert_eq!(f.searches().len(), 1);
-        assert_eq!(v["host_reading"], Value::Null);
     }
 }
 
@@ -13944,7 +13931,7 @@ fn pc_r58_a_hold_read_that_fails_keeps_the_look_here_with_pc_hold_unread() {
 fn pc_r58_a_hold_of_another_subject_or_a_lifted_one_changes_no_placement() {
     let mut f = Fake::new();
     f.pc();
-    let (r, _) = pc_unit_look(&mut f, "x.md");
+    let r = pc_unit_look(&mut f, "x.md");
     f.hold_on("h-unit", "active", object_id("unit", "u-1"));
     f.hold_on("h-intent", "active", object_id("intent", "i-1"));
     f.hold_on("h-local", "active", object_id("host", "local"));
@@ -13993,14 +13980,13 @@ fn pc_r58_without_hosts_pc_stages_the_holds_are_not_read() {
     assert!(f.searches().is_empty() && f.ts_calls().is_empty());
 }
 
-/// A look of the intent `i-1` with a fake store whose host `pc` is not held, and the wall-clock
-/// seconds just before the call.
-fn pc_unit_look(f: &mut Fake, out: &str) -> (Value, u64) {
+/// A look of the intent `i-1` with a fake store whose host `pc` is not held.
+fn pc_unit_look(f: &mut Fake, out: &str) -> Value {
     let mut r = f.look(out);
     let store = f.store_with(&["intent:i-1"]);
     r["intent"] = json!("i-1");
     r["store"] = json!(store);
-    (r, wall_ms() / 1000)
+    r
 }
 /// The `get`s of the host object `pc` the store saw.
 fn pc_host_gets(f: &Fake) -> usize {
@@ -14011,146 +13997,45 @@ fn pc_host_gets(f: &Fake) -> usize {
 
 // spec: specs/ap/run.md#R76
 #[test]
-fn pc_r76_each_parsed_probe_of_a_unit_writes_one_reading_with_its_values_and_time() {
-    for (reason, remove) in [(None, None), (Some("pc_not_ready"), Some("pcbin/bwrap"))] {
+fn pc_r76_no_probe_writes_a_reading_to_the_store() {
+    // Placed on the PC, refused after a parsed probe, and without a parsed probe.
+    for (reason, remove, flag) in [
+        (None, None, None),
+        (Some("pc_not_ready"), Some("pcbin/bwrap"), None),
+        (Some("pc_unreachable"), None, Some("noping")),
+        (Some("pc_unreachable"), None, Some("probe-fail")),
+        (Some("pc_unreachable"), None, Some("probe-garbage")),
+    ] {
         let mut f = Fake::new();
         f.pc();
         f.mode("a1", "answer");
         std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
-        std::fs::write(f.t.join("ts/cpus"), "6\n").unwrap();
-        std::fs::write(f.t.join("ts/load"), "0.37\n").unwrap();
-        std::fs::write(f.t.join("ts/mem"), "8000000\n").unwrap();
         if let Some(file) = remove {
             std::fs::remove_file(f.t.join(file)).unwrap();
         }
-        let (r, _) = pc_unit_look(&mut f, "x.md");
-        // The host's wall clock is the fake's, held at one second, so that the time of the probe
-        // does not depend on a host clock that may step back during the call.
-        let wall = wall_ms() / 1000;
-        f.pinned_wall = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(wall));
+        if let Some(flag) = flag {
+            f.ts_flag(flag);
+        }
+        let r = pc_unit_look(&mut f, "x.md");
         let (v, status) = f.run(&r).unwrap();
         assert_eq!(status, 0, "{v}");
         let host = if reason.is_some() { "local" } else { "pc" };
         assert_eq!(
-            (v["host"].clone(), v["host_reason"].clone()),
-            (json!(host), json!(reason)),
-            "{v}"
+            (&v["host"], &v["host_reason"]),
+            (&json!(host), &json!(reason)),
+            "{flag:?} {v}"
         );
-        assert_eq!(v["host_reading"], "recorded", "{v}");
-        assert_eq!(pc_host_gets(&f), 1);
-        let applies = f.store().bodies("record_host_readings");
-        assert_eq!(applies.len(), 1, "{applies:?}");
-        let a = &applies[0];
-        assert_eq!(
-            (&a["agent"], &a["role"]),
-            (&json!("ap-run"), &json!("dispatch"))
-        );
-        let p = &a["parameters"];
-        assert_eq!(p["host"], object_id("host", "pc"));
-        assert_eq!(
-            (&p["cpus"], &p["load_x100"], &p["available_mb"]),
-            (&json!(6), &json!(37), &json!(7812))
-        );
-        // The probe's time on this host's clock: the one second the fake's clock holds.
-        let at = p["observed_at"].as_str().unwrap();
-        assert_eq!(at, ap::watch::utc(wall), "{at}");
-    }
-}
-
-// spec: specs/ap/run.md#R76
-#[test]
-fn pc_r76_an_unreachable_pc_writes_no_reading() {
-    for flag in ["noping", "probe-fail", "probe-garbage"] {
-        let mut f = Fake::new();
-        f.pc();
-        f.mode("a1", "answer");
-        std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
-        f.ts_flag(flag);
-        let (r, _) = pc_unit_look(&mut f, "x.md");
-        let (v, status) = f.run(&r).unwrap();
-        assert_eq!(status, 0, "{v}");
-        assert_eq!(
-            (v["host"].clone(), v["host_reason"].clone()),
-            (json!("local"), json!("pc_unreachable")),
-            "{flag} {v}"
-        );
-        assert_eq!(v["host_reading"], Value::Null, "{flag} {v}");
-        assert_eq!(pc_host_gets(&f), 0, "{flag}");
+        // The probe was read: its count and bound stand in the record, and nowhere in the store.
+        let parsed = reason != Some("pc_unreachable");
+        assert_eq!(v["host_bound"].is_object(), parsed, "{flag:?} {v}");
+        assert!(v.get("host_reading").is_none(), "{flag:?} {v}");
+        assert_eq!(pc_host_gets(&f), 0, "{flag:?}");
         assert!(
             f.store().bodies("record_host_readings").is_empty(),
-            "{flag}"
+            "{flag:?}"
         );
-        assert_eq!(f.store().bodies("start_run").len(), 1, "{flag}");
+        assert_eq!(f.store().bodies("start_run").len(), 1, "{flag:?}");
     }
-}
-
-// spec: specs/ap/run.md#R76
-#[test]
-fn pc_r76_a_refused_or_lost_write_is_said_and_changes_no_placement() {
-    for busy in [false, true] {
-        let setup = |f: &mut Fake| {
-            f.pc();
-            f.mode("a1", "answer");
-            std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
-            if busy {
-                f.pc_busy();
-            }
-        };
-        // The same call without a store: the host and its reason the write may not change.
-        let mut f = Fake::new();
-        setup(&mut f);
-        let (v, status) = f.run(&f.look("x.md")).unwrap();
-        assert_eq!(status, 0, "{v}");
-        let without = (v["host"].clone(), v["host_reason"].clone());
-        assert_eq!(v["host_reading"], Value::Null, "{v}");
-        assert_eq!(without.0, if busy { "local" } else { "pc" });
-        for way in [Way::Refuse("not_granted"), Way::Lost] {
-            let mut f = Fake::new();
-            setup(&mut f);
-            let (r, _) = pc_unit_look(&mut f, "x.md");
-            f.way("record_host_readings", vec![way]);
-            let (v, status) = f.run(&r).unwrap();
-            assert_eq!(status, 0, "{v}");
-            assert_eq!(
-                (v["host"].clone(), v["host_reason"].clone()),
-                without,
-                "{v}"
-            );
-            assert_eq!(v["host_reading"], "not_recorded", "{v}");
-            assert_eq!(f.store().bodies("record_host_readings").len(), 1);
-            assert_eq!(f.store().bodies("start_run").len(), 1);
-        }
-    }
-}
-
-// spec: specs/ap/run.md#R76
-#[test]
-fn pc_r76_a_host_the_store_does_not_hold_is_declared_from_the_policy_at_the_reading() {
-    let mut f = Fake::new();
-    f.pc();
-    let (r, _) = pc_unit_look(&mut f, "x.md");
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!((status, &v["host_reading"]), (0, &json!("recorded")), "{v}");
-    let p = &f.store().bodies("record_host_readings")[0]["parameters"];
-    assert_eq!(
-        (&p["node"], &p["machine"], &p["declared_at"]),
-        (&json!("u@pc-1"), &json!("pc"), &p["observed_at"])
-    );
-    // A host the store holds keeps its declaration.
-    let mut f = Fake::new();
-    f.pc();
-    let (r, _) = pc_unit_look(&mut f, "x.md");
-    f.ont.as_mut().unwrap().objects.insert(
-        "host:pc".into(),
-        json!({"node": "n-1", "machine": "m-1", "declared_at": "2026-01-02T03:04:05Z"}),
-    );
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!((status, &v["host_reading"]), (0, &json!("recorded")), "{v}");
-    let p = &f.store().bodies("record_host_readings")[0]["parameters"];
-    assert_eq!(
-        (&p["node"], &p["machine"], &p["declared_at"]),
-        (&json!("n-1"), &json!("m-1"), &json!("2026-01-02T03:04:05Z"))
-    );
 }
 
 // spec: specs/ap/run-object.md#R15
@@ -21537,14 +21422,10 @@ fn pc_windows_memory_gates_authors_and_paces_one_per_reading() {
             );
             assert_eq!(v["pc_windows_available_mb"], json!(mb), "{role} {mb}: {v}");
             assert_eq!(v["pc_windows_unknown"], Value::Null, "{role} {mb}: {v}");
-            assert_eq!(v["host_reading"], "recorded", "{role} {mb}: {v}");
-            // Store reading is strictly Linux MemAvailable (14500), never Windows.
-            let body = &f.store().bodies("record_host_readings")[0]["parameters"];
-            assert_eq!(body["available_mb"], 14_500, "{role} {mb}: {body}");
         }
     }
 
-    // 2. bound_of and store reading are identical with and without Windows member / low number.
+    // 2. bound_of is identical with and without Windows member / low number.
     let (mut f_no, win_no, store_no) = setup(false);
     write_win(&win_no, now_secs(), json!(500));
     let (v_no, s_no) = f_no
@@ -21563,10 +21444,6 @@ fn pc_windows_memory_gates_authors_and_paces_one_per_reading() {
     assert_eq!(v_lo["pc_windows_available_mb"], 500);
     assert_eq!(v_lo["pc_windows_unknown"], Value::Null);
     assert_eq!(v_no["host_bound"], v_lo["host_bound"]);
-    assert_eq!(
-        f_no.store().bodies("record_host_readings")[0]["parameters"]["available_mb"],
-        f_lo.store().bodies("record_host_readings")[0]["parameters"]["available_mb"],
-    );
 
     // 3. Stale, future, absent, bad JSON, null, negative -> unknown (placed, null, pc_windows_unknown).
     for (case, want_unknown) in [
@@ -24496,7 +24373,6 @@ fn host_r57_r63_vps_runs_as_old_request_and_records_local_named() {
             );
             for pc_key in [
                 "host_wait_seconds",
-                "host_reading",
                 "host_bound",
                 "pc_windows_available_mb",
                 "pc_windows_unknown",
