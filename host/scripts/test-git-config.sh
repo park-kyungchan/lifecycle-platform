@@ -1595,7 +1595,9 @@ runner=(git)
 pass_if "quick: neither the note nor the word opens the guard" equals "$rc" 1
 pass_if "quick: the guard speaks" out_has '^private_term_pushed@secret.txt'
 
-# The wrap runs from beside the hook, and its absence changes nothing.
+# The wrap runs from beside the hook, and its absence changes nothing. In GitHub Actions the program takes its base from
+# the run's merge commit, which this scratch repository has none of.
+unset GITHUB_ACTIONS
 new_push_pair
 mkdir -p "$ws/ci" "$ws/specs"
 stage "$ws" ci/check-spec-trace.py 'def wrap_line(line):'
