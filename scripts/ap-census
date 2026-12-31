@@ -32,7 +32,7 @@ def clean_path(path, priv):
 
 
 class Private(list):
-    """The private paths, longest first, and in `names` the private programs, whose finished work lies in the archive as <name>-<outcome>."""
+    """The private paths, outermost first, and in `names` the private programs, whose finished work lies in the archive as <name>-<outcome>."""
     names = ()
 def ts_fmt(ts, fmt): return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime(fmt)
 def row(kind, path, prog, ends, files, rise, mb, since, why):
@@ -69,7 +69,7 @@ def load_programs(path, copy_path):
             places[pl["at"]] = (pl, name); homes.append(pl["at"])
         claims += [(h, name) for h in homes]
         if p.get("data") in ("pupils", "owner"): priv += homes + ["/root/workspace/platforms/" + r for r in p.get("repositories", ())]; names.append(name)
-    priv = Private(sorted(set(priv), key=len, reverse=True)); priv.names = tuple(names)
+    priv = Private(sorted(set(priv), key=len)); priv.names = tuple(names)
     return claims, places, priv
 
 
@@ -142,7 +142,8 @@ def collect_unowned(parents, claims, units, unread, priv):
 
 def walk_stock(now, live_set, log_places, watch, priv, unread, parents=FIXED_PARENTS):
     root_phys = _prefixed("/")
-    try: root_dev, stack = os.lstat(root_phys).st_dev, [[root_phys, "/", os.scandir(root_phys), 0, 0, 0, []]]
+    # a frame: path, name, entries, old files today and 7 days ago, bytes, what rises below, inside something private, its own sum is wanted
+    try: root_dev, stack = os.lstat(root_phys).st_dev, [[root_phys, "/", os.scandir(root_phys), 0, 0, 0, [], False, False]]
     except OSError: unread.append("/"); return [], {}, {}
     b0, b7, priv_set, risers, log_stats, watched = now - 3 * DAY, now - 10 * DAY, set(priv), [], {}, {}
     while stack:
@@ -150,9 +151,12 @@ def walk_stock(now, live_set, log_places, watch, priv, unread, parents=FIXED_PAR
         try: entry = next(fr[2])
         except StopIteration:
             fr[2].close(); stack.pop()
-            _, log, _, o0, o7, sz, sub = fr
+            _, log, _, o0, o7, sz, sub, inside, wanted = fr
             if log in log_places: log_stats[log] = (o0, sz); continue
-            if (shown := log if log.isascii() else printable(log)) in watch: watched[shown] = (o0, o0 - o7, sz)
+            shown = clean_path(log, priv) if inside else printable(log)
+            first = inside and not stack[-1][7] and not os.path.basename(log).startswith("-")  # the outermost of what is written as one path
+            if first or wanted or not inside and shown in watch:  # several directories may be written as one path: their sum is its count
+                watched[shown] = tuple(a + b for a, b in zip(watched.get(shown, (0, 0, 0)), (o0, o0 - o7, sz)))
             rise = o0 - o7
             fold = log not in parents and sum(new for new, _ in sub) >= DATED  # one new folder a day: the folder above is the stock
             emit = [r for new, rows in sub for r in rows if not (new and fold)]
@@ -171,7 +175,9 @@ def walk_stock(now, live_set, log_places, watch, priv, unread, parents=FIXED_PAR
         except OSError: unread.append(clean_path(clog, priv)); continue
         if st.st_dev != root_dev or stat.S_ISLNK(st.st_mode): continue
         if stat.S_ISDIR(st.st_mode):
-            try: stack.append([entry.path, clog, os.scandir(entry.path), 0, 0, 0, []])
+            spelt, own = entry.name.startswith("-"), fr[1] == ARCHIVE and any(entry.name == n or entry.name.startswith(n + "-") for n in priv.names)
+            if spelt and not fr[7]: fr[8] = True  # written as the directory above it, whose sum counts
+            try: stack.append([entry.path, clog, os.scandir(entry.path), 0, 0, 0, [], fr[7] or own or spelt or clog in priv_set, False])
             except FileNotFoundError: continue
             except OSError: unread.append(clean_path(clog, priv))
         elif stat.S_ISREG(st.st_mode):
@@ -225,7 +231,7 @@ def survey(old_kind, before, now, unread):
     rising = {}
     for path, old0, rise, size in risers:
         cp = clean_path(path, priv)
-        if cp not in rising or rise > rising[cp][1]: rising[cp] = (old0, rise, size)
+        rising[cp] = watched[cp] if cp != path else (old0, rise, size)
     peaks = {}
     for cp in sorted(set(rising) | set(prev_rises)):
         if any(below(cp, x) for x in live_set | log_places.keys()): continue

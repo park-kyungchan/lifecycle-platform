@@ -303,6 +303,24 @@ exit 1
         self.assertNotEqual(self.run_it("pass").returncode, 0)
         self.assertEqual((self.state / "census.json").read_bytes(), before)
 
+    # spec: specs/ap/census.md#R6
+    # spec: specs/ap/census.md#R7
+    def test_what_is_written_as_one_path_is_counted_together_and_stays_until_it_shrinks(self):
+        self.write_private(["/root/workspace/work/academy/deep/er"])  # inside a home: written as the home
+        for at in ("root/workspace/archive/academy-a/x", "root/workspace/archive/academy-b", "root/.claude/projects/-root-a", "root/.claude/projects/-root-b/s",
+                   "root/workspace/work/academy/deep/er", "root/workspace/work/academy/other"):
+            make_files(self.root / at, 350, self.now - 5 * DAY)
+        make_files(self.root / "root/.claude/projects/plain", 10, self.now - 30 * DAY)
+        rises = lambda: {x["path"]: (x["files"], x["rise"], x["since"]) for x in self.read_census()["rows"] if x["kind"] == "rises"}
+        self.assertEqual(self.run_it("pass").returncode, 0)
+        first = rises()
+        self.assertEqual({k: v[:2] for k, v in first.items()}, {"/root/workspace/archive/academy": (700, 700), "/root/.claude/projects": (710, 700), "/root/workspace/work/academy": (700, 700)})
+        self.assertEqual(self.run_it("pass", now=self.now + 8 * DAY).returncode, 0)  # nothing rises any more, and nothing went
+        self.assertEqual({k: (v[0], v[2]) for k, v in rises().items()}, {k: (v[0], v[2]) for k, v in first.items()})
+        for at in ("root/workspace/archive/academy-b", "root/.claude/projects/-root-a", "root/workspace/work/academy/other"): shutil.rmtree(self.root / at)
+        self.assertEqual(self.run_it("pass", now=self.now + 9 * DAY).returncode, 0)
+        self.assertEqual(rises(), {})
+
     # spec: specs/ap/census.md#R3
     def test_without_dpkg_nothing_becomes_new_and_no_first_day_is_made(self):
         (self.root / "opt/known").mkdir()
@@ -455,7 +473,7 @@ exit 1
     def test_service_runs_the_census_before_the_pass_and_apart_from_it(self):
         svc = (REPO / "deploy/ap-place.service").read_text(encoding="utf-8").splitlines()
         self.assertIn("ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-place pass --from 2027-01-10", svc)
-        self.assertIn("ExecStartPre=-/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-census pass", svc)
+        self.assertIn("ExecStartPre=-/usr/bin/timeout 900 /usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-census pass", svc)
         self.assertFalse([line for line in svc if line.startswith("TimeoutStop")])
 
 

@@ -83,7 +83,7 @@ class ProgramsTest(unittest.TestCase):
         cases = [("programs_unreadable", "{"), ("programs_invalid", "[]"), ("programs_invalid", json.dumps(good))]
         cases += [("programs_invalid", json.dumps([{**good, **bad}])) for bad in (
             {"copy": "none"}, {"data": "x"}, {"name": "a-b"}, {"directory": "w/a"}, {"directory": "/w/a/"}, {"directory": "/w/../a"},
-            {"also": "/w/b"}, {"also": [1]}, {"intent": ""}, {"more": 1})]
+            {"also": "/w/b"}, {"also": [1]}, {"intent": ""}, {"more": 1}, {"places": "x"})]
         cases += [("programs_named_twice", json.dumps([good, other])) for other in (good, {**good, "name": "b"}, {**good, "directory": "/w/b"})]
         cases += [("programs_named_twice", json.dumps([{**good, "also": ["/w/a"]}]))]
         with tempfile.TemporaryDirectory() as tmp:

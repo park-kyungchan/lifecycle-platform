@@ -41,12 +41,13 @@ It reads only: it deletes, moves, sends and opens nothing, and it never prints t
   its finished work `archive/<program>` and `archive/<program>-*`, written as `archive/<program>`;
   a path that `host/private-copy.json` copies, below `/var/lib` the first directory of it;
   and a name that begins with `-`, as session records spell a working directory, with all below it.
+  Directories that are so written as one path are counted together: `files`, `rise`, `mb` and the highest count of its row are their sums.
   When either table cannot be read nothing is written.
   Any character outside printable ASCII is replaced with `?`.
   A directory that cannot be listed goes to `unread` (after the same cut and replacement) without ending the walk; a directory that vanishes during the walk is no fault.
   `pass` exits `1` when `unread` is non-empty or when an existing `census.json` cannot be read as a valid census file; in the second case the old file is kept as `census.json.unread` and `unread` says so without making a new first day silently.
 - R8: Scheduled run.
-  `deploy/ap-place.service` runs `scripts/ap-census pass` before `ap-place` as `ExecStartPre=-`: how it ends keeps `ap-place` neither from running nor from being stopped in the usual time.
+  `deploy/ap-place.service` runs `scripts/ap-census pass` before `ap-place` as `ExecStartPre=-`, for 900 seconds at most: a pass that fails or hangs does not keep `ap-place` from running, and no stop limit of the unit changes.
   A pass that failed shows in `unread` of its file, or in an `at` that is more than a day old.
 
 ## Not included
