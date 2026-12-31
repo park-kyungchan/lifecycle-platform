@@ -65,4 +65,6 @@ Purpose: `describe` on each batch runner states what it accepts in one offline c
   `roster.json`, `roster-lms.json` and `roster-studio.json` must be there, and each entry of a list must yield a term, as for the Git hooks: a list that is gone or partly unreadable is not taken for one without the name.
   A table or a list that cannot be read refuses (`programs_unreadable`, `programs_invalid`, `programs_named_twice`, `roster_unreadable`), and so does an installed runner (`specs/ap/deliver.md` R77) that does not find `ap_batch_wall.py` beside itself or in the clone that the policy names (`wall_unreadable`);
   all with exit status 2, also in a dry run, before any token or key is read, any store call or any network call.
-  `AP_PROGRAMS_FILE` and `AP_PUPIL_TERMS_DIR` name another table and another directory of lists, for tests; the runner in `/usr/local/bin` drops both, and takes the wall from the same clone as the forms (R11). `collect` on `scripts/ap-batch-vertex` sends nothing and does not check its output path. Held by `TestProgramWall` in `ci/test_batch_runners.py`.
+  `AP_PROGRAMS_FILE` and `AP_PUPIL_TERMS_DIR` name another table and another directory of lists, for tests; the runner in `/usr/local/bin` drops both, and takes the wall from the same clone as the forms (R11).
+  `collect` on `scripts/ap-batch-vertex` sends nothing and does not check its output path.
+  Held by `TestProgramWall` in `ci/test_batch_runners.py`.
