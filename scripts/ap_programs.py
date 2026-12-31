@@ -79,15 +79,17 @@ def private_paths(path: str | os.PathLike[str] = PRIVATE, roots: tuple[str, ...]
     """Every path host/private-copy.json copies or names as left out; the open copy takes none of them.
 
     Both copies and the gap check decide by the direct entries of `roots` (work, archive). So a path that holds a root, a
-    left-out path inside an entry, and a copied one inside an entry not named itself are refused: private_path_not_direct."""
+    left-out path inside an entry that is no copied tree, and a copied one inside an entry not named itself are refused:
+    private_path_not_direct."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         left = {os.path.normpath(p) for p in data["left_out"]}
-        named = frozenset(left | {os.path.normpath(p) for s in data["copy"].values() for p in (*s["trees"], *s["databases"])})
+        trees = {os.path.normpath(p) for s in data["copy"].values() for p in s["trees"]}
+        named = frozenset(left | trees | {os.path.normpath(p) for s in data["copy"].values() for p in s["databases"]})
         for root in map(os.path.normpath, roots):
             for p in named:
                 entry = os.path.join(root, os.path.relpath(p, root).split("/")[0])
-                if os.path.commonpath((p, root)) == p or p.startswith(root + "/") and p != entry and (p in left or entry not in named):
+                if os.path.commonpath((p, root)) == p or p.startswith(root + "/") and p != entry and entry not in (trees if p in left else named):
                     raise ProgramsError("private_path_not_direct")
         return named
     except (OSError, ValueError, KeyError, TypeError, AttributeError): raise ProgramsError("private_config_unreadable")

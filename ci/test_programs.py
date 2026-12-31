@@ -1,6 +1,7 @@
 """Tests of host/programs.json, scripts/ap_programs.py, and what the two nightly copies take by them."""
 import importlib.machinery, importlib.util, json, os, sys, tarfile, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 WORK, ARCHIVE = "/root/workspace/work", "/root/workspace/archive"
@@ -14,8 +15,8 @@ ws-lead-orchestration ws-lifecycle-ontology ws-lifecycle-simplify ws-observatory
 ws-ops-health-truth ws-opus56-brain ws-palantir-road ws-pc-first-placement ws-postgresql-ontology-migration
 ws-reliability-bottlenecks ws-security-hardening ws-skills-agnostic ws-tiered-harness ws-usage-metering ws-verified-ops-facts
 ws-work-consolidation ont-x mem-x learn-linux""".split()
-# Finished Academy papers and what else the owner has not been asked about: in no copy, and named (question 2).
-ASKED = """academy phone edu-lesson-marble edu-item-cache-pgvector edu-lesson-prompts edu-lessons-loop edu-ops-findings-20261216
+# The folders of academy and phone: only the encrypted copy takes them, by the owner's word of 2026-12-31.
+PRIVATE = """academy phone edu-lesson-marble edu-item-cache-pgvector edu-lesson-prompts edu-lessons-loop edu-ops-findings-20261216
 edu-ops-item-audit edu-print-queues edu-skill-pattern-refit edu-skills-eval edu-student-db-arch edu-studyreport-create
 edu-counsel-app-link phone-backend-arch ws-edu-decision-evidence ws-edu-host-ontology ws-edu-math-theory-corpus""".split()
 
@@ -57,20 +58,25 @@ class ProgramsTest(unittest.TestCase):
         for path in (f"{WORK}/host", f"{WORK}/lead", f"{WORK}/studio", f"{ARCHIVE}/host-one-order", f"{ARCHIVE}/content-report-visuals", f"{ARCHIVE}/x"):
             with self.subTest(path=path): self.assertTrue(self.takes(path))
         for path in (f"{WORK}/learning", f"{ARCHIVE}/learning-first-unit", f"{WORK}/foreign", f"{ARCHIVE}/ws-edu-new", f"{ARCHIVE}/bundles",
-                     f"{ARCHIVE}/real", f"{WORK}/edu-lessons", *(f"{r}/{n}" for r in (WORK, ARCHIVE) for n in ASKED)):
+                     f"{ARCHIVE}/real", f"{WORK}/edu-lessons", *(f"{r}/{n}" for r in (WORK, ARCHIVE) for n in PRIVATE)):
             with self.subTest(path=path): self.assertFalse(self.takes(path))
         # A bundle passes no filter for pupils' names: the commits of a program that holds pupils' data go into the private copy
         self.assertEqual({r for p in self.programs for r in p.repositories if self.live.allowed_repo(r)},
                          {"lifecycle-platform", "lifecycle-corpus", "kcpalantir-dashboard"})
 
     # spec: specs/ap/archive.md#R66
-    def test_what_waits_for_the_owner_is_named_as_left_out(self) -> None:
+    def test_the_folders_of_academy_and_phone_are_in_a_set(self) -> None:
         copy_sets, left_out = self.private.load_config(str(self.private.DEFAULT_CONFIG))
-        for name in ASKED:
-            with self.subTest(name=name): self.assertIn("the owner has not been asked", left_out[f"{WORK}/{name}"])
-        self.private.add_program_sets(copy_sets, left_out, self.programs, "/absent")
-        self.assertEqual(copy_sets["learning"], ([f"{WORK}/learning"], []))
-        self.assertEqual(set(copy_sets), {"edu-lessons", "small", "bundles-open", "studio-commits", "learning"})
+        with mock.patch("os.path.lexists", return_value=True):
+            self.private.add_program_sets(copy_sets, left_out, self.programs, "/absent")
+        for name, homes in (("learning", ["learning"]), ("academy", ["academy"]), ("phone", ["phone", "phone-backend-arch"])):
+            self.assertEqual(copy_sets[name], ([f"{WORK}/{h}" for h in homes], []))
+        copied = {t for trees, _ in copy_sets.values() for t in trees}
+        for name in PRIVATE:
+            with self.subTest(name=name):
+                self.assertTrue(copied & {f"{WORK}/{name}", f"{ARCHIVE}/{name}"})
+                self.assertFalse(left_out.keys() & {f"{WORK}/{name}", f"{ARCHIVE}/{name}"})
+        self.assertEqual([p for p, why in left_out.items() if "waits for the owner" in why], [])
 
     def test_a_table_that_cannot_be_used_is_refused_by_code(self) -> None:
         good = {"name": "a", "directory": "/w/a", "also": [], "intent": "a", "repositories": [], "data": "none", "copy": "open"}
@@ -97,6 +103,7 @@ class ProgramsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "private.json")
             self.assertEqual(closed("/a/bundles", "/a/bundles/open"), {"/a/bundles", "/a/bundles/open", "/v/d"})
+            self.assertEqual(closed("/w/t/x", "/w/t"), {"/w/t/x", "/w/t", "/v/d"})  # inside a tree that is copied whole
             for bad in (("/w/host/x",), ("/a/ws-old/x",), ("/w",), ("/w/bundles", "/w/host/x"), ("/w/bundles", "/v/t", "/w/host/x.db")):
                 with self.subTest(bad=bad), self.assertRaises(self.table.ProgramsError) as cm: closed(*bad)
                 self.assertEqual(str(cm.exception), "private_path_not_direct")
