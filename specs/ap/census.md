@@ -11,7 +11,7 @@ It reads only: it deletes, moves, sends and opens nothing, and it names no file 
   `AP_SHELF_ROOT` prefixes every path, as in `scripts/ap-shelf` (`_prefixed`), and `AP_CENSUS_NOW` overrides the current UTC epoch seconds for tests.
 - R2: Ownership of direct children.
   Question 1 checks the direct children of `/`, `/root`, `/opt`, `/etc/systemd/system`, `/var/lib`, `/var/lib/agent-platform`, `/var/backups`, `/root/workspace`, and each directory directly in `/root/workspace` except `work`.
-  A name is owned when (a) a row of `host/programs.json` has it, or a path below or above it other than one of the listed parents themselves, as `directory`, in `also` or as `at` of a place;
+  A name is owned when (a) a row of `host/programs.json` has it, or a path below or above it other than one of the listed parents themselves, as `directory`, in `also` or as `at` of a place, or it is the checkout `/root/workspace/platforms/<repository>` of one of its `repositories` (`platforms` itself is then above one, and what lies in it is still asked name by name);
   (b) it is a unit (`.timer`, `.service`, `.path`, `.slice`, `.socket`, also as an instance of a template `name@`), or a `.d` drop-in directory of one, that a file in `deploy/` of this checkout names or carries;
   (c) `dpkg -S` knows the path when queried in batches rather than once per name;
   (d) it is a directory, no symlink, directly in `/root/workspace/archive` whose name `outcome_of` in `scripts/ap_programs.py` matches to a row of `host/programs.json` (`<program>` or `<program>-<outcome>`).

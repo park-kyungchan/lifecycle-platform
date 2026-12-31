@@ -100,7 +100,7 @@ class ProgramsTest(unittest.TestCase):
         self.assertEqual({p.name: p.places for p in self.programs if p.data != "none"}, {
             "studio": ("/var/lib/studio",),
             "academy": ("/var/lib/ontology-platform/academy", "/var/lib/gang-a", "/var/lib/academy-read", "/var/lib/academy-gated-writes",
-                        "/root/workspace/private/academy-records"),
+                        "/root/workspace/private/academy-records", "/root/workspace/private/lms-page-source", "/root/workspace/private/textbook-structure"),
             "phone": ("/var/lib/phoneagent", "/var/lib/phoneworker", "/var/lib/line-gateway"),
             "learning": ("/var/lib/learn-backend-arch", "/var/lib/learn-tutor")})
         for path, name in ((f"{WORK}/studio", "studio"), (f"{WORK}/studio-music-art/x", "studio"), ("/var/lib/studio/files/x", "studio"), (f"{ARCHIVE}/studio-x/y", "studio"),
@@ -131,9 +131,7 @@ class ProgramsTest(unittest.TestCase):
         sets = config["copy"]
         self.assertTrue(all(os.path.basename(t).startswith(("edu-", "ws-edu-", "acad-")) for n in ("academy-tasks", "academy-papers") for t in sets[n]["trees"]))
         self.assertEqual(homeless, {*sets["academy-tasks"]["trees"], *sets["academy-papers"]["trees"], f"{ARCHIVE}/bundles/open", f"{ARCHIVE}/bundles/asks",
-                                    "/root/workspace/tools/line-gateway/.git",
-                                    "/root/workspace/private/textbook-structure",
-                                    "/root/workspace/private/lms-page-source"})
+                                    "/root/workspace/tools/line-gateway/.git"})
 
     def test_a_table_that_cannot_be_used_is_refused_by_code(self) -> None:
         good = {"name": "a", "directory": "/w/a", "also": [], "intent": "a", "repositories": [], "data": "none", "copy": "open"}
