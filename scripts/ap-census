@@ -23,7 +23,7 @@ def _prefixed(p): return os.path.join(os.path.abspath(os.environ["AP_SHELF_ROOT"
 
 
 def below(path, top): return top == "/" or path == top or path.startswith(top + "/")
-def printable(path): return "".join(c if 32 <= ord(c) <= 126 else "?" for c in path)
+def printable(path): return path.encode("unicode_escape").decode("ascii")  # one line of ASCII, and no two names become one
 def clean_path(path, priv):
     """A path as it may be written: cut at what is private, and before a name such as -root-workspace-work-x, which spells a working directory."""
     path = next((r for r in priv if below(path, r)), path)
@@ -144,8 +144,8 @@ def walk_stock(now, live_set, log_places, watch, priv, unread, parents=FIXED_PAR
     root_phys = _prefixed("/")
     # a frame: path, name, entries, old files today and 7 days ago, bytes, what rises below, inside something private, its own sum is wanted
     try: root_dev, stack = os.lstat(root_phys).st_dev, [[root_phys, "/", os.scandir(root_phys), 0, 0, 0, [], False, False]]
-    except OSError: unread.append("/"); return [], {}, {}
-    b0, b7, priv_set, risers, log_stats, watched = now - 3 * DAY, now - 10 * DAY, set(priv), [], {}, {}
+    except OSError: unread.append("/"); return [], {}, {}, set()
+    b0, b7, priv_set, risers, log_stats, watched, shared = now - 3 * DAY, now - 10 * DAY, set(priv), [], {}, {}, set()
     while stack:
         fr = stack[-1]
         try: entry = next(fr[2])
@@ -157,6 +157,7 @@ def walk_stock(now, live_set, log_places, watch, priv, unread, parents=FIXED_PAR
             first = inside and not stack[-1][7] and not os.path.basename(log).startswith("-")  # the outermost of what is written as one path
             if first or wanted or not inside and shown in watch:  # several directories may be written as one path: their sum is its count
                 watched[shown] = tuple(a + b for a, b in zip(watched.get(shown, (0, 0, 0)), (o0, o0 - o7, sz)))
+                if first or wanted: shared.add(shown)
             rise = o0 - o7
             fold = log not in parents and sum(new for new, _ in sub) >= DATED  # one new folder a day: the folder above is the stock
             emit = [r for new, rows in sub for r in rows if not (new and fold)]
@@ -184,7 +185,7 @@ def walk_stock(now, live_set, log_places, watch, priv, unread, parents=FIXED_PAR
             age = max(st.st_mtime, st.st_ctime)
             if age < b0: fr[3] += 1; fr[4] += (age < b7)
             fr[5] += st.st_size
-    return risers, log_stats, watched
+    return risers, log_stats, watched, shared
 
 
 def load_old(path):
@@ -220,7 +221,7 @@ def survey(old_kind, before, now, unread):
                  for p in unowned if p not in fd_set]
     live_set = {at for at, (pl, _) in places.items() if pl["ends"] == "live"}
     log_places = {at: pl for at, (pl, _) in places.items() if pl["ends"] == "log"}
-    risers, log_stats, watched = walk_stock(now, live_set, log_places, set(prev_rises), priv, unread, frozenset(parents))
+    risers, log_stats, watched, shared = walk_stock(now, live_set, log_places, set(prev_rises), priv, unread, frozenset(parents))
     for at, pl in sorted(log_places.items()):
         old0, size = log_stats.get(at, (0, 0))
         if size > pl["limit_mb"] * MB:
@@ -228,8 +229,7 @@ def survey(old_kind, before, now, unread):
     rising = {}
     for path, old0, rise, size in risers:
         cp = clean_path(path, priv)
-        # what was cut counts whole; names that differ only in what is written as ? count together
-        rising[cp] = watched[cp] if cp != printable(path) else tuple(a + b for a, b in zip(rising.get(cp, (0, 0, 0)), (old0, rise, size)))
+        rising[cp] = watched[cp] if cp in shared else (old0, rise, size)  # what several directories are written as has one count: their sum
     peaks = {}
     for cp in sorted(set(rising) | set(prev_rises)):
         if any(below(cp, x) for x in live_set | log_places.keys()): continue
@@ -237,7 +237,7 @@ def survey(old_kind, before, now, unread):
         peak = max(prev_peaks.get(cp, prev_rises[cp].get("files") or 0) if cp in prev_rises else 0, old0)
         if cp not in rising and old0 <= 0.8 * peak: continue
         peaks[cp] = peak; prog, ends = match_owner(cp, claims, places)
-        why = (f"old files rose by {rise} beside what is named below it" if cp in rising else f"still high ({old0} of peak {peak} old files)") + (f"; end ({ends}) removed too little" if ends else "")
+        why = (f"old files rose by {rise}" + ("" if cp in shared else " beside what is named below it") if cp in rising else f"still high ({old0} of peak {peak} old files)") + (f"; end ({ends}) removed too little" if ends else "")
         rows.append(row("rises", cp, prog, ends, old0, rise, round(size / MB, 2), prev_rises[cp].get("since", today) if cp in prev_rises else today, why))
     if unread and old_kind == "ok":  # a day on which something could not be read takes nothing off: not seen is not gone
         seen = {(r["kind"], r["path"]) for r in rows}
@@ -272,12 +272,12 @@ def main(argv=None):
     try:
         old_kind, before = load_old(path); unread = []
         if old_kind == "corrupt":
-            try:
-                if args.act: os.replace(path, path + ".unread")
-                unread.append("census.json: unreadable, kept as census.json.unread" if args.act else "census.json: unreadable")
-            except OSError: unread.append("census.json: unreadable (could not move to census.json.unread)")
+            unread.append("census.json: unreadable, kept as census.json.unread" if args.act else "census.json: unreadable")
         found = survey(old_kind, before, now, unread)
         if args.act:
+            if old_kind == "corrupt":  # only now that there is something to stand in its place: without a file the next pass would be a first day
+                if os.path.lexists(path + ".unread"): os.unlink(path + ".unread")
+                os.link(path, path + ".unread", follow_symlinks=False)
             write_atomic(path, found)
             counts = {k: sum(r["kind"] == k for r in found["rows"]) for k in ("first_day", "new", "rises", "over_limit")}
             print(json.dumps(found, indent=1) if args.json else json.dumps(counts | {"unread": found["unread"]}))

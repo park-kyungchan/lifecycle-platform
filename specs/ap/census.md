@@ -1,7 +1,7 @@
 # Census: what nobody owns and what only grows
 
 Purpose: `scripts/ap-census` walks the server once a day, subtracts what a program, `deploy/` or `dpkg` owns, and names every stock of old files that only rises.
-It reads only: it deletes, moves, sends and opens nothing, and it never prints the name of a file.
+It reads only: it deletes, moves, sends and opens nothing, and it names no file below the directories of R2.
 
 ## Requirements
 
@@ -41,11 +41,11 @@ It reads only: it deletes, moves, sends and opens nothing, and it never prints t
   its finished work `archive/<program>` and `archive/<program>-*`, written as `archive/<program>`;
   a path that `host/private-copy.json` copies, below `/var/lib` the first directory of it;
   and a name that begins with `-`, as session records spell a working directory, with all below it.
-  Directories that are so written as one path are counted together: `files`, `rise`, `mb` and the highest count of its row are their sums.
+  Directories that are so written as one path are counted together and once: `files`, `rise`, `mb` and the highest count of its row are the sums over all that lies in them, also when the directory of that path rises itself.
   When either table cannot be read nothing is written.
-  Any character outside printable ASCII is replaced with `?`.
-  A directory that cannot be listed goes to `unread` (after the same cut and replacement) without ending the walk; a directory that vanishes during the walk is no fault.
-  `pass` exits `1` when `unread` is non-empty or when an existing `census.json` cannot be read as a valid census file; in the second case the old file is kept as `census.json.unread` and `unread` says so without making a new first day silently.
+  Any character outside printable ASCII, and a backslash, is written as its Python escape (`unicode_escape`), so no two names are written as one.
+  A directory that cannot be listed goes to `unread` (after the same cut and escape) without ending the walk; a directory that vanishes during the walk is no fault.
+  `pass` exits `1` when `unread` is non-empty or when an existing `census.json` cannot be read as a valid census file; in the second case the old file is kept as `census.json.unread`, once the new one is ready and not before, and `unread` says so without making a new first day silently.
 - R8: Scheduled run.
   `deploy/ap-place.service` runs `scripts/ap-census pass` before `ap-place` as `ExecStartPre=-`, for 900 seconds at most: a pass that fails or hangs does not keep `ap-place` from running, and no stop limit of the unit changes.
   A pass that failed shows in `unread` of its file, or in an `at` that is more than a day old.

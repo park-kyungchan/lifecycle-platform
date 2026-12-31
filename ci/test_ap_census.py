@@ -353,7 +353,7 @@ exit 1
         rises = [x for x in d["rows"] if x["kind"] == "rises"]
         self.assertEqual([x["path"] for x in rises], ["/root/workspace/work/academy"])
         self.assertEqual(rises[0]["program"], "academy")
-        self.assertIn("/opt/??dir", d["first_day"])
+        self.assertIn("/opt/\\ud55c\\uae00dir", d["first_day"])
 
     # Case 11
     # spec: specs/ap/census.md#R7
@@ -406,12 +406,38 @@ exit 1
         shutil.rmtree(self.root / "var/lib/x/a")
         self.assertNotIn(("rises", "/var/lib/x/a"), a_pass(11)[1])
 
+    # spec: specs/ap/census.md#R6
+    # spec: specs/ap/census.md#R7
+    def test_a_shared_path_that_also_rises_itself_is_counted_once(self):
+        for at, n in (("root/.claude/projects/-root-a", 350), ("root/.claude/projects/-root-b", 200), ("root/.claude/projects/-root-c", 200),
+                      ("root/workspace/archive/academy", 350), ("root/workspace/archive/academy-x", 100)): make_files(self.root / at, n, self.now - 5 * DAY)
+        want = {"/root/.claude/projects": (750, 750), "/root/workspace/archive/academy": (450, 450)}
+        rises = lambda: {x["path"]: (x["files"], x["rise"]) for x in self.read_census()["rows"] if x["kind"] == "rises"}
+        self.assertEqual(self.run_it("pass").returncode, 0)
+        self.assertEqual((rises(), self.read_census()["peaks"]), (want, {k: v[0] for k, v in want.items()}))
+        self.assertEqual(self.run_it("pass", now=self.now + 8 * DAY).returncode, 0)
+        self.assertEqual(rises(), {k: (v[0], 0) for k, v in want.items()})
+
+    # spec: specs/ap/census.md#R7
+    def test_a_corrupt_file_stays_until_a_pass_ends(self):
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "census.json").write_text("{not valid json", encoding="utf-8")
+        table = self.root / PROGRAMS_REL
+        good = table.read_text(encoding="utf-8"); table.write_text("{", encoding="utf-8")
+        self.assertNotEqual(self.run_it("pass").returncode, 0)
+        self.assertEqual((self.state / "census.json").read_text(encoding="utf-8"), "{not valid json")
+        table.write_text(good, encoding="utf-8"); (self.root / "opt/later").mkdir()
+        self.assertEqual(self.run_it("pass").returncode, 1)
+        d = self.read_census()
+        self.assertEqual((d["first_day"], (self.state / "census.json.unread").read_text(encoding="utf-8")), ([], "{not valid json"))
+        self.assertIn("/opt/later", {x["path"] for x in d["rows"] if x["kind"] == "new"})
+
     # spec: specs/ap/census.md#R7
     def test_a_name_that_is_not_ascii_rises_like_any_other(self):
         for n in ("한글", "영어"): make_files(self.root / "opt" / n, 350, self.now - 5 * DAY)
         make_files(self.root / "opt/책장/plain", 350, self.now - 5 * DAY)
         self.assertEqual(self.run_it("pass").returncode, 0)
-        self.assertEqual({x["path"]: x["files"] for x in self.read_census()["rows"] if x["kind"] == "rises"}, {"/opt/??": 700, "/opt/??/plain": 350})
+        self.assertEqual({x["path"]: x["files"] for x in self.read_census()["rows"] if x["kind"] == "rises"}, {"/opt/\\ud55c\\uae00": 350, "/opt/\\uc601\\uc5b4": 350, "/opt/\\ucc45\\uc7a5/plain": 350})
 
     # Case 12
     # spec: specs/ap/census.md#R7

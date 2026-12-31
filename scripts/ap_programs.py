@@ -3,7 +3,7 @@
 
 Shared by scripts/ap-live-copy (rows with copy "open") and scripts/ap-private-copy (rows with copy "private").
 A row holds name, directory (its home), also (further homes), intent (its key in the store), repositories, data
-(whose data it holds: pupils, owner or none) and copy. Every home has one row; a finished outcome lies in the archive
+(whose data it holds: pupils, owner or none), copy and, for scripts/ap-census alone, places. Every home has one row; a finished outcome lies in the archive
 as <program>-<outcome> and stays with its program. Raises ProgramsError with a code and never a path or a row.
 """
 from __future__ import annotations
