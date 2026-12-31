@@ -27,8 +27,9 @@ It reads only: it deletes, moves, sends and opens nothing, and it names no file 
   Of rising directories it names the deepest, each as a row of its own; a directory above them is named too when at least 300 of its rise lie beside what is named below it, and `rise` then counts only those.
   Four or more folders directly below one directory that held no old file 7 days ago are its dated folders: the directory is named and they are not, unless it is one of the listed parents of R2.
 - R5: Program `places` and `ends` rules.
-  `host/programs.json` holds `places` on the `host` row, each with `at` and `ends` (`live`, `log`, `owner`, or `<program>, <n> days`), and for `log` also `reason` (text) and `limit_mb` (number).
-  Validation refuses a row without `at` or `ends`, a `log` row without `reason` and `limit_mb`, two rows with the same `at`, and an `at` that is not absolute.
+  Any row of `host/programs.json` may hold `places`: the directories outside the homes of that program which hold its data, for the `host` row those of the platform, each with `at` and `ends` (`live`, `log`, `owner`, or `<program>, <n> days`), and for `log` also `reason` (text) and `limit_mb` (number).
+  Validation refuses a row without `at` or `ends`, a `log` row without `reason` and `limit_mb`, the same `at` twice, in one row of the table or in two, and an `at` that is not absolute.
+  A `live` place is not walked, so nothing below it is named; nor is anything below a place of a program whose `data` is `pupils` or `owner` (R7).
   A `log` place is excluded from rising counts and is named only as `over_limit` when its size exceeds `limit_mb` (1048576 bytes per MB), with `why` saying so.
   A place with another `ends` is still named when it rises, with `why` stating that this end removed too little.
 - R6: Retention of rising rows.

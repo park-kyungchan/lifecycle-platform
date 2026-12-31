@@ -78,14 +78,56 @@ class ProgramsTest(unittest.TestCase):
                 self.assertFalse(left_out.keys() & {f"{WORK}/{name}", f"{ARCHIVE}/{name}"})
         self.assertEqual([p for p, why in left_out.items() if "waits for the owner" in why], [])
 
+    # spec: specs/ap/archive.md#R67
+    def test_a_path_belongs_to_the_program_with_the_deepest_home_or_place(self) -> None:
+        self.assertEqual({p.name: p.places for p in self.programs if p.data != "none"}, {
+            "studio": ("/var/lib/studio",),
+            "academy": ("/var/lib/ontology-platform/academy", "/var/lib/gang-a", "/var/lib/academy-read", "/var/lib/academy-gated-writes",
+                        "/root/workspace/private/academy-records"),
+            "phone": ("/var/lib/phoneagent", "/var/lib/phoneworker", "/var/lib/line-gateway"),
+            "learning": ("/var/lib/learn-backend-arch", "/var/lib/learn-tutor")})
+        for path, name in ((f"{WORK}/studio", "studio"), (f"{WORK}/studio-music-art/x", "studio"), ("/var/lib/studio/files/x", "studio"), (f"{ARCHIVE}/studio-x/y", "studio"),
+                           ("/var/lib/gang-a/service", "academy"), (f"{WORK}/edu-lessons/a.md", "academy"), ("/var/lib/agent-platform/pg/data", "host"),
+                           (f"{WORK}/studio-other", None), ("/var/lib/studio-old", None), ("/tmp/x", None), (ARCHIVE, None)):
+            with self.subTest(path=path): self.assertEqual(getattr(self.table.holder_of(self.programs, path), "name", None), name)
+
+    # spec: specs/ap/archive.md#R67
+    def test_places_and_copy_sets_are_bound_both_ways(self) -> None:
+        config = json.loads(self.private.DEFAULT_CONFIG.read_text(encoding="utf-8"))
+
+        def bare_places(cfg: dict) -> list[str]:
+            """The places with pupils' or the owner's data that no set takes whole and left_out does not name."""
+            named = [*cfg["left_out"], *(t for s in cfg["copy"].values() for t in s["trees"])]
+            return [at for p in self.programs if p.data != "none" for at in p.places if not any(at == n or at.startswith(n + "/") for n in named)]
+
+        self.assertEqual(bare_places(config), [])
+        for at in (at for p in self.programs if p.data != "none" for at in p.places):  # taken out of its set or of left_out, each is found
+            cut = {"copy": {n: {"trees": [t for t in s["trees"] if t != at]} for n, s in config["copy"].items()},
+                   "left_out": {k: v for k, v in config["left_out"].items() if k != at}}
+            with self.subTest(at=at): self.assertEqual(bare_places(cut), [at])
+
+        checkouts = [f"/root/workspace/platforms/{r}/" for p in self.programs for r in p.repositories]
+        homeless = {path for s in config["copy"].values() for path in s["trees"] + s["databases"]
+                    if path.startswith("/") and self.table.holder_of(self.programs, path) is None and not path.startswith(tuple(checkouts))}
+        # Copied, and of no program yet: the older task directories of the Academy, until they move into its archive, the bundles
+        # of commits of several repositories, and the history of the gateway's own checkout. One more is a change of this test.
+        sets = config["copy"]
+        self.assertTrue(all(os.path.basename(t).startswith(("edu-", "ws-edu-", "acad-")) for n in ("academy-tasks", "academy-papers") for t in sets[n]["trees"]))
+        self.assertEqual(homeless, {*sets["academy-tasks"]["trees"], *sets["academy-papers"]["trees"], f"{ARCHIVE}/bundles/open", f"{ARCHIVE}/bundles/asks",
+                                    "/root/workspace/tools/line-gateway/.git"})
+
     def test_a_table_that_cannot_be_used_is_refused_by_code(self) -> None:
         good = {"name": "a", "directory": "/w/a", "also": [], "intent": "a", "repositories": [], "data": "none", "copy": "open"}
         cases = [("programs_unreadable", "{"), ("programs_invalid", "[]"), ("programs_invalid", json.dumps(good))]
         cases += [("programs_invalid", json.dumps([{**good, **bad}])) for bad in (
             {"copy": "none"}, {"data": "x"}, {"name": "a-b"}, {"directory": "w/a"}, {"directory": "/w/a/"}, {"directory": "/w/../a"},
+            {"places": ["/v"]}, {"places": [{"at": "/v"}]}, {"places": [{"at": "v", "ends": "live"}]}, {"places": [{"at": "/v/", "ends": "live"}]}, {"places": [{"at": "/v", "ends": ""}]},
             {"also": "/w/b"}, {"also": [1]}, {"intent": ""}, {"more": 1}, {"places": "x"})]
         cases += [("programs_named_twice", json.dumps([good, other])) for other in (good, {**good, "name": "b"}, {**good, "directory": "/w/b"})]
         cases += [("programs_named_twice", json.dumps([{**good, "also": ["/w/a"]}]))]
+        place = {"places": [{"at": "/v", "ends": "live"}]}
+        cases += [("programs_named_twice", json.dumps(rows)) for rows in (
+            [{**good, **place}, {**good, **place, "name": "b", "directory": "/w/b"}], [{**good, "places": place["places"] * 2}], [{**good, "places": [{"at": "/w/a", "ends": "live"}]}])]
         with tempfile.TemporaryDirectory() as tmp:
             for code, text in cases:
                 with self.subTest(text=text):
