@@ -93,6 +93,12 @@
       ],
       "databases": []
     },
+    "academy-records": {
+      "trees": [
+        "/root/workspace/private/academy-records"
+      ],
+      "databases": []
+    },
     "lesson-marble": {
       "trees": [
         "/root/workspace/work/edu-lesson-marble"
