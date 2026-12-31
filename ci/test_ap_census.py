@@ -202,13 +202,15 @@ exit 1
         for rel in ("host-x", "academy-y", "learning", "hostile-thing", "foo-bar"):
             (archive / rel).mkdir(parents=True)
         (archive / "moves.tsv").write_text("", encoding="utf-8")
+        (archive / "host-notes.txt").write_text("", encoding="utf-8")
+        (archive / "host-link").symlink_to(archive / "host-x")
         (self.root / "opt/host-x").mkdir(parents=True)
         make_files(archive / "host-x", 400, self.now - 5 * DAY)
         r1 = self.run_it("pass", now=self.now)
         self.assertEqual(r1.returncode, 0, r1.stderr)
         d1 = self.read_census()
         owned = ["/root/workspace/archive/host-x", "/root/workspace/archive/academy-y", "/root/workspace/archive/academy", "/root/workspace/archive/learning"]
-        unowned = ["/root/workspace/archive/hostile-thing", "/root/workspace/archive/foo-bar", "/root/workspace/archive/moves.tsv", "/opt/host-x"]
+        unowned = ["/root/workspace/archive/hostile-thing", "/root/workspace/archive/foo-bar", "/root/workspace/archive/moves.tsv", "/root/workspace/archive/host-notes.txt", "/root/workspace/archive/host-link", "/opt/host-x"]
         for p in owned:
             self.assertNotIn(p, d1["first_day"])
         for p in unowned:

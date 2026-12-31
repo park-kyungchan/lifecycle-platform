@@ -14,7 +14,7 @@ It reads only: it deletes, moves, sends and opens nothing, and it names no file 
   A name is owned when (a) a row of `host/programs.json` has it, or a path below or above it other than one of the listed parents themselves, as `directory`, in `also` or as `at` of a place;
   (b) it is a unit (`.timer`, `.service`, `.path`, `.slice`, `.socket`, also as an instance of a template `name@`), or a `.d` drop-in directory of one, that a file in `deploy/` of this checkout names or carries;
   (c) `dpkg -S` knows the path when queried in batches rather than once per name;
-  (d) it is a direct child of `/root/workspace/archive` whose name `outcome_of` in `scripts/ap_programs.py` matches to a row of `host/programs.json` (`<program>` or `<program>-<outcome>`).
+  (d) it is a directory, no symlink, directly in `/root/workspace/archive` whose name `outcome_of` in `scripts/ap_programs.py` matches to a row of `host/programs.json` (`<program>` or `<program>-<outcome>`).
 - R3: First day and new names.
   On the first valid pass every unowned name is recorded in `first_day` (path only) and counted in one `first_day` row instead of listed individually.
   On later passes an unowned name that is not in `first_day` becomes a `new` row preserving the day it was first seen (`since`), until it is owned or gone.

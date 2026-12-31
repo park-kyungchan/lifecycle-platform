@@ -144,6 +144,9 @@ def dpkg_owned(paths, unread):
     return owned
 
 
+def _is_real_dir(p): return os.path.isdir(_prefixed(p)) and not os.path.islink(_prefixed(p))
+
+
 def collect_unowned(parents, claims, units, unread, priv, programs=()):
     pset, claim_paths, cands = set(parents), [c for c, _ in claims], []
     for parent in parents:
@@ -154,7 +157,7 @@ def collect_unowned(parents, claims, units, unread, priv, programs=()):
         for name in names:
             p = "/" + name if parent == "/" else parent + "/" + name
             if (not unit_owned(p, units)
-                    and not (parent == ARCHIVE and ap_programs.outcome_of(programs, name) is not None)
+                    and not (parent == ARCHIVE and ap_programs.outcome_of(programs, name) is not None and _is_real_dir(p))
                     and not any(c == p or (c not in pset and (below(c, p) or below(p, c))) for c in claim_paths)):
                 cands.append(p)
     by_dpkg = dpkg_owned(cands, unread)
