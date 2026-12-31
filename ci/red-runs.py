@@ -45,21 +45,33 @@ def gh(path, raw=False):
     return p.stdout.decode("utf-8", "replace") if raw else json.loads(p.stdout)
 
 
-def first_result(repo, run):
-    """The class of the first run of a head; "green", or None when it was cancelled or skipped."""
+ORDER = ("uncompiled", "test", "list", "form", "not_started", "other", "flaky", "green")
+DECIDED = ("success", "failure", "timed_out", "startup_failure")
+
+
+def workflow_key(run):
+    wid = run.get("workflow_id")
+    return wid if wid is not None else run.get("path") or run.get("name")
+
+
+def first_result(repo, group):
+    """The class of the earliest finished first run of one workflow on one head; "green", or None."""
     base = f"repos/{OWNER}/{repo}/actions"
-    first = run if run["run_attempt"] == 1 else gh(f"{base}/runs/{run['id']}/attempts/1")
-    if first["conclusion"] == "success":
-        return "green"
-    if first["conclusion"] not in ("failure", "timed_out", "startup_failure"):
-        return None
-    if run["conclusion"] == "success":
-        return "flaky"
-    jobs = [j for j in gh(f"{base}/runs/{run['id']}/attempts/1/jobs?per_page=100")["jobs"]
-            if j["conclusion"] in ("failure", "timed_out")]
-    begun = [j for j in jobs if j["steps"]]
-    # The last job only collects the others' results; its log names no cause.
-    return classify("\n".join(gh(f"{base}/jobs/{j['id']}/logs", raw=True) for j in begun)) if begun else "not_started"
+    ordered = sorted(group, key=lambda r: (r.get("created_at", ""), r["id"]))
+    for idx, run in enumerate(ordered):
+        first = run if run["run_attempt"] == 1 else gh(f"{base}/runs/{run['id']}/attempts/1")
+        if first["conclusion"] == "success":
+            return "green"
+        if first["conclusion"] not in DECIDED:
+            continue
+        if any(r["conclusion"] == "success" for r in ordered[idx:]):
+            return "flaky"
+        jobs = [j for j in gh(f"{base}/runs/{run['id']}/attempts/1/jobs?per_page=100")["jobs"]
+                if j["conclusion"] in ("failure", "timed_out")]
+        begun = [j for j in jobs if j["steps"]]
+        # The last job only collects the others' results; its log names no cause.
+        return classify("\n".join(gh(f"{base}/jobs/{j['id']}/logs", raw=True) for j in begun)) if begun else "not_started"
+    return None
 
 
 def main():
@@ -76,8 +88,16 @@ def main():
             if not got["workflow_runs"] or len(runs) >= got["total_count"]:
                 break
             page += 1
+        groups = collections.defaultdict(list)
+        for run in runs:
+            groups[workflow_key(run), run["head_sha"]].append(run)
+        by_head = collections.defaultdict(list)
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
-            seen = collections.Counter(filter(None, pool.map(lambda r: first_result(repo, r), runs)))
+            items = list(groups.items())
+            for ((_, head_sha), _), result in zip(items, pool.map(lambda item: first_result(repo, item[1]), items)):
+                if result is not None:
+                    by_head[head_sha].append(result)
+        seen = collections.Counter(min(results, key=ORDER.index) for results in by_head.values())
         green, red = seen.pop("green", 0), sum(seen.values())
         share = f"{100 * red / (green + red):.0f} %" if green + red else "-"
         # GitHub hands out at most 1,000 runs of a search.

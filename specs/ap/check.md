@@ -142,7 +142,8 @@ Purpose: the cargo builds and tests of an implementer, a fixer and a verifier le
   Tests: `ci/test_stage_build_gate.py`.
 - R54: The mode `./check quick`, for the author of a change before each push, on this host too: no cargo, no test suite, about 15 seconds.
   It first wraps the changed lines of the specifications (`ci/check-spec-trace.py --wrap`), then runs the static checks of the Python list and the tests that hold a list whole, up to four at once; each of these steps is one of `./check python` too, so the hosted check judges all of them again.
-  When every step passed and the working tree is the index, it appends the tree id of the index to the file `quick-ok` in the common Git directory.
+  When every step passed, the working tree is the index with no untracked, unignored files (which are named otherwise), and the index tree id taken after the wrap is unchanged at the end, it appends that tree id to the file `quick-ok` in the common Git directory.
+  A failed step list stops the mode with a non-zero exit and writes no note.
   When the change holds Rust or a Python test it names the command of R55, and for a change of `ontology/work.schema.json` the check of the pull request's text (`specs/ap/ci.md` R16).
   The host's `pre-push` hook (`host/README.md`, Git configuration) reads that file after its guard: it refuses `quick_check_missing` for a branch whose own `check` has this mode and whose tree is not in the file.
   It lets through what `origin/main` holds already, a push of a stage, what it cannot read, and with `AP_NO_QUICK=1` a head that is red on purpose.
@@ -152,7 +153,7 @@ Purpose: the cargo builds and tests of an implementer, a fixer and a verifier le
   With Rust in `engine/` it runs clippy over that workspace.
   It runs each changed `ci/test_*.py` and `tests/test_*.py`, but names those that need the engine or a database and leaves them to the hosted check.
   A compile error ends it before any test, so it is one message.
-  The change is the diff against the merge base with `origin/main`, with untracked files; without that branch it ends with `no_base@check`.
+  The change is the diff against the merge base with `origin/main`, with untracked files; without that branch it ends with `no_base@check`, and a failing `git diff` or `git ls-files` stops the mode with a non-zero exit.
 
 ## Interface
 

@@ -99,6 +99,42 @@ class CheckQuickTest(unittest.TestCase):
         self.check("quick")
         self.assertEqual(self.noted(), [self.git("rev-parse", "HEAD^{tree}")])
 
+    # spec: specs/ap/check.md#R54
+    def test_quick_notes_no_tree_with_untracked_files_and_names_them(self):
+        self.put({"crates/ap/tests/foo.rs": "// untracked\n", "docs/note.md": "untracked\n"})
+        code, out, steps = self.check("quick")
+        self.assertEqual((code, out.splitlines()[-1]), (0, "check: ok (quick)"), out)
+        self.assertEqual({s.split()[0] for s in steps}, {*STATIC, *LISTS})
+        self.assertEqual(self.noted(), [], out)
+        self.assertIn("crates/ap/tests/foo.rs", out)
+        self.assertIn("docs/note.md", out)
+
+    # spec: specs/ap/check.md#R54
+    def test_quick_notes_no_tree_when_a_file_is_staged_during_the_run(self):
+        self.put({
+            "ci/check-host.py": (
+                "import os, subprocess\n"
+                "with open(os.environ['STEP_LOG'], 'a') as log:\n"
+                "    log.write('check-host\\n')\n"
+                "open('crates/ap/src/run.rs', 'w').write('// staged mid-run\\n')\n"
+                "subprocess.run(['git', 'add', 'crates/ap/src/run.rs'], check=True)\n"
+            ),
+        })
+        self.commit()
+        code, out, _ = self.check("quick")
+        self.assertEqual((code, self.noted()), (0, []), out)
+        self.assertIn("index changed", out)
+
+    # spec: specs/ap/check.md#R54
+    def test_quick_exits_nonzero_and_notes_nothing_when_step_list_fails(self):
+        (self.repo / "ci" / "test_ap_academy_move.py").unlink()
+        self.commit()
+        code, out, _ = self.check("quick")
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual(self.noted(), [], out)
+        self.assertIn("split_test_missing@check", out)
+        self.assertNotIn("check: ok (quick)", out)
+
     # spec: specs/ap/check.md#R55
     def test_touched_runs_clippy_before_the_tests_that_the_change_touches(self):
         self.assertEqual(self.check("touched")[::2], (0, []))
@@ -118,6 +154,18 @@ class CheckQuickTest(unittest.TestCase):
         code, out, steps = self.check("touched")
         self.assertEqual((code, steps), (2, []))
         self.assertIn("no_base@check", out)
+
+    # spec: specs/ap/check.md#R55
+    def test_touched_exits_nonzero_when_git_diff_fails(self):
+        real_git = shutil.which("git")
+        fake_dir = self.repo.parent / "git-fail-bin"
+        fake_dir.mkdir()
+        fake_git = fake_dir / "git"
+        fake_git.write_text(f'#!/bin/sh\nfor a in "$@"; do [ "$a" = diff ] && exit 128; done\nexec {real_git} "$@"\n')
+        fake_git.chmod(0o755)
+        code, out, _ = self.check("touched", PATH=f"{fake_dir}:{self.env['PATH']}")
+        self.assertNotEqual(code, 0, out)
+        self.assertNotIn("check: ok (touched)", out)
 
 
 if __name__ == "__main__":

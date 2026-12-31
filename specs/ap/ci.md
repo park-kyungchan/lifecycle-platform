@@ -50,6 +50,7 @@ Design basis (corpus citations):
 - R20: The step `scope` reads `ci/job-inputs.json` from the base commit (`git show "$compare:ci/job-inputs.json"`), never from the checked-out change, so a change cannot take tests from itself through its own list. An absent, unreadable, or invalid base list runs every job (`run_rust=true`, `engine_changed=true`), as before. Verified by `ci/test_ci_lists.py`.
 - R21: The rate of red heads.
   `python3 ci/red-runs.py [--days <n>] [--repo <name>]...` prints for each repository how many pull request heads had a finished first run, how many of these were red, and the red ones by class: `form`, `list`, `uncompiled`, `test`, `flaky` (green later on the same head), `not_started` and `other`.
+  It groups runs by workflow and `head_sha`, takes the earliest finished run as the first, marks a later green run or attempt of the same workflow and head as `flaky`, and combines multiple workflows on one `head_sha` into one head by the class precedence below (before `not_started`, `other`, `flaky` and `green`).
   It reads GitHub alone, writes nothing and decides nothing.
   A head with several findings has the class that would stay after the lighter ones are mended: `uncompiled` before `test`, then `list`, then `form`.
 

@@ -489,8 +489,9 @@ shell_steps() {
 # The steps of `./check quick` (specs/ap/check.md R54): the static checks of the list above, and the tests that hold a
 # list whole; all of them are steps of `./check python` too, so the hosted check loses nothing by a change of this list.
 quick_step_list() {
-  local file name
-  python_step_list | grep -E '(^|\|\| )python3 -I -B ci/(check-[a-z-]+|skips)\.py( |$)'
+  local raw file name
+  raw=$(python_step_list) || return $?
+  grep -E '(^|\|\| )python3 -I -B ci/(check-[a-z-]+|skips)\.py( |$)' <<< "$raw" || return $?
   while read -r file name; do
     printf 'python3 -I -B -m unittest discover -s ci -p %s -k %s\n' "$file" "$name"
   done <<'TESTS'
@@ -501,30 +502,56 @@ test_workflow_hygiene.py test_
 test_observatory_units.py test_
 TESTS
 }
-# Note the tree of the index as green, when the working tree is the index; the push hook reads the note.
+# Note the tree of the index as green, when the working tree is the index, no untracked unignored files stand,
+# and the index tree id has not changed since the wrap; the push hook reads the note.
 quick_record() {
-  local note tree
+  local before=$1 note tree untracked dirty=0
   if ! git diff --quiet; then
-    echo "quick: not noted for the push: stage or commit the changes, then run it again"
+    dirty=1
+  fi
+  if ! untracked=$(git -c core.quotePath=false ls-files --others --exclude-standard); then
+    echo "quick: the note for the push could not be written"
     return 0
   fi
-  { tree=$(git write-tree) && note=$(git rev-parse --path-format=absolute --git-common-dir)/quick-ok \
+  if [ "$dirty" -ne 0 ]; then
+    echo "quick: not noted for the push: stage or commit the changes, then run it again"
+  fi
+  if [ -n "$untracked" ]; then
+    echo "quick: not noted for the push: untracked files stand; stage, commit or ignore them, then run it again:"
+    sed 's/^/  /' <<< "$untracked"
+  fi
+  if [ "$dirty" -ne 0 ] || [ -n "$untracked" ]; then
+    return 0
+  fi
+  if [ -z "$before" ] || ! tree=$(git write-tree 2> /dev/null); then
+    echo "quick: the note for the push could not be written"
+    return 0
+  fi
+  if [ "$tree" != "$before" ]; then
+    echo "quick: not noted for the push: the index changed while the checks ran; run it again"
+    return 0
+  fi
+  { note=$(git rev-parse --path-format=absolute --git-common-dir)/quick-ok \
     && echo "$tree" >> "$note"; } 2> /dev/null || echo "quick: the note for the push could not be written"
 }
 changed_paths() {
   local base
   base=$(git merge-base refs/remotes/origin/main HEAD) || { echo "no_base@check: no refs/remotes/origin/main" >&2; return 2; }
-  git -c core.quotePath=false diff --no-renames --name-only --diff-filter=d "$base" --
-  git -c core.quotePath=false ls-files --others --exclude-standard
+  git -c core.quotePath=false diff --no-renames --name-only --diff-filter=d "$base" -- || return $?
+  git -c core.quotePath=false ls-files --others --exclude-standard || return $?
 }
 if [ "$mode" = quick ]; then
   python3 -I -B ci/check-spec-trace.py --wrap
+  quick_tree_before=$(git write-tree 2> /dev/null) || quick_tree_before=""
+  raw_quick=$(quick_step_list) || exit $?
   quick_steps=()
-  while IFS= read -r line; do quick_steps+=("$line"); done < <(quick_step_list)
+  while IFS= read -r line; do
+    [ -z "$line" ] || quick_steps+=("$line")
+  done <<< "$raw_quick"
   # As in the hosted check: a page that this change brings is not installed on this host yet.
   export CONTENT_CHECK_HOST=/dev/null/none
   steps_parallel 4 "${quick_steps[@]}"
-  quick_record
+  quick_record "$quick_tree_before"
   if changed=$(changed_paths); then
     if grep -qE '\.rs$|(^|/)Cargo\.(toml|lock)$|^(ci|tests)/test_[^/]*\.py$' <<< "$changed"; then
       echo "quick: next, once before the push: ap check . -- ./check touched"
@@ -533,6 +560,9 @@ if [ "$mode" = quick ]; then
       echo "quick: the pull request is opened with the table of ontology/try in its text (a rerun reads the old text); try it:" \
         "PR_BODY=\"\$(cat <file>)\" python3 -I -B ci/check-ontology-pr.py --pr-body-env PR_BODY"
     fi
+  else
+    rc=$?
+    if [ "$rc" -ne 2 ]; then exit "$rc"; fi
   fi
   say_skips
   echo "check: ok (quick)"
