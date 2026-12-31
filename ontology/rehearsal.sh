@@ -547,7 +547,7 @@ assert fn("sql_pool_daily_share", {"provider": "rt-w56"}, "rule") == fn("sql_poo
 unk = fn("sql_pace", {"pool": "no-such-pool"}, "dispatch")
 assert len(unk) == 1 and unk[0]["start_allowed"] is False and unk[0]["reason"] == "unknown_pool", unk
 
-# 3. set_suppression / end_suppression + sql_active_suppressions + refusal checks
+# 3. set_suppression / end_suppression + refusal checks
 expect_refused("set_suppression", "w56-sup-role", {
     "scope": "pool", "target": "w56-pool-ok", "starts_at": utc(NOW - 60),
     "until_at": utc(NOW + 3600), "reason": "bad role", "finishing": True,
@@ -580,7 +580,7 @@ apply("end_suppression", "w56-end-ok", {"suppression": sup_id, "end_reason": "qu
 assert fields_of(sup_id)["status"] == "ended" and fields_of(sup_id)["ended_by"] == "lead" and fields_of(sup_id)["ended_at"]
 expect_refused("end_suppression", "w56-end-again", {"suppression": sup_id, "end_reason": "twice"}, "suppression_not_active", role="lead")
 
-# Reserve floor breach check on sql_pace + sql_next_units
+# Reserve floor breach check on sql_pace
 w56_res_pool = oid("credit_pool", "w56-pool-reserve")
 apply("upsert_credit_pool", "w56-cp-res", {
     "credit_pool": w56_res_pool, "provider": "rt-w56-res", "pool_kind": "rolling_5h",
@@ -960,6 +960,94 @@ w59_must_refuse("auto_prune_offload_archive", "w59-ap-watch", {
 }, role="watch", now=T_PROM, want_code="not_granted")
 
 T_PRUNE = T_PROM + 8 * 86400
+
+# Restored v64 V1 branch checks (sql_auto_prune_gate_ok + auto_prune_offload_archive).
+# stamp_offload_verified_at, record_key_canary, and record_restore_attestation were removed in work@65,
+# so verified_at on the archives and the restore_attestation rows are seeded directly via ins_head.
+def w59_gate(wt, bf=512, now=T_PRUNE):
+    rc, ans = ont_at(w59_store, ["fn", "sql_auto_prune_gate_ok"], {
+        "parameters": {"policy_key": POLICY_V1_ID, "archive_word_target": wt, "bytes_freed": bf},
+    }, now=now, role_env="prune_runner")
+    assert rc == 0 and ans.get("function") == "sql_auto_prune_gate_ok", (rc, ans)
+    return ans["answer"]
+
+def w59_seed_verified(aid, wt, extra):
+    fields = {"archive_class": "evals-gt7d", "state": "verified", "word_target": wt,
+              "remote_id": "rem-leg" if aid == "evals-gt7d-legacy-01" else "rem-new",
+              "md5": MD5_1, "remote_bytes": 1000, "sha256": SHA_M1,
+              "verified_at": utc(T_PROM), "updated_at": utc(T_PROM), **extra}
+    w59_db = sqlite3.connect(str(w59_store / "work.sqlite"))
+    wrapped = json.dumps({k: {"kind": "value", "value": v} for k, v in fields.items()})
+    assert w59_db.execute("UPDATE history SET fields=? WHERE type='offload_archive' AND key=?", (wrapped, aid)).rowcount == 1, aid
+    assert w59_db.execute("UPDATE heads SET fields=? WHERE type='offload_archive' AND key=?", (wrapped, aid)).rowcount == 1, aid
+    w59_db.commit()
+    w59_db.close()
+
+w59_seed_verified("evals-gt7d-legacy-01", "ap-archive:evals-gt7d:evals-gt7d-legacy-01", {})
+w59_seed_verified("evals-gt7d-new-01", "ap-archive:evals-gt7d:evals-gt7d-new-01", {
+    "ciphertext_sha256": SHA_CT1, "recipient_keyid": KID_1, "pipeline_digest": PIPE_1,
+})
+
+# Key canary alone must NOT satisfy pipeline proof!
+w59_db = sqlite3.connect(str(w59_store / "work.sqlite"))
+ins_head(w59_db, "restore_attestation", "att-can-1", {
+    "kind": "key_canary", "archive_class": "evals-gt7d", "pipeline_digest": PIPE_1,
+    "manifest_sha256": SHA_M1, "ciphertext_sha256": SHA_CT1, "recipient_keyid": KID_1,
+    "verifier_host": "pc", "verifier_key_id": "k1", "nonce_sha256": NONCE_1,
+    "signature": "sig", "verified_at": utc(T_PRUNE), "recorded_at": utc(T_PRUNE),
+})
+w59_db.commit()
+w59_db.close()
+assert w59_gate("ap-archive:evals-gt7d:evals-gt7d-new-01") == "pipeline_digest_unverified"
+w59_must_refuse("auto_prune_offload_archive", "w59-ap-nocanary-pipe", {
+    "archive": A_NEW, "policy": POLICY_V1, "policy_key": POLICY_V1_ID, "deleted": 1, "bytes_freed": 512,
+}, role="prune_runner", now=T_PRUNE, want_failed="auto_prune_gate_refused")
+
+# Legacy archive refused under V1.
+assert w59_gate("ap-archive:evals-gt7d:evals-gt7d-legacy-01") == "legacy_requires_v2"
+w59_must_refuse("auto_prune_offload_archive", "w59-ap-legacy-v1", {
+    "archive": A_LEGACY, "policy": POLICY_V1, "policy_key": POLICY_V1_ID, "deleted": 1, "bytes_freed": 512,
+}, role="prune_runner", now=T_PRUNE, want_failed="auto_prune_gate_refused")
+
+# Legacy archive_v2 attestation (legacy_source=True) must NOT satisfy V1 pipeline proof!
+w59_db = sqlite3.connect(str(w59_store / "work.sqlite"))
+ins_head(w59_db, "restore_attestation", "att-v2-leg", {
+    "kind": "archive_v2", "legacy_source": True, "archive": A_LEGACY,
+    "archive_class": "evals-gt7d", "pipeline_digest": PIPE_1,
+    "manifest_sha256": SHA_M1, "ciphertext_sha256": SHA_CT1, "recipient_keyid": KID_1,
+    "verifier_host": "pc", "verifier_key_id": "k1", "nonce_sha256": NONCE_1,
+    "signature": "sig-v2", "verified_at": utc(T_PRUNE), "recorded_at": utc(T_PRUNE),
+})
+w59_db.commit()
+w59_db.close()
+assert w59_gate("ap-archive:evals-gt7d:evals-gt7d-new-01") == "pipeline_digest_unverified"
+w59_must_refuse("auto_prune_offload_archive", "w59-ap-only-legacy-pipe", {
+    "archive": A_NEW, "policy": POLICY_V1, "policy_key": POLICY_V1_ID, "deleted": 1, "bytes_freed": 512,
+}, role="prune_runner", now=T_PRUNE, want_failed="auto_prune_gate_refused")
+
+# Non-legacy archive_v2 attestation (legacy_source=False): grace check then full V1 success!
+w59_db = sqlite3.connect(str(w59_store / "work.sqlite"))
+ins_head(w59_db, "restore_attestation", "att-v2-new", {
+    "kind": "archive_v2", "legacy_source": False, "archive": A_NEW,
+    "archive_class": "evals-gt7d", "pipeline_digest": PIPE_1,
+    "manifest_sha256": SHA_M1, "ciphertext_sha256": SHA_CT1, "recipient_keyid": KID_1,
+    "verifier_host": "pc", "verifier_key_id": "k1", "nonce_sha256": NONCE_1,
+    "signature": "sig-v2-new", "verified_at": utc(T_PRUNE), "recorded_at": utc(T_PRUNE),
+})
+w59_db.commit()
+w59_db.close()
+assert w59_gate("ap-archive:evals-gt7d:evals-gt7d-new-01", now=T_PROM + 6 * 86400) == "grace_not_elapsed"
+w59_must_refuse("auto_prune_offload_archive", "w59-ap-early", {
+    "archive": A_NEW, "policy": POLICY_V1, "policy_key": POLICY_V1_ID, "deleted": 1, "bytes_freed": 512,
+}, role="prune_runner", now=T_PROM + 6 * 86400, want_failed="auto_prune_gate_refused")
+assert w59_gate("ap-archive:evals-gt7d:evals-gt7d-new-01", now=T_PRUNE) == "ok"
+w59_must_ok("auto_prune_offload_archive", "w59-ap-ok", {
+    "archive": A_NEW, "policy": POLICY_V1, "policy_key": POLICY_V1_ID, "deleted": 1, "bytes_freed": 512,
+}, role="prune_runner", now=T_PRUNE)
+w59_must_ok("close_offload_archive", "w59-cl-ok", {
+    "archive": A_NEW, "prune_policy_id": POLICY_V1_ID,
+}, role="prune_runner", now=T_PRUNE)
+
 w59_must_ok("revoke_standing_prune_policy", "w59-rev-ok", {
     "policy": POLICY_V1, "revoke_reason": "drill revoke",
 }, role="prune_runner", now=T_PRUNE)
@@ -1856,4 +1944,375 @@ lead_refused("record_decision", "w65-depth", dict(w65_dec, decision=oid("decisio
 apply("record_decision", "w65-awr", dict(w65_dec, decision=oid("decision", "w65-awr"), kind="approval_with_reason"))
 assert fields(oid("decision", "w65-awr"))["kind"] == "approval_with_reason"
 print("v65 ont-sql rehearsal: ok")
+
+# 40. Restored v64 checks for definitions kept in work@65 (isolated stores).
+STORE = STORE.parent / "store-v64-restored"
+STORE.mkdir(mode=0o700)
+(STORE / "roles.json").write_bytes((STORE.parent / "store" / "roles.json").read_bytes())
+ok(["schema", "install", str(SCHEMA)])
+
+r64_p = {"words": "Rehearse kept v64 rules.", "words_verified": True, "reading": "Verify kept rules.",
+         "kind": "order", "topic": "rehearsal/v64-kept", "said_at": utc(NOW)}
+r64_req = created(apply("record_request", "r64-req-1", r64_p), "request")
+r64_intent = oid("intent", "rehearsal-v64-kept")
+apply("draft_intent", "r64-intent-1", {"intent": r64_intent, "origin": r64_req, "outcome": "Kept v64 checks pass.", "first_user": "Rehearsal."})
+apply("add_criterion", "r64-crit-1", {"intent": r64_intent, "statement": "Kept rules hold.", "check": "bash ontology/rehearsal.sh /usr/local/bin/ont"})
+r64_yes = created(apply("record_request", "r64-req-yes", dict(r64_p, kind="answer", words="Confirmed.", said_at=utc(NOW + 5))), "request")
+apply("route_request", "r64-route-yes", {"request": r64_yes, "subject": r64_intent})
+apply("confirm_intent", "r64-confirm-1", {"intent": r64_intent, "by": r64_yes})
+r64_host = oid("host", "pc")
+apply("declare_host", "r64-host-pc", {"host": r64_host, "node": "pc-tailnet", "machine": "linux-x86_64"})
+r64_trunk = oid("trunk", "owner/repo:main")
+r64_base = "1" * 40
+apply("declare_trunk", "r64-trunk-1", {"trunk": r64_trunk, "repository": "owner/repo", "branch": "main", "tip": r64_base})
+
+# 40a. Views credit_pools and eval_runs, and sql_route_model (pool order, 15% fallback, recommended tier).
+pool_5h = oid("credit_pool", "agy-ultra-5h")
+pool_monthly = oid("credit_pool", "gcp-genai-monthly")
+pool_gpu = oid("credit_pool", "colab-gpu-monthly")
+apply("upsert_credit_pool", "r64-pool-1", {"credit_pool": pool_5h, "provider": "provider-a", "pool_kind": "rolling_5h",
+                                           "remaining_pct": 80, "remaining_units": "80pct", "resets_at": "2026-12-08T15:00:00Z", "priority": 10}, role="watch")
+apply("upsert_credit_pool", "r64-pool-2", {"credit_pool": pool_monthly, "provider": "provider-b", "pool_kind": "monthly_credit",
+                                           "remaining_pct": 65, "remaining_units": "100usd", "expires_at": "2026-12-12T00:00:00Z", "priority": 20}, role="measure")
+apply("upsert_credit_pool", "r64-pool-3", {"credit_pool": pool_gpu, "provider": "provider-c", "pool_kind": "gpu_unit",
+                                           "remaining_pct": 90, "remaining_units": "400u", "priority": 30}, role="lead")
+v_pools = ok(["render"], body={"view": "credit_pools", "args": {}})
+v_pools = v_pools.get("result", v_pools)
+assert v_pools["rows"] == 3 and "agy-ultra-5h" in v_pools["markdown"] and "gcp-genai-monthly" in v_pools["markdown"], v_pools
+
+fn_route_high = fn("sql_route_model", {"risk_tier": "high"}, "dispatch")
+assert len(fn_route_high) == 3 and fn_route_high[0]["pool_key"] == "agy-ultra-5h" and fn_route_high[0]["tier_rank"] == 1, fn_route_high
+assert fn_route_high[0]["recommended_tier"] == "frontier_high" and fn_route_high[1]["pool_key"] == "gcp-genai-monthly", fn_route_high
+
+apply("upsert_credit_pool", "r64-pool-1-low", {"credit_pool": pool_5h, "provider": "provider-a", "pool_kind": "rolling_5h",
+                                               "remaining_pct": 10, "remaining_units": "10pct", "resets_at": "2026-12-08T15:00:00Z", "priority": 10}, role="watch")
+fn_route_fallback = fn("sql_route_model", {"risk_tier": "low"}, "measure")
+assert fn_route_fallback[0]["pool_key"] == "gcp-genai-monthly" and fn_route_fallback[0]["recommended_tier"] == "fast_low", fn_route_fallback
+assert fn_route_fallback[-1]["pool_key"] == "agy-ultra-5h" and fn_route_fallback[-1]["route_reason"] == "depleted_fallback", fn_route_fallback
+
+apply("record_eval_run", "r64-eval-1", {
+    "suite": "intake", "target_model": "fixture-model", "effort": "high",
+    "passed": 10, "failed": 0, "stopped": 0, "score_bps": 10000, "cost_usd_micros": 150000,
+}, role="measure")
+v_evals = ok(["render"], body={"view": "eval_runs", "args": {}})
+v_evals = v_evals.get("result", v_evals)
+assert v_evals["rows"] == 1 and "intake" in v_evals["markdown"] and "10000" in v_evals["markdown"], v_evals
+
+# 40b. sql_owner_words (counts, holds_lifted, holds_lifted_by_class, class filter).
+r64_h1 = created(apply("set_hold", "r64-hold-1", {"subject": r64_host, "effect": "r64-h1", "until": "rehearsal"}), "hold")
+r64_h2 = created(apply("set_hold", "r64-hold-2", {"subject": r64_host, "effect": "r64-h2", "until": "rehearsal"}), "hold")
+for idx, h in enumerate((r64_h1, r64_h2), 1):
+    lift_rq = created(apply("record_request", f"r64-lift-rq-{idx}", dict(r64_p, kind="answer", words=f"Lift hold {idx}.", record=f"rec-r64-l{idx}", said_at=utc(tick()))), "request")
+    lift_ow = created(apply("grant_owner_word", f"r64-lift-ow-{idx}", {"request": lift_rq, "act_class": "hold_lift", "hold": h}), "owner_word")
+    apply("lift_hold", f"r64-lift-{idx}", {"hold": h, "reason": f"Lifted hold {idx}.", "owner_word": lift_ow})
+    lf = fields_of(h)
+    assert lf["role"] == "lead" and lf["role_from"] == "rule", lf
+words_64 = fn("sql_owner_words", {"since": "2026-01-01T00:00:00Z", "until": "2027-01-01T00:00:00Z"}, "lead")
+assert [r for r in words_64 if r["measure"] == "holds_lifted_by_class"] == [
+    {"count": 2, "key": "needs_word/with_word/rule", "measure": "holds_lifted_by_class"}], words_64
+V33 = ("words", "holds_lifted", "installs_by_word")
+assert [r for r in words_64 if r["measure"] in V33] == [
+    {"count": 2, "key": "with_word", "measure": "holds_lifted"}, {"count": 2, "key": "hold_lift/used", "measure": "words"}], words_64
+assert not [r for r in words_64 if r["measure"] == "installs_by_class"], words_64
+words_need = fn("sql_owner_words", {"since": "2026-01-01T00:00:00Z", "until": "2027-01-01T00:00:00Z", "class": "needs_word"}, "lead")
+assert words_need == words_64, (words_need, words_64)
+words_none = fn("sql_owner_words", {"since": "2026-01-01T00:00:00Z", "until": "2027-01-01T00:00:00Z", "class": "no_word_needed"}, "lead")
+assert words_none == [r for r in words_64 if r["measure"] in V33], words_none
+
+# 40c. request_merge 10-row review_same_family table + 2 accepted Dependabot merges + invalid model_family.
+def r64_admission_review(tag, pr, head, family, author_family, admitted):
+    p = {"kind": "packet", "repository": "owner/repo", "pull_request": pr, "head": head,
+         "model": "fixture-model", "effort": "high", "prompt": f"/tmp/{tag}.md", "prompt_sha256": "d" * 64, "round": 1}
+    if author_family != "dependabot":
+        p["intent"] = r64_intent
+    for name, value in [("family", family), ("author_family", author_family), ("same_family_admitted", admitted)]:
+        if value is not None:
+            p[name] = value
+    rev = created(apply("start_unit_review", f"{tag}-start", p, role="dispatch"), "review")
+    apply("close_unit_review", f"{tag}-close", {"review": rev, "verdict": "accept", "report": f"/tmp/{tag}-r.md",
+                                                "report_sha256": "e" * 64, "session": "rehearsal-reviewer"}, role="dispatch")
+    assert fields_of(rev).get("same_family_admitted") == admitted, (tag, fields_of(rev))
+    return rev
+
+def r64_merge_body(tag, pr, head, rev):
+    return {"action_type": "request_merge", "request_id": f"{tag}-mreq", "agent": "rehearsal", "session": "rehearsal-lead",
+            "role": "lead", "parameters": {"trunk": r64_trunk, "repository": "owner/repo", "pull_request": pr, "head": head,
+                                           "review": rev, "head_branch": f"feat/{tag}", "requested_by": "rehearsal-lead"}}
+
+r64_cases = [
+    ("anthropic", "anthropic", None, False),
+    ("anthropic", "anthropic", False, False),
+    ("anthropic", "anthropic", True, True),
+    ("openai", "anthropic", None, True),
+    ("openai", "anthropic", False, True),
+    ("openai", "anthropic", True, True),
+    (None, "anthropic", None, False),
+    (None, "anthropic", True, False),
+    ("anthropic", None, True, False),
+    (None, None, True, False),
+]
+for i, (family, author_family, admitted, applied) in enumerate(r64_cases):
+    tag, pr, head = f"adm-{i}", 300 + i, f"{0xadd000 + i:040x}"
+    rev = r64_admission_review(tag, pr, head, family, author_family, admitted)
+    if applied:
+        made = created(apply("request_merge", f"{tag}-mreq", r64_merge_body(tag, pr, head, rev)["parameters"]), "merge")
+        assert made["object_type"] == "merge", (tag, made)
+    else:
+        refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(),
+                body=r64_merge_body(tag, pr, head, rev), failed="review_same_family")
+
+assert schema["value_types"]["model_family"]["enum"] == ["anthropic", "google", "openai", "dependabot"], schema["value_types"]["model_family"]
+for i, family in enumerate(["openai", "anthropic"]):
+    tag, pr, head = f"dep-{i}", 490 + i, f"{0xdeb000 + i:040x}"
+    rev = r64_admission_review(tag, pr, head, family, "dependabot", None)
+    got = fields_of(rev)
+    assert (got["author_family"], got["family"]) == ("dependabot", family), got
+    made = created(apply("request_merge", f"{tag}-mreq", r64_merge_body(tag, pr, head, rev)["parameters"]), "merge")
+    assert made["object_type"] == "merge", (tag, made)
+for i, (family, author_family) in enumerate([("openai", "bot"), ("bot", "dependabot")]):
+    refused(["action", "apply", "--client", "rehearsal"], "invalid_parameter", now=tick(),
+            body={"action_type": "start_unit_review", "request_id": f"dep-bad-{i}", "agent": "rehearsal",
+                  "session": "rehearsal-dispatch", "role": "dispatch",
+                  "parameters": {"kind": "packet", "repository": "owner/repo", "pull_request": 495 + i,
+                                 "head": f"{0xdec000 + i:040x}", "model": "fixture-model", "effort": "high",
+                                 "prompt": f"/tmp/dep-bad-{i}.md", "prompt_sha256": "d" * 64, "round": 1,
+                                 "family": family, "author_family": author_family}})
+
+# 40d. start_unit_review subject_required + Dependabot start; close_unit_review session_required, writer_cannot_review, abandoned exceptions.
+g1_base = {"model": "fixture-model", "effort": "high", "prompt": "/tmp/g1.md", "prompt_sha256": "d" * 64, "round": 1}
+for kind_unlinked in ("packet", "integrated", "integration", "design"):
+    refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="subject_required",
+            body={"action_type": "start_unit_review", "request_id": f"g1-unlinked-{kind_unlinked}", "agent": "rehearsal",
+                  "session": "rehearsal-dispatch", "role": "dispatch",
+                  "parameters": dict(g1_base, kind=kind_unlinked, head="a" * 40, author_family="anthropic")})
+g1_dep = created(apply("start_unit_review", "g1-dep-start",
+                       dict(g1_base, kind="packet", head="b" * 40, repository="owner/repo", pull_request=540,
+                            family="openai", author_family="dependabot"), role="dispatch"), "review")
+apply("close_unit_review", "g1-dep-close", {"review": g1_dep, "verdict": "accept", "report": "/tmp/g1-dep.md",
+                                            "report_sha256": "e" * 64}, role="dispatch")
+g1_int_1 = created(apply("start_unit_review", "g1-int-1",
+                         dict(g1_base, kind="packet", head="c" * 39 + "1", intent=r64_intent), role="dispatch"), "review")
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="session_required",
+        body={"action_type": "close_unit_review", "request_id": "g1-int-1-nosess", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"review": g1_int_1, "verdict": "accept", "report": "/tmp/g1-i1.md", "report_sha256": "e" * 64}})
+apply("close_unit_review", "g1-int-1-ok", {"review": g1_int_1, "verdict": "accept", "report": "/tmp/g1-i1.md",
+                                           "report_sha256": "e" * 64, "session": "g1-reviewer"}, role="dispatch")
+g1_int_2 = created(apply("start_unit_review", "g1-int-2",
+                         dict(g1_base, kind="packet", head="c" * 39 + "2", intent=r64_intent), role="dispatch"), "review")
+apply("close_unit_review", "g1-int-2-abn", {"review": g1_int_2, "verdict": "abandoned"}, role="dispatch")
+
+# Seed unit with writers=["g1-writer"] via ins_head (add_unit and record_head were removed in work@65).
+g1_u = oid("unit", "g1-unit")
+r64_db = sqlite3.connect(str(STORE / "work.sqlite"))
+ins_head(r64_db, "unit", "g1-unit", {"lane": "objective", "state": "running", "intent": r64_intent,
+                                     "objective": "Review subject.", "writers": ["g1-writer"], "head": "c" * 39 + "3"})
+r64_db.commit()
+r64_db.close()
+g1_ur = created(apply("start_unit_review", "g1-ur-1",
+                      dict(g1_base, kind="packet", head="c" * 39 + "3", unit=g1_u), role="dispatch"), "review")
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="session_required",
+        body={"action_type": "close_unit_review", "request_id": "g1-ur-nosess", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"review": g1_ur, "verdict": "accept", "unit": g1_u, "report": "/tmp/g1-u.md", "report_sha256": "e" * 64}})
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="writer_cannot_review",
+        body={"action_type": "close_unit_review", "request_id": "g1-ur-writer", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"review": g1_ur, "verdict": "accept", "unit": g1_u, "session": "g1-writer",
+                             "report": "/tmp/g1-u.md", "report_sha256": "e" * 64}})
+apply("close_unit_review", "g1-ur-abn", {"review": g1_ur, "verdict": "abandoned", "unit": g1_u}, role="dispatch")
+
+# 40e. start_run, close_run, record_session, extend_session with readbacks.
+t_run = created(apply("start_run", "g1-tel-start", {
+    "role": "implementer", "runtime": "claude", "model": "fixture-model", "trace_id": "trace-start-1",
+}, role="dispatch"), "run")
+assert fields_of(t_run)["trace_id"] == "trace-start-1", fields_of(t_run)
+apply("close_run", "g1-tel-close", {"run": t_run, "state": "ok"}, role="dispatch")
+assert fields_of(t_run)["state"] == "ok" and fields_of(t_run)["trace_id"] == "trace-start-1", fields_of(t_run)
+
+t_now, t_end, t_end2 = utc(NOW - 60), utc(NOW - 30), utc(NOW - 10)
+s_run = created(apply("record_session", "g1-tel-rec", {
+    "session": "sess-tel-54", "role": "lead", "runtime": "claude", "model": "fixture-model",
+    "started_at": t_now, "ended_at": t_end, "effort": "medium", "settled_usd_micros": 1250000, "trace_id": "trace-sess-1",
+}, role="measure"), "run")
+sf = fields_of(s_run)
+assert sf["effort"] == "medium" and sf["settled_usd_micros"] == 1250000 and sf["trace_id"] == "trace-sess-1", sf
+apply("extend_session", "g1-tel-ext", {
+    "run": s_run, "ended_at": t_end2, "effort": "high", "settled_usd_micros": 2500000,
+}, role="measure")
+sf2 = fields_of(s_run)
+assert sf2["effort"] == "high" and sf2["settled_usd_micros"] == 2500000 and sf2["trace_id"] == "trace-sess-1", sf2
+
+# 40f. record_request and route_request with lane (omitted lane preserved).
+r55 = created(apply("record_request", "w55-req", {
+    "words": "Run Wave 3", "words_verified": True, "reading": "Wave 3 order",
+    "kind": "order", "topic": "w55", "said_at": utc(NOW), "lane": "execution_order",
+}), "request")
+assert fields_of(r55)["lane"] == "execution_order", fields_of(r55)
+apply("route_request", "w55-route", {"request": r55, "subject": r64_intent})
+assert fields_of(r55)["lane"] == "execution_order", fields_of(r55)
+apply("route_request", "w55-route-lane", {"request": r55, "subject": r64_intent, "lane": "owner_approval"})
+assert fields_of(r55)["lane"] == "owner_approval", fields_of(r55)
+
+# 40g. upsert_automation_rule (four refusals, two accepted writes).
+ar55_a = oid("automation_rule", "w55-rule-a")
+ar55_b = oid("automation_rule", "w55-rule-b")
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="self_dependency_forbidden",
+        body={"action_type": "upsert_automation_rule", "request_id": "w55-ar-self", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
+                             "effect_action": "deliver:run", "enabled": True, "cooldown_seconds": 60,
+                             "depends_on_rule": ar55_a}})
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="cooldown_negative",
+        body={"action_type": "upsert_automation_rule", "request_id": "w55-ar-neg", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
+                             "effect_action": "deliver:run", "enabled": True, "cooldown_seconds": -5}})
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="depends_on_rule_unknown",
+        body={"action_type": "upsert_automation_rule", "request_id": "w55-ar-unk", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
+                             "effect_action": "deliver:run", "enabled": True, "cooldown_seconds": 60,
+                             "depends_on_rule": oid("automation_rule", "w55-missing")}})
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="mode_enabled_mismatch",
+        body={"action_type": "upsert_automation_rule", "request_id": "w55-ar-mm1", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
+                             "effect_action": "deliver:run", "enabled": True, "cooldown_seconds": 60, "mode": "paused"}})
+refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now=tick(), failed="mode_enabled_mismatch",
+        body={"action_type": "upsert_automation_rule", "request_id": "w55-ar-mm2", "agent": "rehearsal",
+              "session": "rehearsal-dispatch", "role": "dispatch",
+              "parameters": {"automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
+                             "effect_action": "deliver:run", "enabled": False, "cooldown_seconds": 60, "mode": "active"}})
+apply("upsert_automation_rule", "w55-ar-a-ok", {
+    "automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
+    "effect_action": "deliver:run", "enabled": True, "cooldown_seconds": 60,
+    "partition_key": "repo:lifecycle-platform/core", "mode": "active",
+}, role="dispatch")
+apply("upsert_automation_rule", "w55-ar-b-ok", {
+    "automation_rule": ar55_b, "event_kind": "install", "condition": "true",
+    "effect_action": "unit:used", "enabled": False, "cooldown_seconds": 30,
+    "depends_on_rule": ar55_a, "paused_reason": "test_pause", "auto_paused_at": utc(NOW), "mode": "paused",
+}, role="dispatch")
+assert fields_of(ar55_b)["depends_on_rule"] == ar55_a and fields_of(ar55_b)["mode"] == "paused", fields_of(ar55_b)
+
+# 40h. Export hiding of unit.notes and unit.stop_detail (unit seeded via ins_head).
+notes_u = oid("unit", "r64-notes-u")
+r64_db = sqlite3.connect(str(STORE / "work.sqlite"))
+ins_head(r64_db, "unit", "r64-notes-u", {
+    "lane": "objective", "state": "stopped", "intent": r64_intent, "objective": "Export hiding unit.",
+    "writers": [], "notes": "Restricted unit notes.", "stop_detail": "Restricted stop detail.",
+})
+r64_db.commit()
+r64_db.close()
+u_plain, u_absent, u_exported = search_all("unit", None), search_all("unit", False), search_all("unit", True)
+assert u_plain == u_absent, (u_plain, u_absent)
+assert [k for k, _ in u_plain] == [k for k, _ in u_exported] and u_plain
+for p in ("notes", "stop_detail"):
+    assert any(p in f for _, f in u_plain), p
+    assert not any(p in f for _, f in u_exported), p
+for (k, f), (_, g) in zip(u_plain, u_exported):
+    assert g == {n: v for n, v in f.items() if n not in ("notes", "stop_detail")}, k
+ug_plain = list(fields_of_answer(ok(["get"], body={"id": notes_u})["result"]))
+ug_exported = list(fields_of_answer(ok(["get"], body={"id": notes_u, "export": True})["result"]))
+assert ug_plain and ug_exported
+assert all(p in ug_plain[-1] for p in ("notes", "stop_detail")), ug_plain[-1]
+assert not any(p in f for f in ug_exported for p in ("notes", "stop_detail")), ug_exported
+
+# 40i. close_install duration_negative (isolated store with synthetic installed_binaries target).
+INST_BIN = STORE.parent / "inst55-bin"
+INST_BIN.write_bytes(b"synthetic installed binary\n")
+INST_STORE = STORE.parent / "inst55_store"
+INST_STORE.mkdir()
+(INST_STORE / "roles.json").write_bytes((STORE / "roles.json").read_bytes())
+inst_schema = json.loads(json.dumps(schema))
+inst_schema["sources"]["installed_binaries"]["paths"] = [str(INST_BIN.resolve())]
+INST_SCHEMA_FILE = STORE.parent / "inst55.schema.json"
+INST_SCHEMA_FILE.write_text(json.dumps(inst_schema, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+
+def inst_call(args, body=None, now=None):
+    cmd = [ONT, "--sql-store", str(INST_STORE)] + (["--now", str(now)] if now is not None else []) + args
+    done = subprocess.run(cmd, input=json.dumps(body) if body is not None else None, text=True, capture_output=True)
+    return done.returncode, json.loads(done.stdout)
+
+assert inst_call(["schema", "install", str(INST_SCHEMA_FILE)])[0] == 0
+assert inst_call(["index", "--source", "installed_binaries"])[0] == 0
+art_key = str(INST_BIN.resolve())
+rc, s_res = inst_call(["action", "apply", "--client", "rehearsal"], now=tick(), body={
+    "action_type": "start_install", "request_id": "w55-inst-s", "agent": "rehearsal",
+    "session": "rehearsal-deliver", "role": "deliver",
+    "parameters": {
+        "target": oid("installed_artifact", art_key), "kind": "rollback",
+        "repository": "park-kyungchan/lifecycle-platform", "commit": "d" * 40,
+        "from": "0" * 40, "attempt": 1, "by": "rehearsal",
+    },
+})
+assert rc == 0 and s_res["status"] == "ok", (rc, s_res)
+inst55_id = created(s_res["result"], "install")
+rc, neg_res = inst_call(["action", "apply", "--client", "rehearsal"], now=tick(), body={
+    "action_type": "close_install", "request_id": "w55-inst-neg", "agent": "rehearsal",
+    "session": "rehearsal-deliver", "role": "deliver",
+    "parameters": {
+        "install": inst55_id, "outcome": "installed", "to": "ok",
+        "duration_seconds": -1, "deliver_wait_seconds": 0, "build_seconds": 0,
+    },
+})
+assert rc == 2 and neg_res["code"] == "submission_criteria" and "duration_negative" in neg_res["failed"], (rc, neg_res)
+rc, ok_res = inst_call(["action", "apply", "--client", "rehearsal"], now=tick(), body={
+    "action_type": "close_install", "request_id": "w55-inst-ok", "agent": "rehearsal",
+    "session": "rehearsal-deliver", "role": "deliver",
+    "parameters": {
+        "install": inst55_id, "outcome": "installed", "to": "ok",
+        "duration_seconds": 120, "deliver_wait_seconds": 20, "build_seconds": 100,
+    },
+})
+assert rc == 0 and ok_res["status"] == "ok", (rc, ok_res)
+rc, get_res = inst_call(["get"], body={"id": inst55_id})
+inst_fields = {k: v.get("value") for k, v in get_res["result"]["objects"][0]["observations"][-1]["fields"].items()}
+assert inst_fields["duration_seconds"] == 120 and inst_fields["build_seconds"] == 100, inst_fields
+
+# 40j. sql_units_owing_use (isolated store; unit rows seeded via ins_head since add_unit/merge_unit/record_use were removed).
+STORE = STORE.parent / "store-v64-owing"
+STORE.mkdir(mode=0o700)
+(STORE / "roles.json").write_bytes((STORE.parent / "store-v64-restored" / "roles.json").read_bytes())
+ok(["schema", "install", str(SCHEMA)])
+ow_req = created(apply("record_request", "ow-req", dict(r64_p, words="Owing use rehearsal.")), "request")
+def r64_owing_intent(key):
+    i = oid("intent", key)
+    apply("draft_intent", key + "-draft", {"intent": i, "origin": ow_req, "outcome": "An intent of the v41 rehearsal.", "first_user": "Rehearsal."})
+    crit = created(apply("add_criterion", key + "-crit", {"intent": i, "statement": "Its unit was used.", "check": "bash ontology/rehearsal.sh /usr/local/bin/ont"}), "criterion")
+    yes = created(apply("record_request", key + "-yes", dict(r64_p, kind="answer", words="Confirmed.", said_at=utc(NOW + 6))), "request")
+    apply("route_request", key + "-route", {"request": yes, "subject": i})
+    apply("confirm_intent", key + "-confirm", {"intent": i, "by": yes})
+    return i, crit
+
+intent_met, crit_met = r64_owing_intent("rehearsal-v41-met")
+intent_ret, _ = r64_owing_intent("rehearsal-v41-retired")
+ow_db = sqlite3.connect(str(STORE / "work.sqlite"))
+ow_base = {"state": "merged", "class": "plain", "use": "Run the v41 rehearsal.", "writers": [],
+           "objective": "A unit that owes a use.", "merged_commit": "a" * 40, "ended_at": utc(NOW)}
+ins_head(ow_db, "unit", "ow-met", dict(ow_base, lane="objective", intent=intent_met))
+ins_head(ow_db, "unit", "ow-retired", dict(ow_base, lane="objective", intent=intent_ret))
+ins_head(ow_db, "unit", "ow-none", dict(ow_base, lane="small"))
+ins_head(ow_db, "unit", "ow-absent", dict(ow_base, lane="small", intent=oid("intent", "rehearsal-v41-absent")))
+ins_head(ow_db, "unit", "ow-used", dict(ow_base, lane="small", used_at=utc(NOW)))
+ow_db.commit()
+ow_db.close()
+
+def owing():
+    rows = fn("sql_units_owing_use", {}, "watch")
+    assert rows == sorted(rows, key=lambda r: (r["ended_at"], r["unit_key"])), rows
+    return {r["unit_key"]: r["intent_key"] for r in rows}
+
+ow = owing()
+assert ow.get("ow-met") == "rehearsal-v41-met" and ow.get("ow-retired") == "rehearsal-v41-retired", ow
+assert ow.get("ow-none") == "" and ow.get("ow-absent") == "rehearsal-v41-absent", ow
+assert "ow-used" not in ow, ow
+apply("check_criterion", "ow-met-check", {"criterion": crit_met, "state": "pass", "evidence": "Rehearsal."})
+apply("close_intent", "ow-met-close", {"intent": intent_met, "reason": "Met in the rehearsal."})
+apply("retire_intent", "ow-retired-retire", {"intent": intent_ret, "reason": "Retired in the rehearsal."})
+ow_after = owing()
+assert "ow-met" not in ow_after and "ow-retired" not in ow_after, ow_after
+assert ow_after == {k: v for k, v in ow.items() if k not in ("ow-met", "ow-retired")}, (ow, ow_after)
+print("v64 kept-rules rehearsal: ok")
 PY

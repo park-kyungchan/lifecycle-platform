@@ -558,6 +558,16 @@ class Unit(unittest.TestCase):
         self.assertEqual([x["case"] for x in w.cli_runs()], ["c1"])
 
 
+class Intake(unittest.TestCase):
+    def test_intake_has_none_of_the_new_readers(self):
+        loader = importlib.machinery.SourceFileLoader("intake_run", str(RUN.parent.parent / "intake" / "run"))
+        spec = importlib.util.spec_from_loader("intake_run", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        self.assertEqual(set(mod.R.READERS), {"claude-sonnet", "claude-haiku", "agy-hydrogen"})
+        self.assertEqual(mod.R.READER_NAMES, ("claude-sonnet", "claude-haiku", "agy-hydrogen"))
+
+
 class Samples(unittest.TestCase):
     def setUp(self):
         self.w = World(self)

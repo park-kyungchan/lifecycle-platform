@@ -24,7 +24,7 @@ Design basis (corpus citations):
 - R14: Each step of the `tail` shard has a wall-clock timeout.
   In `check`, the helper `tail_step <name> <secs> -- <cmd...>` runs each step of the tail branch under `timeout --kill-after=20s <secs>` (for a `sudo env ...` step, `sudo timeout --kill-after=20s <secs> env ...`, so the root process receives the signal directly).
   When `timeout` exits `124` or `137`, `tail_step` prints one line `step_timeout@check: <name> <secs>s` on standard error and returns `1`; every other exit status is returned unchanged.
-  The budgets (from run `50368815711`, where the `Test` step took 489 s, `test_intake_suite` took 107.7 s and `test_question_set` took 33.9 s) are `ap_lib_bins` 600 s, and 300 s each for `test_install_ap`, `ap_doc`, `host_run_scope`, `rehearsal`, `engine_route_tests_build`, `engine_route_tests` (per executable), `test_lesson_replay`, `test_question_set` and `test_deliver`.
+  The budgets (from run `50368815711`, where the `Test` step took 489 s, `test_intake_suite` took 107.7 s and `test_question_set` took 33.9 s) are `ap_lib_bins` 600 s, and 300 s each for `test_install_ap`, `ap_doc`, `host_run_scope`, `rehearsal`, `engine_route_tests_build`, `engine_route_tests` (per executable), `test_lesson_replay`, `test_intake_suite` (360 s), `test_question_set` and `test_deliver`.
   The unsharded `./check test` path keeps `cargo test --workspace` unwrapped while the shared tail steps (including `test_install_ap`) go through `tail_step`.
   A test of `ci/` (`ci/test_check_tail_timeout.py`) asserts that every tail-branch step goes through `tail_step` and exercises timeout, success and non-timeout exit propagation.
 - R15: Retired with the one scope rule of R3.
