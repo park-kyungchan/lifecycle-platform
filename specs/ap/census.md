@@ -30,6 +30,7 @@ It reads only: it deletes, moves, sends and opens nothing, and it names no file 
   Any row of `host/programs.json` may hold `places`: the directories outside the homes of that program which hold its data, for the `host` row those of the platform, each with `at` and `ends` (`live`, `log`, `owner`, or `<program>, <n> days`), and for `log` also `reason` (text) and `limit_mb` (number).
   Validation refuses a row without `at` or `ends`, a `log` row without `reason` and `limit_mb`, the same `at` twice, in one row of the table or in two, and an `at` that is not absolute.
   A `live` place is not walked, so nothing below it is named; nor is anything below a place of a program whose `data` is `pupils` or `owner` (R7).
+  Of the places of those programs only `/var/lib/studio` is `live`; the others are `owner`: walked and counted like every other directory, and written as the place alone when their old files rise.
   A `log` place is excluded from rising counts and is named only as `over_limit` when its size exceeds `limit_mb` (1048576 bytes per MB), with `why` saying so.
   A place with another `ends` is still named when it rises, with `why` stating that this end removed too little.
 - R6: Retention of rising rows.

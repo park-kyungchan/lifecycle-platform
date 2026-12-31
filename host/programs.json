@@ -3,20 +3,20 @@
     {"at":"/var/lib/studio","ends":"live"}
   ]},
   {"name":"academy","directory":"/root/workspace/work/academy","also":["/root/workspace/work/edu-lessons","/root/workspace/work/edu-lesson-marble"],"intent":"academy","repositories":["academy-platform"],"data":"pupils","copy":"private","places":[
-    {"at":"/var/lib/ontology-platform/academy","ends":"live"},
-    {"at":"/var/lib/gang-a","ends":"live"},
+    {"at":"/var/lib/ontology-platform/academy","ends":"owner"},
+    {"at":"/var/lib/gang-a","ends":"owner"},
     {"at":"/var/lib/academy-read","ends":"owner"},
     {"at":"/var/lib/academy-gated-writes","ends":"owner"},
     {"at":"/root/workspace/private/academy-records","ends":"owner"}
   ]},
   {"name":"phone","directory":"/root/workspace/work/phone","also":["/root/workspace/work/phone-backend-arch"],"intent":"phone-backend-arch-v2","repositories":["phone-harness-workspace"],"data":"owner","copy":"private","places":[
-    {"at":"/var/lib/phoneagent","ends":"live"},
-    {"at":"/var/lib/phoneworker","ends":"live"},
-    {"at":"/var/lib/line-gateway","ends":"live"}
+    {"at":"/var/lib/phoneagent","ends":"owner"},
+    {"at":"/var/lib/phoneworker","ends":"owner"},
+    {"at":"/var/lib/line-gateway","ends":"owner"}
   ]},
   {"name":"learning","directory":"/root/workspace/work/learning","also":[],"intent":"learning","repositories":[],"data":"owner","copy":"private","places":[
-    {"at":"/var/lib/learn-backend-arch","ends":"live"},
-    {"at":"/var/lib/learn-tutor","ends":"live"}
+    {"at":"/var/lib/learn-backend-arch","ends":"owner"},
+    {"at":"/var/lib/learn-tutor","ends":"owner"}
   ]},
   {"name":"host","directory":"/root/workspace/work/host","also":["/root/workspace/work/lead","/root/workspace/work/ws-opus56-brain"],"intent":"host","repositories":["lifecycle-platform","lifecycle-corpus","kcpalantir-dashboard"],"data":"none","copy":"open","places":[
     {"at":"/var/lib/postgresql","ends":"live"},

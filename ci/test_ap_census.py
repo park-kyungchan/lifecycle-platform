@@ -618,10 +618,10 @@ exit 1
         others = {r["name"]: {p["at"]: p["ends"] for p in mod.validate_places(r["places"])} for r in real_table if r["name"] != "host"}
         self.assertEqual(others, {
             "studio": {"/var/lib/studio": "live"},
-            "academy": {"/var/lib/ontology-platform/academy": "live", "/var/lib/gang-a": "live", "/var/lib/academy-read": "owner",
+            "academy": {"/var/lib/ontology-platform/academy": "owner", "/var/lib/gang-a": "owner", "/var/lib/academy-read": "owner",
                         "/var/lib/academy-gated-writes": "owner", "/root/workspace/private/academy-records": "owner"},
-            "phone": {"/var/lib/phoneagent": "live", "/var/lib/phoneworker": "live", "/var/lib/line-gateway": "live"},
-            "learning": {"/var/lib/learn-backend-arch": "live", "/var/lib/learn-tutor": "live"}})
+            "phone": {"/var/lib/phoneagent": "owner", "/var/lib/phoneworker": "owner", "/var/lib/line-gateway": "owner"},
+            "learning": {"/var/lib/learn-backend-arch": "owner", "/var/lib/learn-tutor": "owner"}})
 
     # spec: specs/ap/census.md#R5
     def test_the_real_table_names_nothing_below_a_place_of_pupils(self):
