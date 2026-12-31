@@ -60,6 +60,7 @@ DEFAULT_BIN_DIRS = ("/usr/local/bin", "/root/.local/bin")
 DEFAULT_PROC = "/proc"
 
 VALID_KINDS = frozenset({"helium", "claude", "runs", "work", "dumps"})
+PROTECTED_DAYS_KINDS = frozenset({"helium", "claude", "runs"})  # records of talks and papers of runs, never `work`
 CLOSED_UNIT_STATES = frozenset({"done", "merged", "dropped"})
 DUMP_DAILY_LOCK = ".dump-daily.lock"
 PG_DUMPS_KEEP_NEWEST = 3
@@ -163,7 +164,7 @@ def load_table(path=None):
     rows = []
     seen = set()
     for r in data["rows"]:
-        if not isinstance(r, dict) or set(r.keys()) != {"name", "units", "idle_days"}:
+        if not isinstance(r, dict) or set(r.keys()) - {"protected_days"} != {"name", "units", "idle_days"}:
             raise ValueError("invalid table row")
         name, units, idle_days = r["name"], r["units"], r["idle_days"]
         if not isinstance(name, str) or not name or name in seen:
@@ -172,8 +173,14 @@ def load_table(path=None):
             raise ValueError(f"invalid units kind: {units}")
         if type(idle_days) is not int or idle_days < 0:
             raise ValueError(f"invalid idle_days: {idle_days}")
+        row = {"name": name, "units": units, "idle_days": idle_days}
+        if "protected_days" in r:
+            days = r["protected_days"]
+            if units not in PROTECTED_DAYS_KINDS or type(days) is not int or days < max(1, idle_days):
+                raise ValueError(f"invalid protected_days: {days}")
+            row["protected_days"] = days
         seen.add(name)
-        rows.append({"name": name, "units": units, "idle_days": idle_days})
+        rows.append(row)
     return rows
 
 
@@ -305,8 +312,9 @@ def _git_env():
 
 
 # From scripts/ap-archive:3440-3460 (strips AP_SHELF_ROOT prefix before word check)
-def name_protected(path):
-    """Rule N: True when any component holds a protected ASCII word or path is at/below /root/workspace/private."""
+def name_protected(path, words=True):
+    """Rule N: True when any component holds a protected ASCII word or path is at/below /root/workspace/private.
+    Without `words` the word alone protects nothing; all else, a path that cannot be read too, still does."""
     if not isinstance(path, str) or not path:
         return True
     abs_p = path if path.startswith("/") else "/" + path
@@ -317,7 +325,7 @@ def name_protected(path):
     except (OSError, ValueError, UnicodeError):
         return True
     for cand in (_logical_path(abs_p), _logical_path(real_p)):
-        if any(_has_protected_word(c) for c in cand.split("/")):
+        if words and any(_has_protected_word(c) for c in cand.split("/")):
             return True
     for p in checked:
         pnorm = os.path.normpath(p)
@@ -377,19 +385,19 @@ def _decode_file_uri(raw_uri):
 
 
 # From scripts/ap-archive:3489-3497
-def _config_val_protected(val):
-    if _has_protected_word(val):
+def _config_val_protected(val, words=True):
+    if words and _has_protected_word(val):
         return True
     if val.startswith("/"):
-        return name_protected(val)
+        return name_protected(val, words)
     if val.lower().startswith("file://"):
         p = _decode_file_uri(val)
-        return p is None or name_protected(p)
+        return p is None or name_protected(p, words)
     return False
 
 
 # From scripts/ap-archive:3500-3517
-def _config_protected(raw):
+def _config_protected(raw, words=True):
     """Rule P: True when any location-bearing entry of `git config --list -z` holds a protected word or path."""
     for entry in raw.decode("utf-8", "surrogateescape").split("\x00"):
         if not entry:
@@ -398,7 +406,7 @@ def _config_protected(raw):
         low = key.lower()
         for suf in (".insteadof", ".pushinsteadof"):
             if low.startswith("url.") and low.endswith(suf) and len(low) > 4 + len(suf):
-                if _config_val_protected(key[4:-len(suf)]) or _config_val_protected(val):
+                if _config_val_protected(key[4:-len(suf)], words) or _config_val_protected(val, words):
                     return True
                 break
         else:
@@ -406,13 +414,13 @@ def _config_protected(raw):
                    for pre, suf in (("remote.", ".url"), ("remote.", ".pushurl"),
                                     ("submodule.", ".url"), ("includeif.", ".path"))) \
                     or low in ("core.worktree", "include.path"):
-                if _config_val_protected(val):
+                if _config_val_protected(val, words):
                     return True
     return False
 
 
 # From scripts/ap-archive:3520-3566
-def _single_repo_protected(path, git_env, commons=None):
+def _single_repo_protected(path, git_env, commons=None, words=True):
     """Rule P for one directory: True when its Git repo has a protected common dir or protected config entry,
     or on any failure except a confirmed non-repository with no `.git` entry up to `/`."""
     def git(*args):
@@ -428,12 +436,12 @@ def _single_repo_protected(path, git_env, commons=None):
             return False
         return True
     common = _rstrip_one_nl(top.stdout.decode("utf-8", "surrogateescape"))
-    if not common or not os.path.isabs(common) or name_protected(common):
+    if not common or not os.path.isabs(common) or name_protected(common, words):
         return True
     if commons is not None:
         commons.append(common)
     cfg = git("config", "--list", "--local", "--includes", "-z")
-    if cfg.returncode != 0 or _config_protected(cfg.stdout):
+    if cfg.returncode != 0 or _config_protected(cfg.stdout, words):
         return True
     wt_flag = git("config", "--local", "--no-includes", "--type=bool", "--get", "extensions.worktreeConfig")
     if wt_flag.returncode == 1 and not wt_flag.stdout and not wt_flag.stderr:
@@ -449,7 +457,7 @@ def _single_repo_protected(path, git_env, commons=None):
     if gdir_p.returncode != 0:
         return True
     gdir = _rstrip_one_nl(gdir_p.stdout.decode("utf-8", "surrogateescape"))
-    if not gdir or not os.path.isabs(gdir) or name_protected(gdir):
+    if not gdir or not os.path.isabs(gdir) or name_protected(gdir, words):
         return True
     try:
         os.lstat(os.path.join(gdir, "config.worktree"))
@@ -458,9 +466,18 @@ def _single_repo_protected(path, git_env, commons=None):
     except OSError:
         return True
     wt_cfg = git("config", "--list", "--worktree", "--includes", "-z")
-    if wt_cfg.returncode != 0 or _config_protected(wt_cfg.stdout):
+    if wt_cfg.returncode != 0 or _config_protected(wt_cfg.stdout, words):
         return True
     return False
+
+
+def _new_cache(words=True):
+    """The memo of one scan. With `words` false every check that takes this memo passes over protected words."""
+    return {"words": words, "parents": {}, "cwds": {}, "repos": {}, "cwd_check": {}}
+
+
+def _words_count(cache):
+    return cache is None or cache.get("words", True)
 
 
 # From scripts/ap-archive:3569-3625 (adds stop at AP_SHELF_ROOT when set)
@@ -469,6 +486,7 @@ def repo_protected(path, cache=None):
     if not isinstance(path, str) or "\x00" in path or not os.path.isabs(path) or not os.path.isdir(path):
         return True
     norm_key = os.path.normpath(path)
+    words = _words_count(cache)
     if cache is not None:
         rcache = cache.setdefault("repos", {})
         if norm_key in rcache:
@@ -479,7 +497,7 @@ def repo_protected(path, cache=None):
         written = norm_key
         real = os.path.realpath(path)
         commons = []
-        if _single_repo_protected(real, git_env, commons):
+        if _single_repo_protected(real, git_env, commons, words):
             res = True
         else:
             seen = set()
@@ -513,7 +531,7 @@ def repo_protected(path, cache=None):
                                 is_repo = found == 3
                             if is_repo:
                                 found_commons = []
-                                if _single_repo_protected(cur, git_env, found_commons):
+                                if _single_repo_protected(cur, git_env, found_commons, words):
                                     res = True
                                     break
                                 queue.extend(found_commons)
@@ -538,9 +556,10 @@ def _cwd_protected(v, cache=None):
     """True when a session/conversation cwd fails N/P."""
     if not isinstance(v, str) or "\x00" in v or not os.path.isabs(v):
         return True
+    words = _words_count(cache)
     try:
         v.encode("utf-8")
-        if name_protected(v):
+        if name_protected(v, words):
             return True
         fs_v = _prefixed(v) if _root_prefix() and not v.startswith(_root_prefix() + "/") and v != _root_prefix() else v
         try:
@@ -571,7 +590,7 @@ def _cwd_protected(v, cache=None):
             if not os.path.isdir(cur):
                 return True
             real_parent = os.path.realpath(cur)
-            if name_protected(real_parent) or name_protected(os.path.join(real_parent, *reversed(tail))):
+            if name_protected(real_parent, words) or name_protected(os.path.join(real_parent, *reversed(tail)), words):
                 return True
             return repo_protected(real_parent, cache=cache)
     except (OSError, ValueError, UnicodeError, RecursionError, subprocess.SubprocessError):
@@ -1919,6 +1938,7 @@ def _inspect_unit(unit, open_inos, by_mtime=False):
         "newest_ns": None,
         "path_bad": False,
         "is_open": False,
+        "name_word": False,
         "name_prot": False,
         "has_keyfile": False,
         "repos": [],
@@ -1941,8 +1961,8 @@ def _inspect_unit(unit, open_inos, by_mtime=False):
             info["newest_ns"] = ts
 
     def note_name(p):
-        if not info["name_prot"] and _PROTECTED_RE.search(_logical_path(p)):
-            info["name_prot"] = True
+        if not info["name_word"] and _PROTECTED_RE.search(_logical_path(p)):
+            info["name_word"] = True
 
     def check_private(p):
         if info["name_prot"]:
@@ -2034,6 +2054,52 @@ def _inspect_unit(unit, open_inos, by_mtime=False):
     return info
 
 
+def _unit_protected(unit, info, conv_state, ctx, cache):
+    """Gate rule 5. A `cache` made with `words=False` asks what would still protect the unit without any protected word."""
+    words = _words_count(cache)
+    if (
+        unit.get("force_protected")
+        or (words and info["name_word"])
+        or info["name_prot"]
+        or not ctx["held_ok"]
+        or not ctx["wt_ok"]
+        or any(name_protected(p, words) for p in unit["paths"])
+    ):
+        return True
+    held = ctx["held"]
+    pwts = ctx["protected_wts"]
+    for p in unit["paths"]:
+        if _path_matches_held(p, held, cache, include_ancestors=True):
+            return True
+        if _path_matches_worktrees(p, pwts, include_ancestors=True):
+            return True
+    if unit["kind"] == "claude":
+        proj = os.path.basename(os.path.dirname(unit["jsonl_path"]))
+        if proj and os.path.dirname(unit["jsonl_path"]).endswith("/projects/" + proj):
+            for _, _, slugs in held:
+                if any(proj == slug or proj.startswith(slug + "-") for slug in slugs):
+                    return True
+        if _session_cwds_protected(unit["jsonl_path"], unit["session_dir"], held, pwts, cache):
+            return True
+    elif unit["kind"] == "helium":
+        if conv_state != "ok" or _agy_session_protected(unit["db_abs"], held, pwts, cache):
+            return True
+    elif unit["kind"] in ("runs", "work"):
+        if _unit_cwds_protected(info["run_jsons"], info["jsonls"], held, pwts, cache):
+            return True
+        idir = ctx["store"]["unit_intent_dirs"].get(unit["unit_key"]) if unit.get("unit_key") else None
+        if idir and (
+            _path_matches_held(idir, held, cache)
+            or _path_matches_worktrees(idir, pwts)
+            or _cwd_protected_cached(idir, cache)
+        ):
+            return True
+    for repo_dir in info["repos"]:
+        if repo_protected(repo_dir, cache=cache):
+            return True
+    return False
+
+
 def evaluate_unit(row, unit, ctx, now_ns, by_mtime=False):
     """Apply the 8 gate rules in order; returns the JSONL output dict for this unit."""
     proc = ctx["proc"]
@@ -2046,6 +2112,9 @@ def evaluate_unit(row, unit, ctx, now_ns, by_mtime=False):
         datetime.datetime.fromtimestamp(newest_ns / 1e9, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if newest_ns is not None else None
     )
+
+    protected_days = row.get("protected_days")
+    old = protected_days is not None and newest_ns is not None and newest_ns <= now_ns - protected_days * DAY_NS
 
     conv_state = None
     if unit["kind"] == "helium":
@@ -2060,8 +2129,11 @@ def evaluate_unit(row, unit, ctx, now_ns, by_mtime=False):
             "newest": newest_str,
             "go": reason == "ok",
             "reason": reason,
+            "old": old,
+            "word": word_only,
         }
 
+    word_only = False
     # 1. path
     if info["path_bad"] or conv_state == "bad_path":
         return verdict("path")
@@ -2099,47 +2171,11 @@ def evaluate_unit(row, unit, ctx, now_ns, by_mtime=False):
     # 4. named
     if is_named(unit["paths"], ctx["named"]):
         return verdict("named")
-    # 5. protected
-    if (
-        unit.get("force_protected")
-        or info["name_prot"]
-        or not ctx["held_ok"]
-        or not ctx["wt_ok"]
-        or any(name_protected(p) for p in unit["paths"])
-    ):
-        return verdict("protected")
-    cache = ctx["cache"]
-    held = ctx["held"]
-    pwts = ctx["protected_wts"]
-    for p in unit["paths"]:
-        if _path_matches_held(p, held, cache, include_ancestors=True):
+    # 5. protected; what only a protected word holds goes once its newest write is `protected_days` old
+    if _unit_protected(unit, info, conv_state, ctx, ctx["cache"]):
+        if not old or _unit_protected(unit, info, conv_state, ctx, ctx.setdefault("cache_no_words", _new_cache(words=False))):
             return verdict("protected")
-        if _path_matches_worktrees(p, pwts, include_ancestors=True):
-            return verdict("protected")
-    if unit["kind"] == "claude":
-        proj = os.path.basename(os.path.dirname(unit["jsonl_path"]))
-        if proj and os.path.dirname(unit["jsonl_path"]).endswith("/projects/" + proj):
-            for _, _, slugs in held:
-                if any(proj == slug or proj.startswith(slug + "-") for slug in slugs):
-                    return verdict("protected")
-        if _session_cwds_protected(unit["jsonl_path"], unit["session_dir"], held, pwts, cache):
-            return verdict("protected")
-    elif unit["kind"] == "helium":
-        if conv_state != "ok" or _agy_session_protected(unit["db_abs"], held, pwts, cache):
-            return verdict("protected")
-    elif unit["kind"] in ("runs", "work"):
-        if _unit_cwds_protected(info["run_jsons"], info["jsonls"], held, pwts, cache):
-            return verdict("protected")
-        idir = ctx["store"]["unit_intent_dirs"].get(unit["unit_key"]) if unit.get("unit_key") else None
-        if idir and (
-            _path_matches_held(idir, held, cache)
-            or _path_matches_worktrees(idir, pwts)
-            or _cwd_protected_cached(idir, cache)
-        ):
-            return verdict("protected")
-    for repo_dir in info["repos"]:
-        if repo_protected(repo_dir, cache=cache):
-            return verdict("protected")
+        word_only = True
     # 6. store
     if store_blocks(unit, ctx["store"]):
         return verdict("store")
@@ -2150,6 +2186,9 @@ def evaluate_unit(row, unit, ctx, now_ns, by_mtime=False):
     if info["has_keyfile"]:
         return verdict("keyfile")
     return verdict("ok")
+
+
+PLAN_FIELDS = ("row", "paths", "bytes", "files", "newest", "go", "reason")
 
 
 def run_plan(rows, row_filter=None, now_ns=None):
@@ -2172,13 +2211,18 @@ def run_plan(rows, row_filter=None, now_ns=None):
         "protected_wts": pwts,
         "wt_ok": wt_ok,
         "store": load_store_state(),
-        "cache": {"parents": {}, "cwds": {}, "repos": {}, "cwd_check": {}},
+        "cache": _new_cache(),
     }
+    # What would still protect a unit if held-paths.json and protected-worktrees.json named nothing?
+    no_lists = dict(ctx, held=(), protected_wts=(), cache=_new_cache(words=False), cache_no_words=_new_cache(words=False))
     results = []
     for row in selected:
         units = discover_row(row["units"], ctx["store"], now_ns)
         for u in units:
-            results.append(evaluate_unit(row, u, ctx, now_ns))
+            item = evaluate_unit(row, u, ctx, now_ns)
+            if item["old"] and item["reason"] == "protected":
+                item["listed"] = evaluate_unit(row, u, no_lists, now_ns)["reason"] != "protected"
+            results.append(item)
     return selected, results
 
 
@@ -2196,6 +2240,18 @@ def format_text(selected_rows, results):
         lines.append(
             f"{row['name']}: go {len(gos)} units ({go_bytes} bytes), stay {len(stays)} units ({stay_bytes} bytes)"
         )
+        if "protected_days" in row:
+            old = [x for x in stays if x["old"]]
+            why = {}
+            for x in old:
+                r = "protected by a listed path" if x.get("listed") else x["reason"]
+                why[r] = why.get(r, 0) + 1
+            word = [x for x in gos if x["word"]]
+            lines.append(
+                f"  {row['protected_days']} days old or more and staying: {len(old)} units ({sum(x['bytes'] for x in old)} bytes)"
+                + "".join(f"{', ' if i else ': '}{r} {n}" for i, (r, n) in enumerate(sorted(why.items())))
+                + f"; going though a protected word stands there: {len(word)} units ({sum(x['bytes'] for x in word)} bytes)"
+            )
         for label, group in (("go", gos), ("stay", stays)):
             top = sorted(group, key=lambda x: (-x["bytes"], x["paths"][0]))[:10]
             if top:
@@ -4190,7 +4246,7 @@ def _refresh_row_facts(row, by_mtime=False, state=None):
         "protected_wts": pwts,
         "wt_ok": wt_ok,
         "store": store,
-        "cache": {"parents": {}, "cwds": {}, "repos": {}, "cwd_check": {}},
+        "cache": _new_cache(),
     }
     if by_mtime:
         ctx["gone_paths"] = _load_gone_paths(state if state is not None else ShelfState())
@@ -4219,7 +4275,7 @@ def _discover_all_with_plan(rows, row_filter=None, by_mtime=False, now_ns=None, 
         "protected_wts": pwts,
         "wt_ok": wt_ok,
         "store": load_store_state(),
-        "cache": {"parents": {}, "cwds": {}, "repos": {}, "cwd_check": {}},
+        "cache": _new_cache(),
     }
     if by_mtime:
         ctx["gone_paths"] = _load_gone_paths(state if state is not None else ShelfState())
@@ -4454,6 +4510,8 @@ def cmd_put(paths, row_name, limit_bytes, by_mtime, apply_flag):
                 else:
                     pr = _prepare_unit(row, fresh_u, stamp_compact)
                 pr["newest"] = fresh_v["newest"]
+                if fresh_v.get("word"):  # such a talk may begin with a pupil's name, and `find` prints the card
+                    pr["first_line"] = ""
                 preps.append(pr)
             if not preps:
                 continue
@@ -4840,6 +4898,8 @@ def cmd_pass():
                         reasons["io_error"] = reasons.get("io_error", 0) + 1
                         continue
                     pr["newest"] = fresh_v["newest"]
+                    if fresh_v.get("word"):  # such a talk may begin with a pupil's name, and `find` prints the card
+                        pr["first_line"] = ""
                     preps.append(pr)
                 if stop_early or not preps:
                     continue
@@ -5005,7 +5065,7 @@ def main(argv=None):
             return 2
         if as_json:
             for item in results:
-                sys.stdout.write(dumps(item) + "\n")
+                sys.stdout.write(dumps({k: item[k] for k in PLAN_FIELDS}) + "\n")
         else:
             text = format_text(selected_rows, results)
             if text:

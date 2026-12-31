@@ -632,6 +632,120 @@ class TestApShelfPlan(unittest.TestCase):
         cres_unr = self._plan(row="claude")
         self.assertEqual(self._by_name(cres_unr, f"{other_id}.jsonl")["reason"], "proc")
 
+    def _claude_session(self, sid, cwd, project="-root-workspace-work-safe-proj"):
+        proj = self.root / "root/.claude/projects" / project
+        proj.mkdir(parents=True, exist_ok=True)
+        f = proj / f"{sid}.jsonl"
+        f.write_text(json.dumps({"cwd": cwd}) + "\n", encoding="utf-8")
+        return f
+
+    def _review(self, name, cwd="/root/workspace/work/lessons"):
+        d = self.root / "var/lib/agent-platform/reviews" / name
+        d.mkdir(parents=True)
+        (d / "x.run.json").write_text(json.dumps({"cwd": cwd}), encoding="utf-8")
+        return d
+
+    # spec: specs/ap/shelf.md#R1
+    def test_protected_days_belongs_to_the_table(self):
+        days = {r["name"]: r.get("protected_days") for r in self.shelf.load_table(str(TABLE))}
+        self.assertEqual(days, {"helium": 30, "claude": 30, "runs": 30, "work": None, "dumps": None})
+        path = self.tmp / "table.json"
+        row = {"name": "x", "units": "claude", "idle_days": 3}
+        for units, value, good in (("claude", 45, True), ("claude", 3, True), ("work", 30, False), ("dumps", 30, False),
+                                   ("claude", 2, False), ("claude", "30", False), ("claude", True, False), ("claude", None, False)):
+            path.write_text(json.dumps({"rows": [dict(row, units=units, protected_days=value)]}), encoding="utf-8")
+            if good:
+                self.assertEqual(self.shelf.load_table(str(path))[0]["protected_days"], value)
+            else:
+                with self.assertRaises(ValueError, msg=(units, value)):
+                    self.shelf.load_table(str(path))
+        path.write_text(json.dumps({"rows": [dict(row, other=1)]}), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.shelf.load_table(str(path))
+
+    # spec: specs/ap/shelf.md#R25
+    def test_what_only_a_word_protects_goes_after_thirty_days(self):
+        sid, by_name, conv = (f"{c * 8}-{c * 4}-{c * 4}-{c * 4}-{c * 12}" for c in "abc")
+        self._claude_session(sid, "/root/workspace/work/lessons")
+        self._claude_session(by_name, "/root/workspace/work/safe-proj", project="-root-workspace-work-academy")
+        cli = self.root / "root/.gemini/antigravity-cli"
+        _make_agy_db(cli / f"conversations/{conv}.db", "file:///root/workspace/work/students")
+        repo = self.root / "root/workspace/work/plain"
+        _make_git_repo(repo, remote_url="https://example.invalid/org/academy-things.git", bare_parent=self.tmp / "plain.bare.git")
+        self._review("rev-cwd")
+        self._review("rev-repo", cwd="/root/workspace/work/plain/sub")
+        self._review("rev-studio", cwd="/root/workspace/work/safe-proj")
+        unit = self.root / "var/lib/agent-platform/units/u-prot"
+        unit.mkdir()
+        (unit / "note.txt").write_text("ok\n", encoding="utf-8")
+        self._make_work("my-edu-notes")
+        _make_fake_ont(
+            self.bin_dir,
+            intents=[_obj("intent", "i-prot", {"status": "met", "directory": "/root/workspace/work/lessons"})],
+            units=[_obj("unit", "u-prot", {"state": "done", "intent": {"object_type": "intent", "native_key": "i-prot"}})],
+        )
+        names = (f"{sid}.jsonl", f"{by_name}.jsonl", f"{conv}.db", "rev-cwd", "rev-repo", "rev-studio", "u-prot")
+        young = self._plan(now_ns=time.time_ns() + 30 * DAY_NS - 3600 * 10**9)
+        old = self._plan(now_ns=time.time_ns() + 30 * DAY_NS)
+        for name in names:
+            self.assertEqual(self._by_name(young, name)["reason"], "protected", name)
+            item = self._by_name(old, name)
+            self.assertEqual((item["go"], item["reason"], item["word"]), (True, "ok", True), name)
+        # The row `work` has no such day: its word holds for good
+        ever = self._plan(row="work", now_ns=time.time_ns() + 4000 * DAY_NS)
+        self.assertEqual(self._by_name(ever, "my-edu-notes")["reason"], "protected")
+
+    # spec: specs/ap/shelf.md#R25
+    def test_every_other_reason_still_holds_an_old_unit_with_a_word(self):
+        held_file = self.root / "var/lib/agent-platform/archive/held-paths.json"
+        wt_file = self.root / "etc/agent-platform/protected-worktrees.json"
+        sid, nocwd, held_slug = (f"{c * 8}-{c * 4}-{c * 4}-{c * 4}-{c * 12}" for c in "abc")
+        self._claude_session(sid, "/root/workspace/work/lessons/a")
+        (self._claude_session(nocwd, "/x", project="-root-workspace-work-lessons-b")).write_text('{"msg":"ok"}\n', encoding="utf-8")
+        self._claude_session(held_slug, "/root/workspace/work/safe-proj", project="-root-workspace-work-edu-held")
+        (self._review("lesson-real") / "Try" / "Real").mkdir(parents=True)
+        (self._review("lesson-bad") / "b.run.json").write_text("{bad json", encoding="utf-8")
+        self._review("lesson-private", cwd="/root/workspace/private/x")
+        self._review("lesson-listed-cwd", cwd="/root/workspace/work/lessons/wt")
+        self._review("lesson-listed-unit", cwd="/root/workspace/work/safe-proj")
+        (self._review("lesson-key") / "auth.json").write_text("{}", encoding="utf-8")
+        _make_git_repo(self._review("lesson-git") / "repo", bare_parent=self.tmp / "g.bare.git")
+        broken = self.root / "root/workspace/work/broken"
+        broken.mkdir()
+        (broken / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+        self._review("lesson-broken-repo", cwd="/root/workspace/work/broken")
+        opened = self._review("lesson-open")
+        (self.root / "proc/4242/fd").mkdir(parents=True)
+        os.symlink(str(opened / "x.run.json"), str(self.root / "proc/4242/fd/3"))
+        os.symlink(str(self.tmp), str(self.root / "proc/4242/cwd"))
+        self._review("lesson-named")
+        (self.root / "etc/cron.d/job").write_text("0 * * * * root /var/lib/agent-platform/reviews/lesson-named/run\n", encoding="utf-8")
+        self._review("lesson-hold")
+        self._review("lesson-free")
+        held_file.write_text(json.dumps({"schema_version": 1, "held": [
+            "/root/workspace/work/lessons/a", "/root/workspace/work/edu-held", "/var/lib/agent-platform/reviews/lesson-listed-unit"]}), encoding="utf-8")
+        wt_file.write_text(json.dumps({"paths": ["/root/workspace/work/lessons/wt"]}), encoding="utf-8")
+        _make_fake_ont(self.bin_dir, holds=[_obj("hold", "h1", {"status": "active", "effect": "keep lesson-hold", "subject": None})])
+        now = time.time_ns() + 400 * DAY_NS
+        want = {f"{sid}.jsonl": "protected", f"{nocwd}.jsonl": "protected", f"{held_slug}.jsonl": "protected", "lesson-real": "protected",
+                "lesson-bad": "protected", "lesson-private": "protected", "lesson-listed-cwd": "protected", "lesson-listed-unit": "protected",
+                "lesson-broken-repo": "protected", "lesson-key": "keyfile", "lesson-git": "git", "lesson-open": "open",
+                "lesson-named": "named", "lesson-hold": "store", "lesson-free": "ok"}
+        res = self._plan(now_ns=now)
+        self.assertEqual({n: self._by_name(res, n)["reason"] for n in want}, want)
+        # The summary says how many old ones stay and why
+        rows = self.shelf.load_table(str(TABLE))
+        text = self.shelf.format_text(*self.shelf.run_plan(rows, now_ns=now)).splitlines()
+        summary = [x for x in text if x.startswith("  30 days old or more and staying")]
+        self.assertEqual([x.split(" (")[0] for x in summary], ["  30 days old or more and staying: 0 units", "  30 days old or more and staying: 3 units", "  30 days old or more and staying: 11 units"])
+        self.assertIn(": protected 1, protected by a listed path 2;", summary[1])
+        self.assertIn(": git 1, keyfile 1, named 1, open 1, protected 4, protected by a listed path 2, store 1; going though a protected word stands there: 1 units", summary[2])
+        # Lists that cannot be read, or a held list over its limit, hold every one of them
+        for raw in ("{", json.dumps({"schema_version": 1, "held": [f"/root/workspace/work/h{i}" for i in range(201)]})):
+            held_file.write_text(raw, encoding="utf-8")
+            with mock.patch("sys.stderr", new_callable=io.StringIO):
+                self.assertEqual(self._by_name(self._plan(now_ns=now), "lesson-free")["reason"], "protected")
+
 
 if __name__ == "__main__":
     unittest.main()

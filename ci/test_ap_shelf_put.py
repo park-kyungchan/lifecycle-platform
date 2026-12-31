@@ -1714,6 +1714,74 @@ class ApShelfPutTest(unittest.TestCase):
         self.assertEqual([[x[1]["paths"][0] for x in g] for g in g_skip], [["/w/small"]])
         self.assertEqual(r3, {"budget": 1})
 
+    # spec: specs/ap/shelf.md#R25
+    # spec: specs/ap/shelf.md#R20
+    def test_old_unit_with_a_word_leaves_only_with_its_proved_copy_and_no_first_line(self):
+        sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        proj = self.root / "root/.claude/projects/-root-workspace-work-academy"
+        (proj / sid / "subagents").mkdir(parents=True)
+        talk, sub = proj / f"{sid}.jsonl", proj / sid / "subagents/agent-1.jsonl"
+        said = {"type": "user", "cwd": "/root/workspace/work/lessons", "message": {"role": "user", "content": FIRST_LINE_SENTINEL}}
+        for f in (talk, sub):
+            f.write_text(json.dumps(said) + "\n" + SECOND_LINE_SENTINEL + "\n", encoding="utf-8")
+        plain = proj.parent / "-root-workspace-work-plain" / "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.jsonl"
+        plain.parent.mkdir()
+        plain.write_text(json.dumps(dict(said, cwd="/root/workspace/work/plain", message={"role": "user", "content": "plain words"})) + "\n", encoding="utf-8")
+        snap = _tree_snapshot(proj)
+
+        def at(days):
+            dt = datetime.datetime.fromtimestamp(time.time() + days * DAY_S, tz=datetime.timezone.utc)
+            return self._fake_clock_patches(dt.replace(hour=15, minute=0, second=0, microsecond=0))
+
+        def run(clock, *args):
+            with clock[0], clock[1], clock[2], clock[3]:
+                return self._capture_call(self.shelf.main, list(args))
+
+        # Younger than 30 days: the pass takes the plain talk and leaves the one with the word
+        early = at(20)
+        later = at(40)
+        rc, out, err = run(early, "pass")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["units"], 1)
+        self.assertFalse(plain.exists())
+        self.assertEqual(_tree_snapshot(proj), snap)
+
+        # 30 days old, but the copy on Drive is damaged: nothing here goes
+        orig_stream = self.shelf.stream_upload
+
+        def damaged(*args, **kwargs):
+            res = orig_stream(*args, **kwargs)
+            obj = [p for p in self._drive_objects() if p.name.startswith("claude-")][-1]
+            data = bytearray(obj.read_bytes())
+            data[-1] ^= 0xFF
+            obj.write_bytes(bytes(data))
+            return res
+
+        with mock.patch.object(self.shelf, "stream_upload", side_effect=damaged):
+            rc, out, err = run(later, "pass")
+        self.assertEqual(json.loads(out)["units"], 0)
+        self.assertEqual(_tree_snapshot(proj), snap)
+
+        # With a good copy it goes; neither the card, the journal nor find holds a word of the talk
+        rc, out, err = run(at(41), "pass")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["units"], 1)
+        self.assertFalse(talk.exists() or sub.exists() or (proj / sid).exists())
+        card = [c for c in self._latest_cards().values() if c["state"] == "gone" and str(talk) in c["paths"]][0]
+        self.assertEqual(card["first_line"], "")
+        rc, found, _ = run(later, "find", "academy", "--all")
+        self.assertIn(card["id"], found)
+        for text in (out, err, found, (self.state / "cards.jsonl").read_text(encoding="utf-8")):
+            self.assertNotIn(FIRST_LINE_SENTINEL, text)
+            self.assertNotIn(SECOND_LINE_SENTINEL, text)
+        self.assertIn("plain words", (self.state / "cards.jsonl").read_text(encoding="utf-8"))
+
+        # The restored talk is equal, file by file
+        into = self.tmp / "scratch-restore"
+        rc, _, err = run(later, "get", card["id"], "--into", str(into))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(_tree_snapshot(into / str(proj).lstrip("/")), snap)
+
     # spec: specs/ap/shelf.md#R24
     def test_the_units(self):
         svc, tmr = ((REPO / "deploy" / f"ap-shelf.{x}").read_text(encoding="utf-8").splitlines() for x in ("service", "timer"))
