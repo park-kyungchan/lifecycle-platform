@@ -70,7 +70,7 @@ Purpose: a failed unit, a red delivery, a stale backup, a changed login setting,
   A root that does not exist is no source;
   no passwd entry for the effective user, a root, or a directory under it, that exists and cannot be listed, an entry that cannot be examined, or a record that cannot be opened or read (R15) makes the detector `unreadable`;
   a record gone since its listing is passed over.
-  (b) Each line of a record (the bytes before a line feed) is judged first by the five case-sensitive forms of `crates/ap/src/scan.rs` `form`, narrowed in `record_scan.rs` only (`scan.rs` stays wide for pull requests and requests): `private_key` (header `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`, keeping only a span holding a run of at least 40 bytes of `A-Za-z0-9+/` after the header line, skipping JSON one-letter escapes);
+  (b) Each line of a record (the bytes before a line feed) is judged first by the five case-sensitive forms of `crates/ap/src/scan.rs` `form`, narrowed in `record_scan.rs` only (`scan.rs` stays wide for pull requests and requests): `private_key` (header `-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`, keeping only a span holding a run of at least 40 bytes of `A-Za-z0-9+/` after the header line, skipping JSON one-letter escapes and reading an escaped `/` as `/`);
   `github_token` (`github_pat_` only at 93 bytes or more in all, `gh[opsur]_` at exactly 40 bytes only when its last 6 bytes are the zlib CRC-32 of the 30 bytes after the prefix in base 62 `0-9A-Za-z` left-padded with `0`, longer `gh[opsur]_` kept);
   `model_key` (`AIza` dropped only inside a base64 text, with at least 40 bytes of `A-Za-z0-9+/` directly on both sides);
   `tailnet_key` (unchanged);

@@ -8083,6 +8083,22 @@ fn transcripts_record_forms_table() {
         ),
         // 4. private_key
         (
+            "key whose slashes are escaped pass",
+            format!(
+                "{pem_b}\\n{}\\n{pem_e}",
+                "MIIEowIBAAKCAQEA/3r9x7y5z1A2b4C6/8E0fG+ab4C6d8E0".replace('/', "\\/")
+            ),
+            Some("private_key"),
+        ),
+        (
+            "key whose slashes are escaped twice pass",
+            format!(
+                "{pem_b}\\\\n{}\\\\n{pem_e}",
+                "MIIEowIBAAKCAQEA/3r9x7y5z1A2b4C6/8E0fG+ab4C6d8E0".replace('/', "\\\\\\/")
+            ),
+            Some("private_key"),
+        ),
+        (
             "pem 40 pass",
             format!("{pem_b}\\n{b64_40}\\n{pem_e}"),
             Some("private_key"),

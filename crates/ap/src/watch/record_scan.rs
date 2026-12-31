@@ -85,8 +85,14 @@ fn key_body(v: &[u8]) -> bool {
     };
     let (mut i, mut run) = (11 + close + 5, 0);
     while i < v.len() {
-        if v[i] == b'\\' && v.get(i + 1).is_some_and(|b| b"nrtbf".contains(b)) {
-            (run, i) = (0, i + 2);
+        if v[i] == b'\\' {
+            // An escaped slash belongs to the key; an escaped line end or any other parts it.
+            i += v[i..].iter().take_while(|b| **b == b'\\').count();
+            match v.get(i) {
+                Some(b'/') => {}
+                Some(b) if b"nrtbf".contains(b) => (run, i) = (0, i + 1),
+                _ => run = 0,
+            }
         } else if v[i].is_ascii_alphanumeric() || v[i] == b'+' || v[i] == b'/' {
             run += 1;
             if run >= 40 {
