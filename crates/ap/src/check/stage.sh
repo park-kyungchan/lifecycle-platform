@@ -769,7 +769,7 @@ def handle(c):
             now = time.monotonic()
             if now >= td: c.sendall(b"timeout\n"); return
             if now >= qd:
-                c.sendall((f"memory_low {0 if avail is None else avail} {min_avail_mb}\n" if not mem_ok else "queue_timeout\n").encode("ascii")); return
+                c.sendall(("queue_timeout\n" if free_fd is None else f"memory_low {0 if avail is None else avail} {min_avail_mb}\n").encode("ascii")); return
             time.sleep(min(0.25, max(0.01, qd - now)))
     except OSError: pass
     finally:
