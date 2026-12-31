@@ -23,10 +23,10 @@ This is the one list of them. Strong is the first group of `reviews.rank` in `/e
 | --- | --- | --- | --- |
 | "a fresh light run reads only what the worker will see" | [orders.md](orders.md) | An order to it goes out without this reading; it opens the sources itself and names what it could not see. | It settles the open points about the way itself, so a run before it only costs time. |
 | "the cases that decide, one line each" | [orders.md](orders.md) | It gets the goal and how the result is judged, and finds the cases itself; they are still tests that fail on the base and are not weakened. | Steps and cases written out beforehand lead it to the solution we already had in mind. |
-| "only the context and tools it needs" | [orders.md](orders.md) | On this server it gets the places instead of quoted text, and may read further; every "must not" still stands in the order. | It finds what matters in the source, and a quotation can be stale. |
+| "only the context and tools it needs" | [orders.md](orders.md) | On this server it gets the places instead of quoted text, and may read further; its tools stay those it needs, and every "must not" still stands in the order. | It finds what matters in the source, and a quotation can be stale. |
 | "try it in a scratch directory for at most 30 minutes" | [SKILL.md](../SKILL.md) | It goes on as long as a score or a failing test shows progress. | It plans and checks for long before the result shows, and a fixed time cuts that off. |
 
-A pull request made this way has a line that begins `Skipped for a strong model:` and names the rows, so that the changes under this list can be found and their repairs counted.
+The order names the rows it uses and asks for this: the pull request has a line that begins `Skipped for a strong model:` and names the same rows, so that the changes under this list can be found and their repairs counted.
 
 ## Where it runs
 

@@ -519,7 +519,7 @@ class SkippableRules(unittest.TestCase):
             if not lines:
                 found.append("rule_not_in_its_file")
             guarded = any(name == file and all(w.lower() in l.lower() for w in need) for file, _, need in self.owner_rules() for l in lines)
-            if guarded or self.NEVER.search(f"{name} {words}"):
+            if guarded or self.NEVER.search(" ".join([name, words, *lines])):
                 found.append("rule_never_skipped")
         return found
 
