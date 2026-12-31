@@ -23430,6 +23430,13 @@ fn run_object_r1_author_lineage_without_intent_opens_and_closes_run() {
             "academy/fix-1",
             "ac.md",
         ),
+        (
+            "park-kyungchan/academy-tools",
+            "https://github.com/park-kyungchan/academy-tools.git",
+            "implementer",
+            "academy/tools-1",
+            "at.md",
+        ),
     ] {
         let mut f = Fake::new();
         f.ont = Some(FakeOnt::with(&[]));

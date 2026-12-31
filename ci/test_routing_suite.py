@@ -692,13 +692,15 @@ class Deny(unittest.TestCase):
         wt = "/root/workspace/work/*/wt/education-platform*"
         acad = "/root/workspace/platforms/academy-platform"
         acad_wt = "/root/workspace/work/*/wt/academy-platform*"
+        tools = "/root/workspace/platforms/academy-tools"
+        tools_wt = "/root/workspace/work/*/wt/academy-tools*"
         want = (["/root/workspace/work/edu-*"]
-                + ["%s/%s" % (base, d) for base in (edu, wt, acad, acad_wt)
+                + ["%s/%s" % (base, d) for base in (edu, wt, acad, acad_wt, tools, tools_wt)
                    for d in ("context", "apps", "modules", "migration")]
                 + ["~/.claude*/projects/*edu-*", "~/.claude*/projects/*education-platform*",
-                   "~/.claude*/projects/*academy-platform*"])
+                   "~/.claude*/projects/*academy-platform*", "~/.claude*/projects/*academy-tools*"])
         self.assertEqual(want, load_module().DENY)
-        self.assertEqual(len(want), 20)
+        self.assertEqual(len(want), 29)
 
 
 class WorkDirs(unittest.TestCase):

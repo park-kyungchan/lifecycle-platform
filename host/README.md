@@ -163,8 +163,8 @@ counts the corpus every day.
 not a full clone.** The open copy leaves `.git` out and bundles unpushed commits
 only from three repositories (`specs/ap/archive.md` R67); the private copy takes
 the `.git` of `platforms/studio` whole. So commits that exist only in a clone in
-an open home are in no copy, and neither are those of `academy-platform` and
-`phone-harness-workspace` until they are pushed. A program without a remote keeps its own repository in its home
+an open home are in no copy, and neither are those of `academy-tools` and
+`phone-harness-workspace` until they are pushed. The old `academy-platform` is private and takes no new work; its history is in the bundle `academy-platform-history`. A program without a remote keeps its own repository in its home
 (`learning/program`, copied with its `.git`).
 
 **The checks** (`git/hooks/pre-commit` and `git/hooks/pre-push`) read the roster
@@ -277,8 +277,7 @@ case, login, token, port, `www.`, `.git` and last slash, in the https, `ssh://` 
 `agents.publicRoot` value in a clone cannot loosen the rule: every value must match.
 A clone outside the scopes gets the hooks when a remote's `url` names the repository
 in the lower-case form; it gets none when it only pushes to a bare address, or names
-the repository only in `pushurl`. When the first commit of the new repository exists,
-put its full id in the place of `PENDING_ROOT`.
+the repository only in `pushurl`. The root commit of `park-kyungchan/academy-tools` is recorded as `380b1c3b2b48cefe079a876a1a020f8c4d482ec6`.
 
 **Install and undo** (the Lead, after a merge). Check that at least one roster
 file matching `/var/lib/agent-platform/private/pupil-terms/roster*.json` (for

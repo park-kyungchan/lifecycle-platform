@@ -2,7 +2,7 @@
   {"name":"studio","directory":"/root/workspace/work/studio","also":["/root/workspace/work/studio-music-art"],"intent":"studio-music-art","repositories":["studio"],"data":"pupils","copy":"open","places":[
     {"at":"/var/lib/studio","ends":"live"}
   ]},
-  {"name":"academy","directory":"/root/workspace/work/academy","also":["/root/workspace/work/edu-lessons","/root/workspace/work/edu-lesson-marble"],"intent":"academy","repositories":["academy-platform"],"data":"pupils","copy":"private","places":[
+  {"name":"academy","directory":"/root/workspace/work/academy","also":["/root/workspace/work/edu-lessons","/root/workspace/work/edu-lesson-marble"],"intent":"academy","repositories":["academy-tools","academy-platform"],"data":"pupils","copy":"private","places":[
     {"at":"/var/lib/ontology-platform/academy","ends":"owner"},
     {"at":"/var/lib/gang-a","ends":"owner"},
     {"at":"/var/lib/academy-read","ends":"owner"},

@@ -63,7 +63,7 @@ TREE, ORDER, REQUEST, RECORD, ERRORS, ANSWER, EXIT = "tree", "order.md", "reques
 LEDGER, TAKEN, PATCH = "ledger.jsonl", "taken", "back.patch"
 
 # Repositories that hold or held pupils' data, whatever a line of hands.json forgets to say.
-PUPILS = ("park-kyungchan/academy-platform", "park-kyungchan/education-platform")  # the second is its old name (specs/ap/policy.md R30)
+PUPILS = ("park-kyungchan/academy-platform", "park-kyungchan/education-platform", "park-kyungchan/academy-tools")  # the second is the old name of the first (specs/ap/policy.md R30); the third is the public successor
 PLANS_DIR = "/var/lib/agent-platform/plans"  # receipts, <digest>.json; AP_PLANS_DIR names another place; read by lead-review
 POLICY = "/etc/agent-platform/policy.json"   # front_end.paths; AP_POLICY_FILE names another; absent means none
 

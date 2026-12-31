@@ -17,7 +17,7 @@
       "actions_secrets": []
     },
     {
-      "repository": "park-kyungchan/academy-platform",
+      "repository": "park-kyungchan/academy-tools",
       "settings": {"allow_merge_commit": true, "allow_squash_merge": false, "allow_rebase_merge": false, "delete_branch_on_merge": true},
       "actions": {
         "enabled": true,
@@ -27,6 +27,8 @@
       },
       "vulnerability_alerts": true,
       "automated_security_fixes": true,
+      "secret_scanning": "enabled",
+      "secret_scanning_push_protection": "enabled",
       "actions_secrets": []
     },
     {
@@ -62,6 +64,7 @@
     "park-kyungchan/lifecycle-corpus": "public",
     "park-kyungchan/bible-commentary-station": "public",
     "park-kyungchan/academy-platform": "private",
+    "park-kyungchan/academy-tools": "public",
     "park-kyungchan/phone-harness-workspace": "private",
     "park-kyungchan/studio": "public",
     "park-kyungchan/kcpalantir-dashboard": "public"
