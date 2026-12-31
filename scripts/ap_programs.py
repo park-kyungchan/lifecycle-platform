@@ -50,13 +50,14 @@ def load(path: str | os.PathLike[str] = TABLE) -> tuple[Program, ...]:
     if not isinstance(rows, list) or not rows: raise ProgramsError("programs_invalid")
     keys, out, homes = {f.name for f in dataclasses.fields(Program)}, [], set()
     for row in rows:
-        if not isinstance(row, dict) or set(row) != keys: raise ProgramsError("programs_invalid")
+        if not isinstance(row, dict) or set(row) - {"places"} != keys: raise ProgramsError("programs_invalid")
+        if "places" in row and not isinstance(row["places"], list): raise ProgramsError("programs_invalid")
         if not all(isinstance(row[k], list) and all(isinstance(v, str) and v for v in row[k]) for k in ("also", "repositories")):
             raise ProgramsError("programs_invalid")
         if not (isinstance(row["name"], str) and NAME_RE.fullmatch(row["name"]) and isinstance(row["intent"], str) and row["intent"]):
             raise ProgramsError("programs_invalid")
         if row["data"] not in DATA or row["copy"] not in COPY: raise ProgramsError("programs_invalid")
-        program = Program(**{k: tuple(v) if isinstance(v, list) else v for k, v in row.items()})
+        program = Program(**{k: tuple(v) if isinstance(v, list) else v for k, v in row.items() if k in keys})
         if not all(_home(h) for h in program.homes): raise ProgramsError("programs_invalid")
         if homes.intersection(program.homes) or len(set(program.homes)) != len(program.homes) or any(p.name == program.name for p in out):
             raise ProgramsError("programs_named_twice")
