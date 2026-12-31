@@ -90,20 +90,26 @@ def holder_of(programs: tuple[Program, ...], path: str) -> Program | None:
     return outcome_of(programs, path[len(ARCHIVE) + 1:].split("/")[0]) if path.startswith(ARCHIVE + "/") else None
 
 
-def private_paths(path: str | os.PathLike[str] = PRIVATE, roots: tuple[str, ...] = ("/root/workspace/work", "/root/workspace/archive")) -> frozenset[str]:
+def private_paths(path: str | os.PathLike[str] = PRIVATE, roots: tuple[str, str] = ("/root/workspace/work", ARCHIVE), programs: tuple[Program, ...] = ()) -> frozenset[str]:
     """Every path host/private-copy.json copies or names as left out; the open copy takes none of them.
 
     Both copies and the gap check decide by the direct entries of `roots` (work, archive). So a path that holds a root, a
     left-out path inside an entry that is no copied tree, and a copied one inside an entry not named itself are refused:
-    private_path_not_direct."""
+    private_path_not_direct. One entry need not be named: a home or a finished outcome of a program of `programs` with copy
+    "private", around a directory that the table `real` names. The private copy takes such an entry by the program's own set,
+    without that directory, and the open copy takes nothing of it."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         left = {os.path.normpath(p) for p in data["left_out"]}
         trees = {os.path.normpath(p) for s in data["copy"].values() for p in s["trees"]}
         named = frozenset(left | trees | {os.path.normpath(p) for s in data["copy"].values() for p in s["databases"] if not p.startswith("postgres:")})  # a database of a container is no path
-        for root in map(os.path.normpath, roots):
+        real, (work, archive) = {os.path.normpath(p) for p in data.get("real", {})} & trees, map(os.path.normpath, roots)
+        for root in (work, archive):
             for p in named:
                 entry = os.path.join(root, os.path.relpath(p, root).split("/")[0])
+                if p in real and p not in left:
+                    owner = home_of(programs, entry) or (outcome_of(programs, os.path.basename(entry)) if root == archive else None)
+                    if p.startswith(entry + "/") and owner is not None and owner.copy == "private": continue
                 if os.path.commonpath((p, root)) == p or p.startswith(root + "/") and p != entry and entry not in (trees if p in left else named):
                     raise ProgramsError("private_path_not_direct")
         return named
