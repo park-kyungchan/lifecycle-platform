@@ -845,7 +845,7 @@ Read a run with `journalctl -u ap-pupil-terms.service -n 5 -o cat`. An exit 1 fa
 
 ## Count across the wall
 
-When `failed ap-wall-count.service` opens, read the numbers with `journalctl -u ap-wall-count.service -n 5 -o cat`. With `rose`, look which files hold a name of the other academy: `python3 -I -B scripts/ap-wall-count --paths` from the checkout names them on stderr, listed terms masked (about ten minutes). A real name of the other academy is taken out by the program that owns the file; namesakes stay. Then `python3 -I -B scripts/ap-wall-count accept` takes the last count as the new limit, and the next nightly run closes the finding. The first run has no accepted count, so it opens one. With `fault` there is no count: mend what the code names.
+When `failed ap-wall-count.service` opens, read the numbers with `journalctl -u ap-wall-count.service -n 5 -o cat`. With `rose`, look which files hold a name of the other academy: `python3 -I -B scripts/ap-wall-count --paths` from the checkout names them on stderr, listed terms masked (about ten minutes). A real name of the other academy is taken out by the program that owns the file; namesakes stay. Then `python3 -I -B scripts/ap-wall-count accept --at <at>`, with the `at` of the answer you looked at, takes that count as the new limit (without it, or when a newer count stands there, it prints the last one and accepts nothing), and the next nightly run closes the finding. The first run has no accepted count, so it opens one. With `fault` there is no count: mend what the code names.
 
 ## PC battery guard
 

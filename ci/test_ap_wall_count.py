@@ -54,9 +54,13 @@ class WallCountTest(unittest.TestCase):
         code, answer, err = self.run_it()
         self.assertEqual((code, answer["rose"], self.numbers(answer, "studio_in_academy"), err), (1, ["studio_in_academy"], (1, 1, 1), ""))
         self.assertEqual(answer["studio_in_academy"]["by"], {str(self.academy): 0, str(self.place): 1})
-        self.assertEqual(self.run_it()[0], 1)  # it stays a rise until somebody accepts it
-        self.assertEqual(self.run_it("accept")[:2], (0, {"ok": True, "accepted": {"studio_in_academy": {"files": 1, "names": 1, "pairs": 1},
-                                                                                  "academy_in_studio": {"files": 0, "names": 0, "pairs": 0}}}))
+        code, answer, _ = self.run_it()
+        self.assertEqual(code, 1)  # it stays a rise until somebody accepts it
+        last = {"at": answer["at"], "studio_in_academy": {"files": 1, "names": 1, "pairs": 1}, "academy_in_studio": {"files": 0, "names": 0, "pairs": 0}}
+        for given, fault in (((), "time_missing"), (("--at", "2026-01-01T00:00:00Z"), "time_differs")):  # nobody accepts a count that he did not see
+            self.assertEqual(self.run_it("accept", *given)[:2], (2, {"ok": False, "fault": fault, "last": last}))
+            self.assertFalse((self.state / "accepted.json").exists())
+        self.assertEqual(self.run_it("accept", "--at", answer["at"])[:2], (0, {"ok": True, "accepted": last}))
         self.assertEqual([stat.S_IMODE(os.lstat(p).st_mode) for p in (self.state, self.state / "last.json", self.state / "accepted.json")], [0o700, 0o600, 0o600])
         self.assertEqual(self.run_it()[0], 0)
         (self.studio / "plan.md").write_text(f"{MATH}, {LMS}", encoding="utf-8")
@@ -82,7 +86,21 @@ class WallCountTest(unittest.TestCase):
         (self.studio / "a").write_text(f"가{MATH} 가{LMS} {SLUG} 0000001 {BOTH}", encoding="utf-8")  # a name of the first list counts anywhere
         code, answer, _ = self.run_it()
         self.assertEqual((code, self.numbers(answer, "studio_in_academy"), self.numbers(answer, "academy_in_studio")), (1, (7, 1, 7), (1, 1, 1)))
-        self.assertEqual((answer["not_read"], answer["names_in_both_lists_not_counted"]), ([str(self.rows)], 1))
+        self.assertEqual((answer["not_read"], answer["names_in_both_lists_not_counted"]), ([str(self.rows), "/root/workspace/archive"], 1))
+
+    # spec: specs/ap/wall-count.md#R2
+    # spec: specs/ap/wall-count.md#R5
+    def test_of_two_names_that_begin_alike_the_longer_goes_first(self):
+        longer, first = STUDIO + "희", MATH + "희"
+        self.lists({"roster-studio.json": [{"student_name": STUDIO}, {"student_name": longer}, {"student_name": MATH[:2]}],
+                    "roster-lms.json": [{"student_name": first}, {"student_name": LMS}]})
+        (self.academy / f"{longer}-{MATH}").write_text(longer, encoding="utf-8")
+        (self.studio / "a").write_text(f"가{first}", encoding="utf-8")  # not the longer one, behind a syllable; the shorter one of the first list
+        code, answer, err = self.run_it("--paths")
+        self.assertEqual((code, self.numbers(answer, "studio_in_academy"), self.numbers(answer, "academy_in_studio")), (1, (1, 1, 1), (1, 1, 1)))
+        self.assertEqual(err, f"{self.academy}/<name>-<name>\n{self.studio}/a\n")
+        (self.academy / "b").write_text(STUDIO, encoding="utf-8")
+        self.assertEqual(self.numbers(self.run_it()[1], "studio_in_academy"), (2, 2, 2))
 
     # spec: specs/ap/wall-count.md#R2
     def test_a_name_on_the_seam_of_two_reads_is_found_once_and_judged_with_what_stands_before_it(self):
@@ -125,7 +143,7 @@ class WallCountTest(unittest.TestCase):
     # spec: specs/ap/wall-count.md#R6
     def test_the_real_table_and_the_unit(self):
         tops, not_read = load().directories(str(REPO / "host" / "programs.json"))
-        self.assertEqual((tops["studio"], not_read), (["/root/workspace/work/studio", "/root/workspace/work/studio-music-art"], ["/var/lib/studio"]))
+        self.assertEqual((tops["studio"], not_read), (["/root/workspace/work/studio", "/root/workspace/work/studio-music-art"], ["/var/lib/studio", "/root/workspace/archive"]))
         self.assertIn("/var/lib/gang-a", tops["academy"])
         svc = (DEPLOY / "ap-wall-count.service").read_text(encoding="utf-8").splitlines()
         for line in ("ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-wall-count", "Slice=night.slice", "IOSchedulingClass=idle", "MemoryMax=512M",

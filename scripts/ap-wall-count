@@ -3,7 +3,8 @@
 
 Usage:
   ap-wall-count [--paths]   count, write last.json, judge; exit 0, 1 (a count rose above the accepted one) or 2 (no whole count)
-  ap-wall-count accept      take the last whole count as the accepted one
+  ap-wall-count accept --at <time>   take the last whole count as the accepted one, if it is the one of that time;
+                            without the time, or with another, print the count and accept nothing (exit 2)
 
 Of Studio it reads work/studio and work/studio-music-art only, never /var/lib/studio, and no database.
 --paths, for a look by hand, also names the files on stderr, every listed term in them masked.
@@ -65,8 +66,8 @@ def pattern(words: set[bytes]) -> re.Pattern[bytes]:
         node[None] = {}
 
     def spell(node: dict) -> bytes:
-        if None in node: return b""
-        ways = [re.escape(bytes([byte])) + spell(child) for byte, child in sorted(node.items())]
+        ways = [re.escape(bytes([byte])) + spell(child) for byte, child in sorted((b, c) for b, c in node.items() if b is not None)]
+        if None in node: return b"(?:" + b"|".join(ways) + b")?" if ways else b""  # a longer word goes before one that it begins with
         return ways[0] if len(ways) == 1 else b"(?:" + b"|".join(ways) + b")"
     return re.compile(spell(root))
 
@@ -88,8 +89,9 @@ class Search:
     def found(self, data: bytes, at: int = 0) -> set[str]:
         out = set()
         while hit := self.re.search(data, at):
-            name = self.of[hit[0]]
-            if name in self.free or not after_hangul(data[max(0, hit.start() - 6):hit.start()]): out.add(name)
+            bound = after_hangul(data[max(0, hit.start() - 6):hit.start()])
+            here = (self.of.get(hit[0][:n]) for n in range(len(hit[0]), 0, -1))  # the longest name that counts here
+            out.update([name for name in here if name and (name in self.free or not bound)][:1])
             at = hit.start() + 1
         return out
 
@@ -139,11 +141,12 @@ def count(search: Search, tops: list[str], deadline: float, show) -> dict:
 
 
 def directories(table_path: str) -> tuple[dict[str, list[str]], list[str]]:
-    """What is read of each academy, and what is not: of Studio its homes alone, because its places hold its real rows."""
+    """What is read of each academy, and what is not: of Studio its homes alone, because its places hold its real rows; and
+    not the archive, where the finished work of every program lies."""
     try: rows = {p.name: p for p in table.load(table_path)}
     except table.ProgramsError: raise Fault("programs_unreadable")
     if not {"academy", "studio"} <= rows.keys(): raise Fault("programs_unreadable")
-    return {"academy": [*rows["academy"].homes, *rows["academy"].places], "studio": [*rows["studio"].homes]}, [*rows["studio"].places]
+    return {"academy": [*rows["academy"].homes, *rows["academy"].places], "studio": [*rows["studio"].homes]}, [*rows["studio"].places, table.ARCHIVE]
 
 
 def write(path: Path, found: dict) -> None:
@@ -155,19 +158,20 @@ def write(path: Path, found: dict) -> None:
 
 
 def read_counts(path: Path) -> dict | None:
-    """The three numbers of each side; None when the file is not there."""
+    """The time of a count and its three numbers of each side; None when the file is not there."""
     try: data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError: return None
     except (OSError, ValueError): raise Fault("state_unreadable")
-    try: out = {side: {m: data[side][m] for m in MEASURES} for side in SIDES}
+    try: at, out = data["at"], {side: {m: data[side][m] for m in MEASURES} for side in SIDES}
     except (KeyError, TypeError): raise Fault("state_unreadable")
-    if not all(type(n) is int and n >= 0 for c in out.values() for n in c.values()): raise Fault("state_unreadable")
-    return out
+    if not isinstance(at, str) or not all(type(n) is int and n >= 0 for c in out.values() for n in c.values()): raise Fault("state_unreadable")
+    return {"at": at, **out}
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ap-wall-count")
     ap.add_argument("act", nargs="?", choices=["accept"])
+    ap.add_argument("--at", help="with accept: the time of the count, as its answer gave it")
     ap.add_argument("--paths", action="store_true", help="also name the files on stderr, listed terms masked")
     for flag, default in (("--lists", LISTS), ("--state", STATE), ("--programs", str(table.TABLE))): ap.add_argument(flag, default=default)
     ap.add_argument("--budget", type=float, default=3000, help="seconds after which there is no count")
@@ -177,7 +181,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.act:
             counts = read_counts(last)
             if counts is None: raise Fault("no_count_yet")
-            write(accepted, {"at": now, **counts})
+            if args.at != counts["at"]:
+                print(json.dumps({"ok": False, "fault": "time_differs" if args.at else "time_missing", "last": counts}))
+                return 2
+            write(accepted, {**counts, "accepted_at": now})
             print(json.dumps({"ok": True, "accepted": counts}))
             return 0
         lists = {f: read_list(Path(args.lists, f)) for fs in NAMES.values() for f in fs}
@@ -194,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
             found[side] = count(Search(free, of[whose] - shared - free), tops[where], deadline, show)
         rose = [side for side in SIDES if any(found[side][m] > (before[side][m] if before else 0) for m in MEASURES)]
         write(last, {"at": now, **found})
-        print(json.dumps({"ok": not rose, "rose": rose, **found, "accepted": before, "names_in_both_lists_not_counted": len(shared),
+        print(json.dumps({"ok": not rose, "at": now, "rose": rose, **found, "accepted": before, "names_in_both_lists_not_counted": len(shared),
                           "not_read": not_read}))
         return 1 if rose else 0
     except Fault as exc: code = str(exc)
