@@ -924,6 +924,10 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
                 &json!("/root/workspace/platforms/lifecycle-platform")
             ),
             (
+                "park-kyungchan/phone-harness-workspace",
+                &json!("/root/workspace/platforms/phone-harness-workspace")
+            ),
+            (
                 "park-kyungchan/studio",
                 &json!("/root/workspace/platforms/studio")
             )

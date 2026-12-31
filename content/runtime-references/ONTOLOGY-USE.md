@@ -20,7 +20,7 @@ Read this when you need more from the store than `ap status --brief` gives, or w
 
 `ap explain <type>` says what a type is for, and `ont describe <<< '{"object_type":"unit"}'` prints every property of it, which is long; `ont describe < /dev/null` names all types, views and functions. The member `select` of `ont search` cuts an answer to the properties you name. A function takes its parameters on standard input: `ont fn sql_pace <<< '{"parameters":{"pool":"quota-agy"}}'`. Some answers are very large (all actions, all findings, all requests), so write such an answer to a file and read the part you need. Trust a filtered answer only when `basis.qualified` is true, and follow `continuation` until it is null.
 
-The views `requests_by_topic`, `criteria_of_intent`, `units_of_intent`, `runs_running`, `merge_queue`, `principles` (the user's standing wishes) and `bottlenecks` answer narrower questions. The view `holds_on_work` leaves out every hold that names no subject, so it does not show that nothing is held. `ap status --brief` names every active hold. The times of checks, landings and installations are on the objects of type `merge`; read a failed hosted run on GitHub.
+The views `requests_by_topic`, `criteria_of_intent`, `units_of_intent`, `runs_running`, `merge_queue`, `principles` (the user's standing wishes) and `bottlenecks` answer narrower questions. The view `holds_on_work` leaves out every hold that names no subject, so it does not show that nothing is held. `ap status --brief` names the newest six active holds and counts the older ones; the member `holds` of `ap status --all` has every one. The times of checks, landings and installations are on the objects of type `merge`; read a failed hosted run on GitHub.
 
 ## Writing
 
@@ -33,7 +33,7 @@ The Lead writes with `ap request`, `ap intent`, `ap review` and `ont action appl
 
 Some actions are applied only by hand: `record_principle`, `amend_principle`, `retire_principle` and `set_intent_principles` for the user's standing wishes, where a new one names the request it comes from and retires the one it replaces; `revoke_owner_word` for a word that was recorded wrongly; `answer_question` and `withdraw_question`; `set_suppression` and `end_suppression` for a pause of a quota pool; `declare_host` for the inventory; and for archives `auto_prune_offload_archive`, `grant_standing_prune_policy`, `promote_standing_prune_policy` and `revoke_standing_prune_policy`, where every deletion needs the user's word.
 
-The schema still holds `upsert_automation_rule` from the earlier way of orchestrating work. Build nothing new on it. `sql_decisions_due` no longer lists units (version 65).
+The schema still holds `upsert_automation_rule` from the earlier way of orchestrating work, and `record_host_readings` of the readings of a host that nobody read back. Build nothing new on them. `sql_decisions_due` no longer lists units (version 65).
 
 Only the Lead restores a backup of the store: use `docs/runbooks/ap-pg.md` ("Restore a dump") of `lifecycle-platform` on a host that still has its store, and `docs/runbooks/recover-host.md` on a bare machine only. After the engine was installed, reconnect the `ont` MCP server of a running session.
 

@@ -405,6 +405,9 @@ fn every_service_names_its_role() {
         ("ap-restore-drill-academy", "measure"),
         ("ap-storage-check", "verifier"),
         ("ap-observatory-record", "verifier"),
+        ("ap-morning", "verifier"),
+        ("ap-place", "verifier"),
+        ("ap-shelf", "verifier"),
         ("ap-observatory-page", "none"),
         ("ap-disk-auto-prune", "prune_runner"),
         ("ap-merge", "train"),
@@ -440,6 +443,7 @@ fn every_service_names_its_role() {
                 | "ont-serve"
                 | "ap-disk-series"
                 | "ap-live-copy"
+                | "ap-private-copy"
                 | "ap-pupil-terms"
                 | "ap-pupil-texts"
                 | "ap-load-series"
@@ -449,6 +453,7 @@ fn every_service_names_its_role() {
                 | "ap-pg-dump-hot"
                 | "ap-door"
                 | "ap-dashboard-feed"
+                | "ap-login-alarm"
         ) {
             assert!(lines.is_empty(), "{service}");
             continue;

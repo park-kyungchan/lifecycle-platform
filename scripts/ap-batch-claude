@@ -17,6 +17,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -27,6 +28,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
@@ -78,7 +80,7 @@ def fail(code: str, detail: Any = "", exit_code: int = 2) -> None:
 
 
 SECRET_FORMS = frozenset(
-    {"private_key", "github_token", "model_key", "tailnet_key", "assigned_value"}
+    {"private_key", "github_token", "model_key", "tailnet_key", "assigned_value", "google_client_secret"}
 )
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY")
 _GITHUB_TOKEN_RE = re.compile(
@@ -87,6 +89,7 @@ _GITHUB_TOKEN_RE = re.compile(
 _MODEL_KEY_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{32,}|AIza[A-Za-z0-9_-]{35,})"
 )
+_GOOGLE_SECRET_RE = re.compile(r"GOCSPX-[A-Za-z0-9_-]{28,}")
 _TAILNET_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])tskey-[A-Za-z0-9-]{20,}")
 _ASSIGNED_NAMES = (
     "token",
@@ -162,6 +165,8 @@ def _scan_string(text: str) -> str | None:
         return "tailnet_key"
     if _has_assigned_value(text):
         return "assigned_value"
+    if _GOOGLE_SECRET_RE.search(text):
+        return "google_client_secret"
     if _RRN_RE.search(text):
         return "rrn"
     if _KR_MOBILE_RE.search(text):
@@ -357,22 +362,37 @@ def append_ledger(path: Path, entry: dict[str, Any]) -> None:
         ledger.append(entry)
 
 
+def reconcile_ledger(rows: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """(batches by batch_id, open reservations by reservation_id)."""
+    batches: dict[str, dict[str, Any]] = {}
+    reservations: dict[str, dict[str, Any]] = {}
+    closed: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        bid, rid = row.get("batch_id"), row.get("reservation_id")
+        if bid:
+            batches.setdefault(str(bid), {}).update(row)
+            if rid:
+                closed.add(str(rid))
+        elif rid:
+            if row.get("released_at"):
+                closed.add(str(rid))
+            else:
+                reservations.setdefault(str(rid), {}).update(row)
+    return batches, {k: v for k, v in reservations.items() if k not in closed}
+
+
 def summarize_spend(
     rows: list[dict[str, Any]], month: str, today: str
 ) -> dict[str, Any]:
-    # Reconcile reservations vs settlements by batch_id.
-    batches: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        bid = row.get("batch_id")
-        if not bid:
-            continue
-        rec = batches.setdefault(bid, {})
-        rec.update(row)
+    # Reconcile reservations vs settlements by batch_id; count open reservations too.
+    batches, open_rsv = reconcile_ledger(rows)
     month_settled = 0.0
     month_reserved = 0.0
     day_total = 0.0
     by_job: dict[str, float] = {}
-    for rec in batches.values():
+    for rec in (*batches.values(), *open_rsv.values()):
         started = str(rec.get("started_at", ""))
         job = str(rec.get("job", "unknown"))
         settled = rec.get("settled_usd")
@@ -511,29 +531,13 @@ def unsettled_usd_since(rows: list[dict[str, Any]], since: dt.datetime) -> float
     """USD the pool row read at `since` does not yet count: the reserved_usd of the batches (merged by
     batch_id) not settled and of the open reservations (a reservation_id with no batch line and no
     release), each started at or after `since`."""
-    batches: dict[str, dict[str, Any]] = {}
-    reservations: dict[str, dict[str, Any]] = {}
-    closed: set[str] = set()
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        bid = row.get("batch_id")
-        rid = row.get("reservation_id")
-        if bid:
-            batches.setdefault(str(bid), {}).update(row)
-            if rid:
-                closed.add(str(rid))
-        elif rid:
-            if row.get("released_at"):
-                closed.add(str(rid))
-            else:
-                reservations.setdefault(str(rid), {}).update(row)
+    batches, open_rsv = reconcile_ledger(rows)
     total = 0.0
     for rec in batches.values():
         if rec.get("settled_usd") is None and _started_since(rec, since):
             total += float(rec.get("reserved_usd", 0.0))
-    for rid, rec in reservations.items():
-        if rid not in closed and _started_since(rec, since):
+    for rec in open_rsv.values():
+        if _started_since(rec, since):
             total += float(rec.get("reserved_usd", 0.0))
     return total
 
@@ -628,29 +632,93 @@ def inject_system_cache_control(params: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+POST_TIMEOUT_SECONDS = 60
+RESOLVE_SKEW_SECONDS = 300
+
+
+def _tracked_conn_class(base: type[Any], phase: dict[str, bool]) -> type[Any]:
+    class _Tracked(base):
+        def connect(self) -> None:
+            super().connect()
+            phase["sent"] = True
+
+    return _Tracked
+
+
+class _TrackedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, phase: dict[str, bool] | None = None) -> None:
+        super().__init__()
+        self._phase = phase
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        conn = http.client.HTTPConnection if self._phase is None else _tracked_conn_class(http.client.HTTPConnection, self._phase)
+        return self.do_open(conn, req)
+
+
+class _TrackedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, phase: dict[str, bool] | None = None) -> None:
+        super().__init__()
+        self._phase = phase
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        conn = http.client.HTTPSConnection if self._phase is None else _tracked_conn_class(http.client.HTTPSConnection, self._phase)
+        return self.do_open(conn, req, context=self._context)
+
+
+_NO_REDIRECT = type("_NoRedirect", (urllib.request.HTTPRedirectHandler,), dict.fromkeys(("redirect_request", *(f"http_error_{c}" for c in (301, 302, 303, 307, 308))), lambda *a: None))
+
+
 def api_request(
     method: str,
     url: str,
     key: str,
-    body: dict[str, Any] | None = None,
-    timeout: int = 60,
+    body: dict[str, Any] | bytes | None = None,
+    timeout: int = POST_TIMEOUT_SECONDS,
+    phase: dict[str, bool] | None = None,
 ) -> tuple[int, bytes]:
     headers = {
         "x-api-key": key,
         "anthropic-version": ANTHROPIC_VERSION,
         "content-type": "application/json",
     }
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    if isinstance(body, bytes):
+        data: bytes | None = body
+    elif body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    else:
+        data = None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(_TrackedHTTPHandler(phase), _TrackedHTTPSHandler(phase), _NO_REDIRECT)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:500]
-        fail("api_http_error", f"HTTP {exc.code}: {err_body}", exit_code=3)
+        try:
+            return exc.code, exc.read()[:500]
+        except Exception:
+            return exc.code, b""
+        finally:
+            exc.close()
+
+
+def api_ok(method: str, url: str, key: str, body: dict[str, Any] | None = None, timeout: int = POST_TIMEOUT_SECONDS) -> tuple[int, bytes]:
+    try:
+        code, raw = api_request(method, url, key, body=body, timeout=timeout)
     except Exception as exc:
         fail("api_network_error", f"{type(exc).__name__}: {exc}", exit_code=3)
-    raise AssertionError("unreachable")
+    if not 200 <= code < 300:
+        fail("api_http_error", f"HTTP {code}: {raw.decode('utf-8', errors='replace')[:500]}", exit_code=3)
+    return code, raw
+
+
+def _parse_json_object(raw: bytes) -> dict[str, Any]:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        fail("api_invalid_response", f"{type(exc).__name__}: {exc}", exit_code=3)
+    if not isinstance(data, dict):
+        fail("api_invalid_response", "expected JSON object", exit_code=3)
+    return data
 
 
 def job_limits(job_cfg: dict[str, Any]) -> dict[str, Any]:
@@ -727,9 +795,25 @@ def cmd_budget(args: argparse.Namespace) -> None:
 def cmd_models(_args: argparse.Namespace) -> None:
     api = load_api_policy()
     key = read_key_file(str(api.get("key_file", "")))
-    code, raw = api_request("GET", f"{API_BASE}/models?limit=30", key)
+    code, raw = api_ok("GET", f"{API_BASE}/models?limit=30", key)
     data = json.loads(raw.decode("utf-8"))
     emit({"status": "ok", "http": code, "models": [m.get("id") for m in data.get("data", [])]})
+
+
+def check_spend_caps(
+    rows: list[dict[str, Any]], job: str, queue: str, month: str, today: str,
+    stop_usd: float, day_cap_usd: float, job_cap: float, est: float,
+) -> dict[str, Any]:
+    spend = summarize_spend(rows, month, today)
+    job_spent = float(spend["by_job_usd"].get(job, 0.0))
+    for val, cap, code, detail in (
+        (spend["month_total_usd"], stop_usd, "budget_exceeded", f"month {spend['month_total_usd']:.4f} + est {est:.4f} > {queue} stop {stop_usd:.2f}"),
+        (spend["day_total_usd"], day_cap_usd, "day_cap_exceeded", f"day {spend['day_total_usd']:.4f} + est {est:.4f} > day_cap {day_cap_usd:.2f}"),
+        (job_spent, job_cap, "job_cap_exceeded", f"job {job} {job_spent:.4f} + est {est:.4f} > job_cap {job_cap:.2f}"),
+    ):
+        if val + est > cap:
+            fail(code, detail)
+    return spend
 
 
 def cmd_submit(args: argparse.Namespace) -> None:
@@ -790,6 +874,12 @@ def cmd_submit(args: argparse.Namespace) -> None:
     if len(requests_list) > max_req:
         fail("over_max_requests", f"{len(requests_list)} > {max_req}")
 
+    # Step (1): build and encode the whole POST body before any reservation is written.
+    try:
+        post_body = json.dumps({"requests": requests_list}, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        fail("requests_invalid_json", f"body encode failed: {type(exc).__name__}: {exc}")
+
     now = utc_now()
     month = now.strftime("%Y-%m")
     today = now.strftime("%Y-%m-%d")
@@ -797,24 +887,7 @@ def cmd_submit(args: argparse.Namespace) -> None:
     stop_usd = float(api.get("stops_usd", {}).get(queue, 75))
     day_cap_usd = stop_limits(api)[2]
     ledger_rows = load_ledger(ledger_path())
-    spend = summarize_spend(ledger_rows, month, today)
-    job_spent = float(spend["by_job_usd"].get(args.job, 0.0))
-
-    if spend["month_total_usd"] + worst_case_usd > stop_usd:
-        fail(
-            "budget_exceeded",
-            f"month {spend['month_total_usd']:.4f} + est {worst_case_usd:.4f} > {queue} stop {stop_usd:.2f}",
-        )
-    if spend["day_total_usd"] + worst_case_usd > day_cap_usd:
-        fail(
-            "day_cap_exceeded",
-            f"day {spend['day_total_usd']:.4f} + est {worst_case_usd:.4f} > day_cap {day_cap_usd:.2f}",
-        )
-    if job_spent + worst_case_usd > job_cap:
-        fail(
-            "job_cap_exceeded",
-            f"job {args.job} {job_spent:.4f} + est {worst_case_usd:.4f} > job_cap {job_cap:.2f}",
-        )
+    spend = check_spend_caps(ledger_rows, args.job, queue, month, today, stop_usd, day_cap_usd, job_cap, worst_case_usd)
 
     # The Claude API credit grant (rules: R12): offline, before any key read or network call, also in a dry run.
     grant_left, grant_read_at, grant_floor_raw = read_grant_row(now)
@@ -855,20 +928,43 @@ def cmd_submit(args: argparse.Namespace) -> None:
     }
     if args.academy:
         reservation["content"] = "academy"
-    with locked_ledger(ledger_path()) as ledger:
-        check_grant_floor(grant_left_after(grant_left, grant_read_at, ledger.rows(), worst_case_usd), grant_floor)
-        ledger.append(reservation)
+    hint = (
+        f"reservation {reservation_id} kept until end of UTC day {today} and month {month}; "
+        f"check `ap-batch-claude list`, then `ap-batch-claude resolve --reservation-id {reservation_id} --batch-id <id>`"
+    )
+    # Every end while sent is false releases the reservation; any unclear end once connect() has
+    # finished (sent is true) keeps it.
+    reserved = False
+    phase = {"sent": False}
     try:
+        with locked_ledger(ledger_path()) as ledger:
+            locked_rows = ledger.rows()
+            check_spend_caps(locked_rows, args.job, queue, month, today, stop_usd, day_cap_usd, job_cap, worst_case_usd)
+            check_grant_floor(grant_left_after(grant_left, grant_read_at, locked_rows, worst_case_usd), grant_floor)
+            ledger.append(reservation)
+            reserved = True
         key = read_key_file(str(api.get("key_file", "")))
-        _, raw = api_request("POST", f"{API_BASE}/messages/batches", key, body={"requests": requests_list})
-    except (SystemExit, Exception):
-        append_ledger(
-            ledger_path(),
-            {"reservation_id": reservation_id, "released_at": utc_now().strftime(TIME_FORMAT)},
-        )
+        code, raw = api_request("POST", f"{API_BASE}/messages/batches", key, body=post_body, timeout=POST_TIMEOUT_SECONDS, phase=phase)
+    except BaseException as exc:
+        if reserved and not phase["sent"]:
+            append_ledger(ledger_path(), {"reservation_id": reservation_id, "released_at": utc_now().strftime(TIME_FORMAT)})
+        if isinstance(exc, Exception):
+            if not phase["sent"]:
+                fail("api_network_error", f"{type(exc).__name__}: {exc}", exit_code=3)
+            fail("batch_submit_unknown", f"{type(exc).__name__}: {exc}; {hint}", exit_code=3)
         raise
-    batch = json.loads(raw.decode("utf-8"))
-    batch_id = batch.get("id", "")
+    if 400 <= code < 500:
+        append_ledger(ledger_path(), {"reservation_id": reservation_id, "released_at": utc_now().strftime(TIME_FORMAT)})
+        fail("api_http_error", f"HTTP {code}: {raw.decode('utf-8', errors='replace')[:500]}", exit_code=3)
+    if not 200 <= code < 300:
+        fail("batch_submit_unknown", f"HTTP {code}: {raw.decode('utf-8', errors='replace')[:500]}; {hint}", exit_code=3)
+    try:
+        batch = json.loads(raw.decode("utf-8"))
+        batch_id = batch.get("id") if isinstance(batch, dict) else None
+        if not isinstance(batch_id, str) or not batch_id:
+            raise ValueError("missing batch id")
+    except Exception as exc:
+        fail("batch_submit_unknown", f"{type(exc).__name__}: {exc}; {hint}", exit_code=3)
     entry = {
         "batch_id": batch_id,
         "reservation_id": reservation_id,
@@ -890,10 +986,92 @@ def cmd_submit(args: argparse.Namespace) -> None:
     emit({"status": "ok", "batch_id": batch_id, "reserved_usd": round(worst_case_usd, 4), "batch": batch})
 
 
+def cmd_list(args: argparse.Namespace) -> None:
+    key = read_key_file(str(load_api_policy().get("key_file", "")))
+    _, raw = api_ok("GET", f"{API_BASE}/messages/batches?limit={max(1, min(100, args.limit))}", key)
+    data = _parse_json_object(raw)
+    if not isinstance(data.get("data"), list):
+        fail("api_invalid_response", "expected JSON object with data list", exit_code=3)
+    _, open_rsv = reconcile_ledger(load_ledger(ledger_path()))
+    open_list = sorted(
+        (
+            {
+                "reservation_id": rid,
+                "started_at": rec.get("started_at"),
+                "reserved_usd": rec.get("reserved_usd"),
+            }
+            for rid, rec in open_rsv.items()
+        ),
+        key=lambda r: (str(r.get("started_at") or ""), r["reservation_id"]),
+    )
+    emit(
+        {
+            "status": "ok",
+            "batches": data["data"],
+            "open_reservations": open_list,
+            "hint": "open reservations stay counted until month and day end unless attached with `ap-batch-claude resolve --reservation-id <id> --batch-id <id>`",
+        }
+    )
+
+
+def _check_attachable(bid: str, rid: str, batches: dict[str, dict[str, Any]], rsv: dict[str, Any]) -> dt.datetime:
+    existing = batches.get(bid)
+    if existing is not None and (
+        existing.get("reservation_id") not in (None, rid) or existing.get("started_at") is not None
+    ):
+        fail("batch_has_owner", bid)
+    started_raw = rsv.get("started_at")
+    started_dt = parse_utc_time(started_raw) if isinstance(started_raw, str) else None
+    if started_dt is None:
+        fail("batch_older", {"batch_id": bid, "reason": "started_at_unreadable"})
+    return started_dt
+
+
+def cmd_resolve(args: argparse.Namespace) -> None:
+    rid = args.reservation_id
+    bid = args.batch_id.strip()
+    if not bid:
+        fail("batch_id_empty", rid)
+    if "/" in bid or "\\" in bid or bid in (".", ".."):
+        fail("batch_id_invalid", bid)
+    with locked_ledger(ledger_path()) as ledger:
+        batches, open_rsv = reconcile_ledger(ledger.rows())
+        if rid not in open_rsv:
+            fail("reservation_not_open", rid)
+        _check_attachable(bid, rid, batches, open_rsv[rid])
+
+    key = read_key_file(str(load_api_policy().get("key_file", "")))
+    url = f"{API_BASE}/messages/batches/{urllib.parse.quote(bid, safe='')}"
+    try:
+        code, raw = api_request("GET", url, key, timeout=POST_TIMEOUT_SECONDS)
+    except Exception as exc:
+        fail("api_network_error", f"{type(exc).__name__}: {exc}", exit_code=3)
+    if code == 404:
+        fail("batch_not_found", bid)
+    if not 200 <= code < 300:
+        fail("api_http_error", f"HTTP {code}: {raw.decode('utf-8', errors='replace')[:500]}", exit_code=3)
+    batch = _parse_json_object(raw)
+    if batch.get("id") != bid:
+        fail("api_invalid_response", "batch id mismatch", exit_code=3)
+    with locked_ledger(ledger_path()) as ledger:
+        batches, open_rsv = reconcile_ledger(ledger.rows())
+        if rid not in open_rsv:
+            fail("reservation_not_open", rid)
+        started_dt = _check_attachable(bid, rid, batches, open_rsv[rid])
+        created_raw = batch.get("created_at")
+        created_dt = parse_utc_time(created_raw) if isinstance(created_raw, str) else None
+        if created_dt is None:
+            fail("batch_older", {"batch_id": bid, "reason": "created_at_unreadable"})
+        if (started_dt - created_dt).total_seconds() > RESOLVE_SKEW_SECONDS:
+            fail("batch_older", {"batch_id": bid, "reason": "created_before_reservation"})
+        ledger.append({**open_rsv[rid], "batch_id": bid})
+    emit({"status": "ok", "reservation_id": rid, "batch_id": bid, "action": "attached"})
+
+
 def cmd_status(args: argparse.Namespace) -> None:
     api = load_api_policy()
     key = read_key_file(str(api.get("key_file", "")))
-    _, raw = api_request("GET", f"{API_BASE}/messages/batches/{args.batch_id}", key)
+    _, raw = api_ok("GET", f"{API_BASE}/messages/batches/{args.batch_id}", key)
     emit({"status": "ok", "batch": json.loads(raw.decode("utf-8"))})
 
 
@@ -903,7 +1081,7 @@ def cmd_collect(args: argparse.Namespace) -> None:
     api = load_api_policy()
     key = read_key_file(str(api.get("key_file", "")))
     while True:
-        _, raw = api_request("GET", f"{API_BASE}/messages/batches/{args.batch_id}", key)
+        _, raw = api_ok("GET", f"{API_BASE}/messages/batches/{args.batch_id}", key)
         batch = json.loads(raw.decode("utf-8"))
         if batch.get("processing_status") == "ended":
             break
@@ -922,7 +1100,7 @@ def cmd_collect(args: argparse.Namespace) -> None:
     results_url = batch.get("results_url")
     if not results_url:
         fail("results_url_missing", args.batch_id, exit_code=3)
-    _, raw_jsonl = api_request("GET", results_url, key, timeout=180)
+    _, raw_jsonl = api_ok("GET", f"{API_BASE}/messages/batches/{urllib.parse.quote(args.batch_id, safe='')}/results", key, timeout=180)
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
@@ -994,6 +1172,15 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--cache-system", action="store_true", help="Attach ephemeral cache_control to system prompt")
     ps.add_argument("--dry-run", action="store_true", help="Validate budget/schema without sending")
     ps.set_defaults(func=cmd_submit)
+
+    pl = sub.add_parser("list", help="List recent batches at Anthropic and open ledger reservations (stay counted until month and day end unless attached with resolve --batch-id)")
+    pl.add_argument("--limit", type=int, default=20)
+    pl.set_defaults(func=cmd_list)
+
+    pr = sub.add_parser("resolve", help="Attach a batch id to an open reservation (unattached reservations stay counted until month and day end)")
+    pr.add_argument("--reservation-id", required=True)
+    pr.add_argument("--batch-id", required=True)
+    pr.set_defaults(func=cmd_resolve)
 
     pst = sub.add_parser("status", help="Check batch status")
     pst.add_argument("--batch-id", required=True)

@@ -171,8 +171,11 @@ class LeadReviewTest(unittest.TestCase):
     def _save(self): self.state.write_text(json.dumps(self.cfg))
     def _calls(self, cmd=None): return [r for r in ([json.loads(x) for x in self.log.read_text().splitlines() if x.strip()] if self.log.exists() else []) if cmd is None or r["cmd"] == cmd]
     def _run(self, script, args, extra=None):
-        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "LEAD_AFTER_REPAIR_LOG": str(self.root / "after-repair-shown.jsonl"), "AP_ADHOC_DIR": str(self.root / "adhoc"), **(extra or {})}
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "LEAD_AFTER_REPAIR_LOG": str(self.root / "after-repair-shown.jsonl"), "AP_PLANS_DIR": str(self.root / "plans"), "AP_ADHOC_DIR": str(self.root / "adhoc"), **(extra or {})}
         return subprocess.run([sys.executable, str(script), *args], cwd=self.task, env=env, text=True, capture_output=True, timeout=30)
+    def _planned(self, **files):
+        """The receipt of a plan that brought these files back ({name without .py: blob}), so that a large change of Gemini may land."""
+        (self.root / "plans").mkdir(exist_ok=True); (self.root / "plans/r.json").write_text(json.dumps({"digest": "r", "repository": "o/r", "files": {k + ".py": v for k, v in files.items()}}))
     def _rargs(self, g, *extra): return ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", "gemini-helium-high", "--runtime", "claude", "--model", "opus", "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task), *extra]
     def test_02_review_rejects_bad_inputs_and_outputs(self):
         g = self.task / "g.md"; g.write_text("Goal.")
@@ -1048,7 +1051,7 @@ class LeadReviewTest(unittest.TestCase):
             "routing": {"cross_family": False},
             "units": {"approval": {"contract": "verifier", "guarded": ["AGENTS.md", "engine/**"], "sample": 5}},
         }))
-        env = {"AP_POLICY_FILE": str(pol)}
+        env = {"AP_POLICY_FILE": str(pol)}; self._planned(x=HEAD)
         def make_diff(path, n_lines):
             return f"diff --git a/{path} b/{path}\n" + "".join(f"+line {i}\n" for i in range(n_lines))
         def run_default(author, extra=()):
@@ -1112,7 +1115,7 @@ class LeadReviewTest(unittest.TestCase):
         env = {"AP_POLICY_FILE": str(REPO / "host/etc/agent-platform/policy.json")}
         base_args = ["10", "--intent", "i1", "--goal-file", str(g), "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task)]
         # Opus reviews Sonnet, Helium and Neon (low, medium, high) without --owner-word on both unguarded and guarded paths;
-        # Opus reviewing Opus needs --owner-word only on a guarded path.
+        # Opus reviewing Opus on a guarded path needs --owner-word unless ci/gate-files.json covers the path.
         for path, want_effort in (("x.py", "low"), ("AGENTS.md", "high")):
             self.cfg["diff"] = f"diff --git a/{path} b/{path}\n+ok\n"; self._save()
             for author, want_role in (
@@ -1121,6 +1124,7 @@ class LeadReviewTest(unittest.TestCase):
                 ("gemini-4-neon-high", "cross_family_review"), ("opus", "same_family_review")):
                 self.log.unlink(missing_ok=True)
                 if path == "AGENTS.md" and author == "opus":
+                    # Without gate list: refused without --owner-word, admitted with one.
                     r = self._run(REVIEW, [*base_args, "--author-model", author], extra=env)
                     self.assertEqual(r.returncode, 2, (path, author, r.stderr))
                     self.assertTrue(r.stderr.startswith("review_same_family: "), r.stderr)
@@ -1131,8 +1135,41 @@ class LeadReviewTest(unittest.TestCase):
                     self.log.unlink(missing_ok=True)
                     r = self._run(REVIEW, [*base_args, "--author-model", author, "--owner-word", "w-1"], extra=env)
                     self.assertEqual(r.returncode, 0, (path, author, r.stderr))
+                    self.assertNotIn("owner_word: not needed", r.stderr)
                     start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
                     self.assertEqual(start.get("owner_word"), "w-1")
+                    # With gate list omitting AGENTS.md: refused without --owner-word naming AGENTS.md,
+                    # admitted with one (and does not claim it is not needed).
+                    old_out = self.cfg["adhoc_out"]
+                    self.cfg.update({"gate_files": ["other.sh"], "adhoc_out": f"Verdict: accept\n{HEAD}\n\nGate: other.sh: no\n"}); self._save()
+                    try:
+                        self.log.unlink(missing_ok=True)
+                        r = self._run(REVIEW, [*base_args, "--author-model", author], extra=env)
+                        self.assertEqual(r.returncode, 2, (path, author, r.stderr))
+                        self.assertTrue(r.stderr.startswith("review_same_family: "), r.stderr)
+                        self.assertIn("AGENTS.md", r.stderr)
+                        self.assertFalse(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
+                        self.log.unlink(missing_ok=True)
+                        r = self._run(REVIEW, [*base_args, "--author-model", author, "--owner-word", "w-1"], extra=env)
+                        self.assertEqual(r.returncode, 0, (path, author, r.stderr))
+                        self.assertNotIn("owner_word: not needed", r.stderr)
+                    finally:
+                        self.cfg.update({"gate_files": [], "adhoc_out": old_out}); self._save()
+                    # With gate list covering AGENTS.md: admitted without --owner-word; passing one prints a stderr line.
+                    old_out = self.cfg["adhoc_out"]
+                    self.cfg.update({"gate_files": ["AGENTS.md"], "adhoc_out": f"Verdict: accept\n{HEAD}\n\nGate: AGENTS.md: no\n"}); self._save()
+                    try:
+                        self.log.unlink(missing_ok=True)
+                        r = self._run(REVIEW, [*base_args, "--author-model", author], extra=env)
+                        self.assertEqual(r.returncode, 0, (path, author, r.stderr))
+                        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
+                        self.assertNotIn("owner_word", start)
+                        self.log.unlink(missing_ok=True)
+                        r = self._run(REVIEW, [*base_args, "--author-model", author, "--owner-word", "w-1"], extra=env)
+                        self.assertEqual(r.returncode, 0, (path, author, r.stderr))
+                        self.assertIn("owner_word: not needed under cross_family: false", r.stderr)
+                    finally:
+                        self.cfg.update({"gate_files": [], "adhoc_out": old_out}); self._save()
                 else:
                     r = self._run(REVIEW, [*base_args, "--author-model", author], extra=env)
                     self.assertEqual(r.returncode, 0, (path, author, r.stderr))
@@ -1144,6 +1181,15 @@ class LeadReviewTest(unittest.TestCase):
                 self.assertEqual(adhoc[adhoc.index("--runtime") + 1], "claude")
                 self.assertEqual(adhoc[adhoc.index("--model") + 1], "opus")
                 self.assertEqual(adhoc[adhoc.index("--effort") + 1], want_effort)
+        # Unrefreshed gate list on an unguarded path: do not claim owner_word is not needed.
+        self.cfg.update({"diff": "diff --git a/x.py b/x.py\n+ok\n", "gate_list_not_refreshed": True}); self._save()
+        try:
+            self.log.unlink(missing_ok=True)
+            r = self._run(REVIEW, [*base_args, "--author-model", "opus", "--owner-word", "w-1"], extra=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("owner_word: not needed", r.stderr)
+        finally:
+            self.cfg.update({"gate_list_not_refreshed": False}); self._save()
         # Neon and Fable are refused as reviewer (--model); as --author-model all Neon tiers are ranked
         # (["gemini-4-neon-*"], act-rq-ed111d8cfa00cd2f16411db4159e20d2), while Fable is refused.
         for bad_rev in ("gemini-4-neon-high", "fable"):
@@ -1616,7 +1662,7 @@ class LeadReviewTest(unittest.TestCase):
         git("update-ref", "refs/remotes/origin/main", base)
         first = put({b"a.py": b"start\nfirst\n"})
         big = ("start\nfirst\n" + "".join(f"line_{i:05d}_" + "x" * 60 + "\n" for i in range(2800))).encode()
-        head = put({b"a.py": big})
+        head = put({b"a.py": big}); self._planned(a=git("rev-parse", "HEAD:a.py"))
         git("update-ref", "refs/remotes/origin/b", head)
         rep = self.task / "old.md"; rep.write_text(f"Verdict: repair\n{first}\n\na.py:2: fix\n")
         self.cfg.update({
@@ -1778,7 +1824,7 @@ class LeadReviewTest(unittest.TestCase):
         self.assertNotIn("report", closes[0])
     # spec: specs/ap/review.md#R21
     def test_63_default_part_size_200k(self):
-        g = self.task / "g.md"; g.write_text("Goal.")
+        g = self.task / "g.md"; g.write_text("Goal."); self._planned(big=HEAD, p1=HEAD, p2=HEAD)
         one_190k = "diff --git a/big.py b/big.py\n" + "".join(f"+ln_{i:04d}_" + "a" * 90 + "\n" for i in range(1900))
         self.assertGreater(len(one_190k), 185000); self.assertLess(len(one_190k), 195000)
         self.cfg["diff"] = one_190k; self._save(); self.log.unlink(missing_ok=True)
@@ -2097,7 +2143,7 @@ class LeadReviewTest(unittest.TestCase):
         self.cfg["reviews"] = [word_row]
         self.cfg["close_delay"] = 0.2
         self._save(); self.log.unlink(missing_ok=True)
-        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "LEAD_AFTER_REPAIR_LOG": str(self.root / "after-repair-shown.jsonl"), "AP_ADHOC_DIR": str(self.root / "adhoc")}
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "LEAD_AFTER_REPAIR_LOG": str(self.root / "after-repair-shown.jsonl"), "AP_PLANS_DIR": str(self.root / "plans"), "AP_ADHOC_DIR": str(self.root / "adhoc")}
         # Use a wrapper on close that records the accept into FAKE_STATE so the second caller sees it.
         lock_fake = orig_fake.replace(
             "out = {'status': 'closed', 'verdict': _verdict}",

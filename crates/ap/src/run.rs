@@ -4865,9 +4865,6 @@ struct Launch<'a> {
     /// An `agy` automatic resume's existing stage home, prompt argument, and prior launch's
     /// per-bucket token counts (`specs/ap/run.md` R70, R71, R73).
     agy_resume: Option<(&'a str, &'a str, [u64; 4])>,
-    /// Whether the store took the reading of R58's probe (R76); none when no probe was parsed or
-    /// the request has no `intent`.
-    reading: Option<bool>,
     /// The count of stages in flight the probe found on the PC and the bound of R77 computed from
     /// it (R63); none when no probe was parsed.
     host_bound: Option<(u64, u64)>,
@@ -4904,7 +4901,6 @@ fn attempt(
         pc,
         reason,
         agy_resume,
-        reading: host_reading,
         host_bound,
         host_wait_seconds,
         pc_windows_available_mb,
@@ -4950,12 +4946,6 @@ fn attempt(
         record["host"] = json!(host);
         record["host_reason"] = json!(reason);
         record["host_wait_seconds"] = json!(host_wait_seconds);
-        // Whether the store took the PC's reading (R76): said, never dropped.
-        record["host_reading"] = match host_reading {
-            None => Value::Null,
-            Some(true) => json!("recorded"),
-            Some(false) => json!("not_recorded"),
-        };
         // The PC's count of stages and R77's bound at the probe, whatever was decided (R63).
         record["host_bound"] = host_bound.map_or(
             Value::Null,
@@ -6730,14 +6720,13 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         let (
             mut placed,
             mut reason,
-            host_reading,
             host_bound,
             pc_windows_available_mb,
             pc_windows_unknown,
             host_wait_seconds,
             waited,
         ) = match q.host {
-            false => (None, None, None, None, None, None, 0, false),
+            false => (None, None, None, None, None, 0, false),
             true => {
                 let out = pc::place_or_wait(s, &q);
                 if author_pc_only && let Some(why) = out.windows_unknown {
@@ -6747,7 +6736,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     pc::Place::Pc(placed) => (
                         Some(placed),
                         None,
-                        out.reading,
                         out.counted,
                         out.windows_mb,
                         out.windows_unknown,
@@ -6757,7 +6745,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     pc::Place::Here(reason) => (
                         None,
                         Some(reason),
-                        out.reading,
                         out.counted,
                         out.windows_mb,
                         out.windows_unknown,
@@ -6828,7 +6815,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 pc: Some(p),
                 reason: None,
                 agy_resume: None,
-                reading: host_reading,
                 host_bound,
                 host_wait_seconds,
                 pc_windows_available_mb,
@@ -6863,7 +6849,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     pc: Some(p),
                     reason: None,
                     agy_resume: None,
-                    reading: host_reading,
                     host_bound,
                     host_wait_seconds,
                     pc_windows_available_mb,
@@ -6927,9 +6912,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 "lineage": object.lineage_member(),
                 "host": "pc", "host_reason": reason,
                 "host_wait_seconds": host_wait_seconds,
-                "host_reading": match host_reading {
-                    None => Value::Null, Some(true) => json!("recorded"), Some(false) => json!("not_recorded"),
-                },
                 "host_bound": host_bound.map_or(Value::Null, |(st, b)| json!({"stages": st, "bound": b})),
                 "pc_windows_available_mb": pc_windows_available_mb,
                 "pc_windows_unknown": pc_windows_unknown,
@@ -6981,7 +6963,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     pc: None,
                     reason,
                     agy_resume: None,
-                    reading: host_reading,
                     host_bound,
                     host_wait_seconds,
                     pc_windows_available_mb,
@@ -7032,7 +7013,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     pc: None,
                     reason,
                     agy_resume: Some((&target.home, &target.prompt, prev_tokens)),
-                    reading: host_reading,
                     host_bound,
                     host_wait_seconds,
                     pc_windows_available_mb,
@@ -7079,7 +7059,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     pc: None,
                     reason,
                     agy_resume: None,
-                    reading: host_reading,
                     host_bound,
                     host_wait_seconds,
                     pc_windows_available_mb,
@@ -8677,7 +8656,6 @@ mod tests {
                 pc: Some(&placed),
                 reason: None,
                 agy_resume: None,
-                reading: None,
                 host_bound: None,
                 host_wait_seconds: 0,
                 pc_windows_available_mb: None,
@@ -9101,7 +9079,6 @@ mod tests {
                 pc: Some(&placed),
                 reason: None,
                 agy_resume: None,
-                reading: None,
                 host_bound: None,
                 host_wait_seconds: 0,
                 pc_windows_available_mb: None,

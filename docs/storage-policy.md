@@ -5,17 +5,17 @@ This page is the written storage policy of the platform's host: for each kind of
 ## Disk: what stays, moves, goes
 
 1. Can Git, a registry or a build make it again? Delete it; never archive it.
-2. Is it live (database, open file, worktree, session under 7 days except Gemini conversations 1 day after they ended (`agy-sessions`, R63), open unit, held path)? It stays.
-3. Everything else that is closed and over 7 days old (or 1 day after they ended for Gemini conversations, `agy-sessions`, R63) may move to Drive.
-4. Move only through a class of `ap-archive`. No class: it stays; propose one.
+2. Is it live (database, open file, worktree, open unit, held path, or used within the idle days of its row in `scripts/ap-shelf.json`)? It stays.
+3. Everything else that is closed and idle for the days of its row (`scripts/ap-shelf.json`: Helium 1, Claude and Codex 3, runs and work 7, dumps 2; for a class of `ap-archive` its own age) may move to Drive.
+4. Move only through `ap-shelf` (the rows and ages of `scripts/ap-shelf.json`, `specs/ap/shelf.md`) or a class of `ap-archive`. No row and no class: it stays; propose one. `ap-shelf.timer` runs `ap-shelf pass` daily at 19:50 UTC.
 5. Never archive a home, a credential file or a raw database directory. Dump a database first.
 6. `edu-*` and `phone-*` stay until the owner names them.
 7. Archive a class only when it holds 512 MiB or more.
 8. States: `verified` = uploaded. `restorable` = downloaded, decrypted, every file hash equal. Only `restorable` permits deletion.
 9. Prove with `ap-archive prove <id>` (which runs `check-restore`) on this host. The key lives in `/dev/shm` for that run only. Never print it.
-10. Delete archived data only with `ap-archive prune`, never `rm`. It needs the owner's word naming `ap-archive:<class>:<id>`. One word, one archive.
+10. Delete archived data only with `ap-shelf put`, `ap-shelf pass` or `ap-archive prune`, never `rm`. `ap-shelf` deletes a unit in the same run that proved its copy equal, without a day of waiting and without a word for each unit: the owner's words of 2026-12-27, 2026-12-30T08:12Z, 09:30Z and 09:35Z cover its rows. `ap-archive prune` needs the owner's word naming `ap-archive:<class>:<id>` (one word, one archive) or a standing policy.
 11. A directory goes whole or not at all.
-12. If the data exists nowhere else, a second encrypted copy outside this Drive account comes first, unless the owner waives it.
+12. If the data exists nowhere else, a second encrypted copy outside this Drive account comes first, unless the owner waives it. He waived it on 2026-12-27 for conversations, sessions, database dumps and past work, evaluation and review records.
 13. After each pass, copy the index and manifests, encrypted, to Drive.
 14. On any error keep the local file, report the code, do not repeat.
 15. Never delete on Drive.
@@ -33,7 +33,9 @@ One row a kind of data. A kind of data that has no row has no home yet: it gets 
 | Kind of data | Home | Remote and path | Rule |
 | --- | --- | --- | --- |
 | The store backups (`ont backup` copies of every domain) | Drive | `gdrive-lifecycle`, `00-system/vps-store-backup-enc` | Encrypted with `gpg` to the recipient of `/etc/agent-platform/backup.json`, the plain copy never leaves the host. Keep 24 and 30 daily (`keep`, `keep_daily` of that file). The script deletes on the remote only names of its own form, beyond that count. |
+| Data that exists once (`host/private-copy.json`: `edu-lessons`, small academy/tool state, bundles of unpushed commits and of repositories gone from GitHub, the data of Studio with a dump of its database, the `.git` of `platforms/studio`, the academy's task directories and finished papers; the private programs of `host/programs.json` that `left_out` does not name) | Drive | `gdrive-lifecycle`, `00-system/vps-private-copy-enc` | Encrypted with `gpg` to the recipient of `/etc/agent-platform/backup.json` (`AP_BACKUP_CONFIG`); plain data lives only in a mode-`0700` directory of `/dev/shm` (bounded at 500 MiB per set). Each upload is fetched, decrypted and compared file-by-file before keeping the newest 14 copies per set; `scripts/ap-private-copy` deletes on the remote only names matching `<set>-<UTC stamp>.tar.zst.gpg` in its own folder, and exits 1 after copying when a directory directly under `/root/workspace/work`, `/root/workspace/archive` or `/root/workspace/tools` is in no copy and not named in `left_out` (`specs/ap/archive.md` R66 says which count). What `left_out` names is in no copy; it is named every night, and what `waits for` a word there also ends the run with exit 1 while it is worked on. A directory named `real` is in none of these copies, on no shelf and in no archive of `task-dirs` or `archive-cold`: what lies only there exists once. The one exception is what the table `real` of `host/private-copy.json` names by the owner's word (now `edu-lesson-marble/real`): it is in this encrypted copy, and in no other. This holds for the directory, not for Git's history: a commit that took a `real/` in is copied with its repository, so never commit one. |
 | The archives of the classes of `specs/ap/archive.md`: `session-records` (R5) and `task-dirs` (R40), each with its manifest | Drive | `gdrive-lifecycle`, `00-system/vps-session-records-enc` (`session-records`) and `00-system/vps-task-dirs-enc` (`task-dirs`) | Encrypted to the same recipient, one object an archive, read back and proved restorable before anything local is deleted. Never deleted on the remote by a tool. The local files are pruned only under an owner word naming `ap-archive:<class>:<id>`. `ap-disk-series.service` runs non-destructive `plan`/`upload --verify`/`upload` only (never `prune`). |
+| What `ap-shelf` moves: idle conversations, sessions, runs, task directories, dumps (rows of `scripts/ap-shelf.json`), and its index `cards.jsonl` | Drive | `gdrive-lifecycle`, `shelf/` and `shelf/cards/` | Encrypted with `gpg` to the same recipient, one object for up to 200 units, read back and compared before the local copy goes in the same run. Never deleted or overwritten on Drive. Found with `ap-shelf find`, brought back with `ap-shelf get`. |
 | PostgreSQL dumps (`pg/dumps/`) `[draft]` | VPS + Drive | local newest 1–2 in `/var/lib/agent-platform/pg/dumps/`; older dumps in `gdrive-lifecycle`, `00-system/vps-pg-dumps-enc` (pending writer) | `[draft]` Encrypted to the same recipient before older dumps leave the host; live `pg/data` never leaves the VPS. |
 | Evaluation and unit evidence (`evals/`, `units/`) `[draft]` | Drive (cold) | `gdrive-lifecycle`, `00-system/vps-evals-units-enc` (pending writer) | `[draft]` Active/recent runs stay on the VPS; cold runs leave only as encrypted archives after manifest verification. |
 | Unattached Docker volumes `[draft]` | Inspect then Drive (if non-reproducible) | `gdrive-lifecycle`, `00-system/vps-docker-volumes-enc` (pending writer) | `[draft]` Never delete blindly; confirm no container mounts the volume and snapshot non-reproducible data encrypted before removal. |
@@ -52,7 +54,7 @@ One row a kind of data. A kind of data that has no row has no home yet: it gets 
 
 The Ultra Drive's root holds four areas, each a folder:
 
-- `00-system`: what this host writes by timer or tool: the store backups (`vps-store-backup-enc`), the archives (`vps-session-records-enc`, `vps-task-dirs-enc`), and the older backup folders moved from the old layout.
+- `00-system`: what this host writes by timer or tool: the store backups (`vps-store-backup-enc`), the archives (`vps-session-records-enc`, `vps-task-dirs-enc`), the encrypted copy of data that exists once (`vps-private-copy-enc`), and the older backup folders moved from the old layout.
 - `10-academy`: the Academy's reports and papers and the folders of the teaching work.
 - `20-engineering`: engineering documents and the ontology and platform material.
 - `30-personal`: personal and family files and the rest.
@@ -80,7 +82,7 @@ The root of `gdrive-lifecycle` is the folder `00-system` by its `root_folder_id`
 - `[draft]` Docker volumes: unattached volumes are inspected before pruning; non-reproducible data is archived encrypted first (pending writer).
 - `[draft]` Releases (`corpus-releases/`, `/opt/phone-agent.old`): target keeping `current` + `previous` (2 releases) of `corpus-releases/` local; archive older releases and confirmed-unused `.old` trees encrypted before removal (pending writer).
 - `[draft]` Install binaries (`install/ap.before-*`): target keeping newest 10 rollback copies plus `policy.json` and `vps-ops` (pending writer; no retention count is yet specified in `specs/ap/deliver.md`).
-- The remote archives are kept: no tool deletes them. The store backups keep 24 and 30 daily.
+- The remote archives are kept: no tool deletes them. The store backups keep 24 and 30 daily. Private copies (`vps-private-copy-enc`) keep the newest 14 per set, deleting older matching names only after the new upload is fetched, decrypted and proved equal.
 
 ## The risk
 

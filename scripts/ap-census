@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""ap-census: daily read-only survey of unowned paths and rising old stock (specs/ap/census.md).
+
+Usage:
+  ap-census [--json]   print findings; writes nothing
+  ap-census pass       also write /var/lib/agent-platform/place/census.json (0600)
+
+AP_SHELF_ROOT prefixes every path (tests). AP_CENSUS_NOW overrides UTC epoch seconds (tests).
+"""
+import argparse, datetime as dt, fcntl, json, os, re, stat, subprocess, sys
+
+DAY, MIN_RISE, DATED, MB = 86400, 300, 4, 1024 * 1024
+FIXED_PARENTS = ("/", "/root", "/opt", "/etc/systemd/system", "/var/lib", "/var/lib/agent-platform", "/var/backups", "/root/workspace")
+SKIP_ABS = frozenset({"/proc", "/sys", "/dev", "/run", "/snap", "/usr", "/boot"})
+UNIT_EXTS = (".timer", ".service", ".path", ".slice", ".socket")
+UNIT_RE = re.compile(r"(?<![A-Za-z0-9_.@-])([A-Za-z0-9_.-]+@?\.(?:timer|service|path|slice|socket))(?![A-Za-z0-9_.-])")
+ENDS_DAYS_RE = re.compile(r"^[^,]+, [1-9][0-9]* days$")
+ARCHIVE = "/root/workspace/archive"
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _prefixed(p): return os.path.join(os.path.abspath(os.environ["AP_SHELF_ROOT"]), p.lstrip("/")) if os.environ.get("AP_SHELF_ROOT") else p
+
+
+def below(path, top): return top == "/" or path == top or path.startswith(top + "/")
+def printable(path): return path.encode("unicode_escape").decode("ascii")  # one line of ASCII, and no two names become one
+def plain(shown): return shown.encode("ascii").decode("unicode_escape")
+def as_written(shown):
+    try: return isinstance(shown, str) and printable(plain(shown)) == shown
+    except ValueError: return False
+def clean_path(path, priv):
+    """A path as it may be written: cut at what is private, and before a name such as -root-workspace-work-x, which spells a working directory."""
+    path = next((r for r in priv if below(path, r)), path)
+    own = next((n for n in priv.names if below(path, ARCHIVE + "/" + n) or path.startswith(f"{ARCHIVE}/{n}-")), None)
+    return printable("/".join(path.split("/")[:len(ARCHIVE.split("/"))]) + f"/{own}" if own else path.partition("/-")[0] or "/")
+
+
+class Private(list):
+    """The private paths, outermost first, and in `names` the private programs, whose finished work lies in the archive as <name>-<outcome>."""
+    names = ()
+ROW = ("kind", "path", "program", "ends", "files", "rise", "mb", "since", "why")
+def ts_fmt(ts, fmt): return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime(fmt)
+def row(kind, path, prog, ends, files, rise, mb, since, why):
+    return {"kind": kind, "path": path, "program": prog, "ends": ends, "files": files, "rise": rise, "mb": mb, "since": since, "why": why}
+def read_json(path):
+    with open(path, encoding="utf-8") as f: return json.load(f)
+
+
+def validate_places(places):
+    if not isinstance(places, list): raise ValueError("places must be a list")
+    out, seen = [], set()
+    for r in places:
+        if not isinstance(r, dict) or not isinstance(r.get("at"), str) or not isinstance(r.get("ends"), str): raise ValueError("place needs string at and ends")
+        at, ends = os.path.normpath(r["at"]), r["ends"]
+        if not r["at"].startswith("/") or "\x00" in r["at"] or at in seen: raise ValueError("place at must be absolute and unique")
+        if ends not in ("live", "log", "owner") and not ENDS_DAYS_RE.match(ends): raise ValueError("invalid place ends")
+        if ends == "log" and (not isinstance(r.get("reason"), str) or not r["reason"].strip()
+                              or not isinstance(r.get("limit_mb"), (int, float)) or isinstance(r["limit_mb"], bool) or r["limit_mb"] < 0):
+            raise ValueError("log place needs reason and numeric limit_mb")
+        seen.add(at); out.append({**r, "at": at})
+    return out
+
+
+def load_programs(path, copy_path):
+    table, copied = read_json(path), read_json(copy_path)["copy"].values()
+    if not isinstance(table, list): raise ValueError("programs table must be a list")
+    claims, places, priv, names = [], {}, [], []
+    for p in (os.path.normpath(p) for s in copied for p in s["trees"] + s["databases"] if p.startswith("/")):  # what only the encrypted copy may hold
+        priv.append("/".join(p.split("/")[:4]) if below(p, "/var/lib") else p)
+    for p in table:
+        name = p["name"]
+        homes = [os.path.normpath(p["directory"]), *(os.path.normpath(x) for x in p.get("also", ()))]
+        for pl in validate_places(p.get("places", [])):
+            places[pl["at"]] = (pl, name); homes.append(pl["at"])
+        claims += [(h, name) for h in homes]
+        if p.get("data") in ("pupils", "owner"): priv += homes + ["/root/workspace/platforms/" + r for r in p.get("repositories", ())]; names.append(name)
+    priv = Private(sorted(set(priv), key=len)); priv.names = tuple(names)
+    return claims, places, priv
+
+
+def match_owner(path, claims, places):
+    return (max(((len(c), n) for c, n in claims if below(path, c)), default=(0, None))[1],
+            max(((len(at), pl["ends"]) for at, (pl, _) in places.items() if below(path, at)), default=(0, None))[1])
+
+
+def listed_parents(unread, priv):
+    parents = list(FIXED_PARENTS)
+    try:
+        with os.scandir(_prefixed("/root/workspace")) as it:
+            parents += ["/root/workspace/" + e.name for e in sorted(it, key=lambda x: x.name) if e.name != "work" and e.is_dir(follow_symlinks=False)]
+    except FileNotFoundError: pass
+    except OSError: unread.append(clean_path("/root/workspace", priv))
+    return parents
+
+
+def deploy_units(ddir, unread, priv):
+    units = set()
+    try:
+        with os.scandir(ddir) as it:
+            for e in it:
+                if not e.is_file(follow_symlinks=False): continue
+                if e.name.endswith(UNIT_EXTS): units.add(e.name)
+                try:
+                    with open(e.path, encoding="utf-8", errors="replace") as f: units.update(UNIT_RE.findall(f.read()))
+                except FileNotFoundError: pass
+                except OSError: unread.append(clean_path("/deploy/" + e.name, priv))
+    except FileNotFoundError: pass
+    except OSError: unread.append(clean_path("/deploy", priv))
+    return units
+
+
+def unit_owned(path, units):
+    if os.path.dirname(path) != "/etc/systemd/system": return False
+    name = os.path.basename(path)
+    unit = name[:-2] if name.endswith(".d") else name
+    return unit in units or ("@" in unit and unit.endswith(UNIT_EXTS) and unit.split("@", 1)[0] + "@" + unit[unit.rfind("."):] in units)
+
+
+def dpkg_owned(paths, unread):
+    owned = set()
+    for i in range(0, len(paths), 200):
+        batch = paths[i:i + 200]
+        try: r = subprocess.run(["dpkg", "-S", "--", *batch], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
+        except (OSError, subprocess.SubprocessError): unread.append("dpkg"); return None
+        if r.returncode not in (0, 1): unread.append("dpkg"); return None
+        matched = [line.partition(": ")[2].strip() for line in r.stdout.splitlines() if ": " in line]
+        mset = set(matched)
+        owned.update(p for p in batch if p in mset or any(m.startswith(p + "/") for m in matched))
+    return owned
+
+
+def collect_unowned(parents, claims, units, unread, priv):
+    pset, claim_paths, cands = set(parents), [c for c, _ in claims], []
+    for parent in parents:
+        try:
+            with os.scandir(_prefixed(parent)) as it: names = sorted(e.name for e in it)
+        except FileNotFoundError: continue
+        except OSError: unread.append(clean_path(parent, priv)); continue
+        for name in names:
+            p = "/" + name if parent == "/" else parent + "/" + name
+            if not unit_owned(p, units) and not any(c == p or (c not in pset and (below(c, p) or below(p, c))) for c in claim_paths):
+                cands.append(p)
+    by_dpkg = dpkg_owned(cands, unread)
+    if by_dpkg is None: return None
+    return sorted({clean_path(p, priv) for p in cands if p not in by_dpkg})
+
+
+def walk_stock(now, live_set, log_places, watch, priv, unread, parents=FIXED_PARENTS):
+    root_phys = _prefixed("/")
+    # a frame: path, name, entries, old files today and 7 days ago, bytes, what rises below, inside something private, its own sum is wanted
+    try: root_dev, stack = os.lstat(root_phys).st_dev, [[root_phys, "/", os.scandir(root_phys), 0, 0, 0, [], False, False]]
+    except OSError: unread.append("/"); return [], {}, {}, set()
+    b0, b7, priv_set, risers, log_stats, watched, shared = now - 3 * DAY, now - 10 * DAY, set(priv), [], {}, {}, set()
+    while stack:
+        fr = stack[-1]
+        try: entry = next(fr[2])
+        except (StopIteration, OSError) as end:
+            if isinstance(end, OSError): unread.append(clean_path(fr[1], priv))
+            fr[2].close(); stack.pop()
+            _, log, _, o0, o7, sz, sub, inside, wanted = fr
+            if log in log_places: log_stats[log] = (o0, sz); continue
+            shown = clean_path(log, priv) if inside else printable(log)
+            first = inside and not stack[-1][7] and not os.path.basename(log).startswith("-")  # the outermost of what is written as one path
+            if first or wanted or not inside and shown in watch:  # several directories may be written as one path: their sum is its count
+                watched[shown] = tuple(a + b for a, b in zip(watched.get(shown, (0, 0, 0)), (o0, o0 - o7, sz)))
+                if first or wanted: shared.add(shown)
+            rise = o0 - o7
+            fold = log not in parents and sum(new for new, _, _ in sub) >= DATED  # one new folder a day: the folder above is the stock
+            groups = {}
+            for _, rows, _ in sub:
+                for r in rows:
+                    if r[0] == "group": groups[r[1]] = tuple(a + b for a, b in zip(groups.get(r[1], (0, 0, 0)), r[2:]))
+            sub = [(new, [r for r in rows if r[0] != "group"], cov) for new, rows, cov in sub] + [(False, [(g, *v)], v[1]) for g, v in groups.items() if v[1] >= MIN_RISE]
+            emit = [r for new, rows, _ in sub for r in rows if not (new and fold)]
+            covered = sum(cov for new, _, cov in sub if not (new and fold))
+            if inside: emit, covered = ([("group", plain(shown), o0, rise, sz)], 0) if first and stack[-1][1] == ARCHIVE else ([(log, o0, rise, sz)], rise) if first and rise >= MIN_RISE else ([], 0)
+            elif rise - covered >= MIN_RISE: emit.append((log, o0, rise if wanted else rise - covered, sz)); covered = rise
+            if stack:
+                par = stack[-1]; par[3] += o0; par[4] += o7; par[5] += sz; par[6].append((o0 > 0 == o7, emit, covered))
+            else: risers = emit
+            continue
+        if entry.name in (".git", "node_modules"): continue
+        clog = "/" + entry.name if fr[1] == "/" else fr[1] + "/" + entry.name
+        if clog in SKIP_ABS or clog in live_set: continue
+        try: st = entry.stat(follow_symlinks=False)
+        except FileNotFoundError: continue
+        except OSError: unread.append(clean_path(clog, priv)); continue
+        if st.st_dev != root_dev or stat.S_ISLNK(st.st_mode): continue
+        if stat.S_ISDIR(st.st_mode):
+            spelt, own = entry.name.startswith("-"), fr[1] == ARCHIVE and any(entry.name == n or entry.name.startswith(n + "-") for n in priv.names)
+            if spelt and not fr[7] and clog not in log_places: fr[8] = True  # written as the directory above it, whose sum counts
+            try: stack.append([entry.path, clog, os.scandir(entry.path), 0, 0, 0, [], fr[7] or own or spelt or clog in priv_set, False])
+            except FileNotFoundError: continue
+            except OSError: unread.append(clean_path(clog, priv))
+        elif stat.S_ISREG(st.st_mode):
+            age = max(st.st_mtime, st.st_ctime)
+            if age < b0: fr[3] += 1; fr[4] += (age < b7)
+            fr[5] += st.st_size
+    return risers, log_stats, watched, shared
+
+
+def load_old(path):
+    try: data = read_json(path)
+    except FileNotFoundError: return "absent", {}
+    except (OSError, ValueError, RecursionError): return "corrupt", {}
+    ok = (isinstance(data, dict) and isinstance(data.get("at"), str) and isinstance(data.get("unread"), list)
+          and isinstance(data.get("first_day"), list) and isinstance(data.get("rows"), list)
+          and all(isinstance(x, str) for x in data["unread"]) and all(as_written(x) for x in data["first_day"])
+          and all(isinstance(r, dict) and isinstance(r.get("kind"), str) and as_written(r.get("path")) and isinstance(r.get("since"), str)
+                  and set(r) == set(ROW) and (r["kind"] != "rises" or type(r["files"]) is int) for r in data["rows"])
+          and ("peaks" not in data or (isinstance(data["peaks"], dict) and all(as_written(k) and type(v) is int for k, v in data["peaks"].items()))))
+    return ("ok", data) if ok else ("corrupt", {})
+
+
+def survey(old_kind, before, now, unread):
+    today = ts_fmt(now, "%Y-%m-%d")
+    claims, places, priv = load_programs(_prefixed(REPO + "/host/programs.json"), _prefixed(REPO + "/host/private-copy.json"))
+    if old_kind == "ok":  # what became private since is cut in what was written before, too
+        def recut(q): return clean_path(plain(q), priv)
+        rows, peaks = {}, {}
+        for r in before["rows"]:
+            r = r if r["kind"] == "first_day" else {**r, "path": recut(r["path"])}
+            k = (r["kind"], r["path"]); rows[k] = {**r, "since": min(r["since"], rows[k]["since"])} if k in rows else r
+        for q, n in before.get("peaks", {}).items(): peaks[recut(q)] = max(n, peaks.get(recut(q), 0))
+        before = {**before, "rows": list(rows.values()), "peaks": peaks, "first_day": sorted({recut(q) for q in before["first_day"]})}
+    units = deploy_units(_prefixed(REPO + "/deploy"), unread, priv)
+    parents = listed_parents(unread, priv)
+    unowned = collect_unowned(parents, claims, units, unread, priv)
+    rows, prev = [], before.get("rows", []) if old_kind == "ok" else []
+    if unowned is None:  # without dpkg nothing can be called new: what was known stays, and there is no first day
+        if old_kind != "ok": raise SystemExit("ap-census: dpkg does not answer, so there is no first day yet")
+        unowned = sorted({*before["first_day"], *(r["path"] for r in prev if r["kind"] == "new")})
+    prev_new = {r["path"]: r.get("since", today) for r in prev if r["kind"] == "new"}
+    prev_over = {r["path"]: r.get("since", today) for r in prev if r["kind"] == "over_limit"}
+    prev_rises = {r["path"]: r for r in prev if r["kind"] == "rises"}
+    prev_peaks = dict(before.get("peaks", {})) if old_kind == "ok" else {}
+    first_day = unowned if old_kind == "absent" else [p for p in unowned if p in set(before.get("first_day", []))] if old_kind == "ok" else []
+    if old_kind != "absent":
+        fd_set = set(first_day)
+        rows += [row("new", p, *match_owner(plain(p), claims, places), None, None, None, prev_new.get(p, today), "not owned by a program, deploy/ or dpkg")
+                 for p in unowned if p not in fd_set]
+    live_set = {at for at, (pl, _) in places.items() if pl["ends"] == "live"}
+    log_places = {at: pl for at, (pl, _) in places.items() if pl["ends"] == "log"}
+    risers, log_stats, watched, shared = walk_stock(now, live_set, log_places, set(prev_rises), priv, unread, frozenset(parents))
+    for at, pl in sorted(log_places.items()):
+        old0, size = log_stats.get(at, (0, 0))
+        if size > pl["limit_mb"] * MB and not any(r["kind"] == "over_limit" and r["path"] == clean_path(at, priv) for r in rows):
+            rows.append(row("over_limit", clean_path(at, priv), match_owner(at, claims, places)[0], "log", old0, None, round(size / MB, 2), prev_over.get(clean_path(at, priv), today), f"log over limit {pl['limit_mb']} MB: {pl['reason']}"))
+    rising = {}
+    for path, old0, rise, size in risers:
+        cp = clean_path(path, priv)
+        rising[cp] = watched[cp] if cp in shared else (old0, rise, size)  # what several directories are written as has one count: their sum
+    peaks = {}
+    for cp in sorted(set(rising) | set(prev_rises)):
+        old0, rise, size = rising[cp] if cp in rising else watched.get(cp, (0, 0, 0))
+        peak = max(prev_peaks.get(cp, prev_rises[cp].get("files") or 0) if cp in prev_rises else 0, old0)
+        if cp not in rising and old0 <= 0.8 * peak: continue
+        peaks[cp] = peak; prog, ends = match_owner(plain(cp), claims, places)
+        why = (f"old files rose by {rise}" + ("" if cp in shared else " beside what is named below it") if cp in rising else f"still high ({old0} of peak {peak} old files)") + (f"; end ({ends}) removed too little" if ends else "")
+        rows.append(row("rises", cp, prog, ends, old0, rise, round(size / MB, 2), prev_rises[cp].get("since", today) if cp in prev_rises else today, why))
+    if unread and old_kind == "ok":  # a day on which something could not be read takes nothing off: not seen is not gone
+        seen = {(r["kind"], r["path"]) for r in rows}
+        for r in (r for r in prev if r["kind"] != "first_day" and (r["kind"], r["path"]) not in seen):
+            rows.append(r)
+            if r["path"] in prev_peaks and r["kind"] == "rises": peaks[r["path"]] = prev_peaks[r["path"]]
+        first_day = sorted({*first_day, *before["first_day"]})
+    if first_day:
+        fd_since = today if old_kind == "absent" else next((r.get("since", today) for r in prev if r["kind"] == "first_day"), today)
+        rows.insert(0, row("first_day", "", None, None, len(first_day), None, None, fd_since, f"{len(first_day)} unowned names on first day"))
+    return {"at": ts_fmt(now, "%Y-%m-%dT%H:%M:%SZ"), "unread": unread, "first_day": first_day, "peaks": peaks, "rows": rows}
+
+
+def write_atomic(path, found):
+    tmp = f"{path}.new.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(found, f, indent=1); f.write("\n"); f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ap-census")
+    ap.add_argument("act", nargs="?", choices=["pass"])
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    now = float(os.environ["AP_CENSUS_NOW"]) if os.environ.get("AP_CENSUS_NOW") else dt.datetime.now(dt.timezone.utc).timestamp()
+    state, lock = _prefixed("/var/lib/agent-platform/place"), None
+    path = state + "/census.json"
+    if args.act:
+        os.makedirs(state, mode=0o700, exist_ok=True); lock = os.open(state, os.O_RDONLY); fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        old_kind, before = load_old(path); unread = []
+        if old_kind == "corrupt":
+            unread.append("census.json: unreadable, kept as census.json.unread" if args.act else "census.json: unreadable")
+        found = survey(old_kind, before, now, unread)
+        if args.act:
+            if old_kind == "corrupt":  # only now that there is something to stand in its place: without a file the next pass would be a first day
+                if os.path.lexists(path + ".unread"): os.unlink(path + ".unread")
+                os.link(path, path + ".unread", follow_symlinks=False)
+            write_atomic(path, found)
+            counts = {k: sum(r["kind"] == k for r in found["rows"]) for k in ("first_day", "new", "rises", "over_limit")}
+            print(json.dumps(found, indent=1) if args.json else json.dumps(counts | {"unread": found["unread"]}))
+            return 1 if found["unread"] or old_kind == "corrupt" else 0
+        print(json.dumps(found, indent=1) if args.json else "\n".join(
+            [f"{r['kind']}: {r['path'] or '(first_day)'} ({r['why']})" for r in found["rows"]] + ([f"unread: {', '.join(found['unread'])}"] if found["unread"] else [])))
+        return 0
+    finally:
+        if lock is not None: os.close(lock)
+
+
+if __name__ == "__main__": sys.exit(main())

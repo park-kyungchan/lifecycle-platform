@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent / "content"
 INSTALLED = "/root/.agents/"
 # Names removed from the repository (skills, files): a file under content/ that still names one is a route to nothing.
 # A later removal adds its names here; the rule stays the one fault `retired_name`.
-RETIRED_NAMES = ["lessons-loop", "hindsight-control", "memory/README.md", "publish-memory", "evaluate-memory", "explain-precisely", "herdr-hermes", "evals/instructions"]
+RETIRED_NAMES = ["lessons-loop", "hindsight-control", "memory/README.md", "publish-memory", "evaluate-memory", "explain-precisely", "herdr-hermes", "evals/instructions", "google-ultra", "egress-tunnel", "lifecycle-tutor", "TASK-DIRECTORY", "NAMING.md"]
 # The legacy memory service: long-term memory is off until the user deploys it anew (specs/content/agents-file.md R8),
 # so no file under content/ names the retired service, in any case of its letters.
 RETIRED_MEMORY = re.compile("hindsight", re.I)
@@ -111,7 +111,7 @@ OWNER_RULES = (
     ("AGENTS.md", "global configuration is not edited to find one's way", ("never", "global config")),
     ("AGENTS.md", "no private data enters a public repository", ("public repositories", "never", "student", "private data")),
     ("AGENTS.md", "only the policy file admits models", ("models: only", "/etc/agent-platform/policy.json", "admits")),
-    ("AGENTS.md", "the reviewer is always Opus 5.6 in a fresh run", ("reviewer", "opus 5.6", "fresh run", "did not write", "guarded change", "owner's word")),
+    ("AGENTS.md", "the reviewer is always Opus 5.6 in a fresh run", ("reviewer", "opus 5.6", "fresh run", "did not write", "weakening a gate file", "owner's word")),
     ("AGENTS.md", "the first-class languages", ("rust", "typescript", "python", "first-class")),
     ("AGENTS.md", "write to the user in Korean", ("write to the user in korean",)),
     ("AGENTS.md", "long-term memory is off", ("long-term memory", "off", "no memory tool")),
@@ -120,7 +120,7 @@ OWNER_RULES = (
     ("AGENTS.md", "what only the user can accept", ("only the user", "cannot be undone", "sign in", "pay", "change the goal")),
     ("AGENTS.md", "an approval covers only the act it names", ("an approval covers only", "act", "target", "covers only what can be undone")),
     ("AGENTS.md", "hard-to-undo changes get a reviewed design", ("hard to undo", "policy file", "whole host", "reviewed design")),
-    ("AGENTS.md", "Opus 5.6 counsel before a decision", ("intent", "design", "plan", "deployment", "whole host", "counsel", "opus 5.6", "`claude-print`", "gemini gives no counsel", "`agy-print`")),
+    ("AGENTS.md", "Opus 5.6 counsel before a decision", ("intent", "design", "plan", "deployment", "whole host", "counsel", "opus 5.6", "`claude-print`", "gemini gives no counsel", "`agy-print`", "whose right result is already written")),
     ("skills/lead/SKILL.md", "policy and whole-host designs are reviewed", ("reviewed design", "policy file", "whole host")),
     ("skills/lead/SKILL.md", "a counsel does not replace the user's word", ("counsel", "never stands in for the user")),
     ("skills/lead/references/forms.md", "confirmations come as typed messages", ("confirmation", "cannot be undone", "message that the user types", "never through a question dialog")),
@@ -133,6 +133,8 @@ OWNER_RULES = (
     ("skills/claude-print/SKILL.md", "a headless prompt is not recorded as the user's words", ("AP_REQUEST_SKIP=1", "words of the user")),
     ("skills/claude-print/SKILL.md", "no secret and no student name in a prompt", ("no credential", "student name")),
     ("skills/agy-print/SKILL.md", "no secret and no student name in a prompt", ("no credential", "student name")),
+    ("skills/report/SKILL.md", "no credential and no private data in a report", ("never show", "credential", "private data")),
+    ("runtime-references/CLOUD-CREDITS.md", "a creative tool only when the user names it", ("creative studio tools", "only when the user names", "never for a screen")),
 )
 for name, rule, words in OWNER_RULES:
     if not any(all(w.lower() in line.lower() for w in words) for line in texts.get(name, "").splitlines()):

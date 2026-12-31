@@ -947,6 +947,32 @@ fn every_page(
         }
     }
 }
+/// One page of at most `BULK_PAGE` heads of `kind`, asked once within `ms`: for what a hook or a brief may do
+/// without. The rows, whether the answer is qualified, and whether there are more.
+pub(crate) fn one_page(
+    s: &mut impl System,
+    store: Option<&str>,
+    kind: &str,
+    all: Vec<Value>,
+    select: &[&str],
+    ms: u64,
+) -> Result<(Vec<Found>, bool, bool), Failure> {
+    let q =
+        json!({"object_type": kind, "where": {"all": all}, "select": select, "limit": BULK_PAGE});
+    let v = call_in(s, store, &["search"], &q, (0, ms))?;
+    let r = &v["result"];
+    let row = |o: &Value| {
+        let key = o["id"]["native_key"].as_str()?.to_owned();
+        Some((key, values(o["head"]["fields"].as_object()?)))
+    };
+    let rows = r["objects"].as_array().map(|o| o.iter().map(row).collect());
+    let rows: Option<Vec<Found>> = rows.flatten();
+    Ok((
+        rows.ok_or_else(|| error("store_answer_unreadable", kind))?,
+        r["basis"]["qualified"] == true,
+        !r["continuation"].is_null(),
+    ))
+}
 /// Every head of `kind` the filter `filter` matches, page by page (`page` objects a page, each page one call bound
 /// to `ms` and a `store_busy` answer one more), read whether or not the page is qualified (a head past its
 /// freshness, or one that lacks a property the filter names), with the `now` of the first answer

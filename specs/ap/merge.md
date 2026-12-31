@@ -65,6 +65,12 @@ Design basis (corpus citations):
   A head that is not ready, or whose reading fails, leaves no finding, no line in the ledger of R21 and no refusal in the store, and stops no other head; a queued one has its line in the ledger.
   The dispatcher's answer has `ready`: `{"candidates": n, "queued": [merge keys], "skipped": {<code>: n}}`, `candidates` the heads the store leaves and `skipped` the count of each code that ended a request (those of R2, and `draft`), or `{"error": {"code", "field"}}` when the store could not be read.
   An active hold on the trunk or the intent keeps a head out as it does in R2.
+- R27: Hold on landing a new engine.
+  While an active `hold` object stands on the `host` object `local` with `effect` exactly `land engine`, the train closes a queued merge whose candidate changes any path under `engine/` or the file `ontology/work.schema.json` by `refuse_merge` with outcome `held` and detail `land_engine:<hold key>` before `start_merge`.
+  Every other merge goes on, including one that stood behind the closed merge.
+  No hold on a trunk is needed, and a hold on `local` with another `effect` has no influence.
+  When the active holds cannot be read, the train refuses with the store's failure and does not start or close the merge.
+  A merge that already started is not stopped.
 
 ## Interface
 

@@ -4,7 +4,9 @@
 Reads recipient and remote from AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json), reads
 student names, slugs and keys from the live academy store (SQLite or PostgreSQL, as named by
 backend.json beside --academy-db) via scripts/ap_pupil_store.py (refusing with student_terms_failed
-and exit 3 when the store is missing, empty, unreadable, or its marker invalid or changed), packs allowlisted engineering task directories (ws-*, ap-*, ont-*, mem-*, lifecycle-*, studio-*),
+and exit 3 when the store is missing, empty, unreadable, or its marker invalid or changed), packs from --work the homes
+of the programs with copy "open" (host/programs.json) and the older task directories (ws-*, ap-*, ont-*, mem-*,
+lifecycle-*, studio-*, lc-*, learn-*), from --archive every finished work and file (takes() says what neither gives),
 bundles of unpushed commits for allowlisted repositories (lifecycle-platform, lifecycle-corpus,
 kcpalantir-dashboard), and archive-state/ (log.jsonl cut after the last newline at its opening size,
 and <name>.manifest.gz directly inside --archive-state, default /var/lib/agent-platform/archive,
@@ -42,27 +44,29 @@ HOST_SECRET_RE = re.compile(
 HOST_CRED_RE = re.compile(r"(^|[._-])(credentials?|secrets?|service[-_]account)([._-].*)?\.(json|ya?ml|toml|ini|conf|txt|nft)$")
 
 
-def _load_pupil_store():
-    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ap_pupil_store.py")
-    loader = importlib.machinery.SourceFileLoader("ap_pupil_store", path)
+def _load_beside(name: str):
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), f"{name}.py")
+    loader = importlib.machinery.SourceFileLoader(name, path)
     spec = importlib.util.spec_from_loader(loader.name, loader)
     if spec is None:
-        raise RuntimeError("ap_pupil_store_spec")
+        raise RuntimeError(f"{name}_spec")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
     loader.exec_module(module)
     return module
 
 
-pupil_store = _load_pupil_store()
+pupil_store = _load_beside("ap_pupil_store")
+table = _load_beside("ap_programs")
 
 REMOTE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*:[A-Za-z0-9_./-]*$")
 FOLDER_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 COPY_RE = re.compile(r"^live-copy-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.tar\.gz\.gpg$")
-ALLOWED_WORK_PREFIXES = ("ws-", "ap-", "ont-", "mem-", "lifecycle-", "studio-")
+ALLOWED_WORK_PREFIXES = ("ws-", "ap-", "ont-", "mem-", "lifecycle-", "studio-", "lc-", "learn-")
 Terms = tuple[tuple[bytes, ...], tuple[bytes, ...], int]
 Seen = dict[str, dict[int, str] | None]
 ALLOWED_REPOS = frozenset({"lifecycle-platform", "lifecycle-corpus", "kcpalantir-dashboard"})
-EXCLUDED_DIRS = frozenset({"wt", "target", "node_modules", ".git", ".ssh", ".gnupg", "private", "phone", "data", "evidence", "batch", "proof", "store", "__pycache__"})
+EXCLUDED_DIRS = frozenset({"real", "wt", "target", "node_modules", ".git", ".ssh", ".gnupg", "private", "phone", "data", "evidence", "batch", "proof", "store", "__pycache__"})
 DUMP_DIR_RE = re.compile(r"^(checkpoints?|backups?|dumps?|exports?)($|[._-])")
 DOMAIN_RE = re.compile(r"(^|[._-])((edu|acad)($|[._0-9-])|academy|education|phone|private|student|lesson|roster|dailytest|alimtalk)")
 CRED_EXTS = (".pem", ".key", ".p12", ".pfx", ".kdbx", ".jks", ".cred", ".credentials", ".secret", ".secrets", ".token", ".env")
@@ -75,8 +79,8 @@ PLACEHOLDER_TERMS = frozenset({"test", "student", "example", "demo", "sample", "
 BLOB_MAX_BYTES = 4 * 1024 * 1024
 RESTORE_TXT = """Live copy archive - restore instructions
 
-Holds: RESTORE.txt; work/<dir>/... (allowlisted task dirs); bundles/<repo>.bundle (unpushed commits: branches, detached HEADs); EQUAL.txt (when present: regular files up to 4 MiB equal to a blob on refs/remotes/origin/main, one line "<blob id> <mode> <repository> <JSON path>"); archive-state/ (log.jsonl and <name>.manifest.gz of ap-archive); host-state/ (non-secret host settings, firewall rules, store backend markers, held-paths.json, platform unit drop-ins, system gitconfig, remote-storage summary, and ABSENT.txt).
-Does not hold: uncommitted changes, stashes and ignored files of worktrees (work in progress is saved by a commit on its branch, pushed or not); symbolic links; credential/env/archive files; excluded names (edu, acad, academy, student, lesson, roster, dailytest, alimtalk, phone, private, wt, target, node_modules, .git, .ssh, .gnupg, __pycache__, store, data, evidence, batch, proof, checkpoint/export/backup/dump dirs); term-filter matches.
+Holds: RESTORE.txt; work/<dir>/... (homes of programs and task dirs); archive/... (finished works); bundles/<repo>.bundle (unpushed commits: branches, detached HEADs); EQUAL.txt (when present: regular files up to 4 MiB equal to a blob on refs/remotes/origin/main, one line "<blob id> <mode> <repository> <JSON path>"); archive-state/ (log.jsonl and <name>.manifest.gz of ap-archive); host-state/ (non-secret host settings, firewall rules, store backend markers, held-paths.json, platform unit drop-ins, system gitconfig, remote-storage summary, and ABSENT.txt).
+Does not hold: uncommitted changes, stashes and ignored files of worktrees (work in progress is saved by a commit on its branch, pushed or not); symbolic links; credential/env/archive files; excluded names (edu, acad, academy, student, lesson, roster, dailytest, alimtalk, phone, private, real, wt, target, node_modules, .git, .ssh, .gnupg, __pycache__, store, data, evidence, batch, proof, checkpoint/export/backup/dump dirs); term-filter matches.
 Unpack whole into an empty mode-0700 directory: equal files are hard links across directories. A file that changed during both reads may mix two states; when present, CHANGED.txt lists those paths. Commands use only tar, cp, git, chmod, and mkdir.
 To restore an ap-archive backup, copy archive-state/ to a directory with mode 0700,
 name it in AP_ARCHIVE_STATE, and run:
@@ -94,7 +98,7 @@ To restore host-state/ (review each file and host-state/ABSENT.txt first; no cre
 
 1. Unpack into an empty mode-0700 directory <extract>:
    tar -xzf <archive> -C <extract>
-2. Copy one task directory out as separate files (breaks hard links; lacks the files listed in EQUAL.txt, see step 4):
+2. Copy one directory of work/ or archive/ out as separate files (breaks hard links; lacks the files listed in EQUAL.txt, see step 4):
    cp -rp --no-preserve=links <extract>/work/<dir> <dest>
 3. Restore unpushed commits from <bundle> (<extract>/bundles/<repo>.bundle):
    git clone <repo-url> <clone>
@@ -210,6 +214,20 @@ def excluded(name: str, is_dir: bool) -> bool:
 
 def allowed_work_root(name: str) -> bool: return name.lower().startswith(ALLOWED_WORK_PREFIXES) and not excluded(name, True)
 def allowed_repo(name: str) -> bool: return name in ALLOWED_REPOS and not excluded(name, True)
+def takes(path: str, work: str, programs: tuple = (), closed: frozenset[str] = frozenset()) -> bool:
+    """Whether this copy takes the directory `path`, a direct entry of `work` or else of the archive.
+
+    `closed` is what host/private-copy.json names; a name closed in work stays closed once finished. Then the table
+    decides for a home. In work the older prefixes decide for the rest; in the archive everything goes that no private
+    program owns and no word of the pupils' guard excludes.
+    """
+    name = os.path.basename(path); in_work = os.path.join(work, name)
+    if path in closed or in_work in closed: return False
+    row = table.home_of(programs, path)
+    if row is not None: return row.copy == "open"
+    if path == in_work: return allowed_work_root(name)
+    row = table.outcome_of(programs, name)
+    return (row is None or row.copy == "open") and not excluded(name, True)
 def digest(path: Path, algo: str) -> str:
     with path.open("rb") as fh: return hashlib.file_digest(fh, algo).hexdigest()
 def add_bytes(tar: tarfile.TarFile, arcname: str, data: bytes, mode: int = 0o600) -> None:
@@ -252,8 +270,8 @@ def check_store_cli(academy_db: Path) -> int:
     return 0
 
 
-def load_student_terms(academy_db: Path, work_dir: Path, roster_dir: Path = Path(DEFAULT_ROSTER_DIR)) -> Terms:
-    """Load real student names, slugs and keys from the live academy store, excluded sibling dirs, and roster*.json files."""
+def load_student_terms(academy_db: Path, work_dir: Path, roster_dir: Path = Path(DEFAULT_ROSTER_DIR), archive: Path | None = None) -> Terms:
+    """Load real student names, slugs and keys from the live academy store, the academy's dirs in work and archive, and roster*.json files."""
     terms: set[str] = set()
     try:
         _, rows = pupil_store.pupil_rows(academy_db)
@@ -268,8 +286,9 @@ def load_student_terms(academy_db: Path, work_dir: Path, roster_dir: Path = Path
                 if isinstance(v, dict): v = v.get("value")
                 if isinstance(v, str) and len(v.strip()) >= min_len: terms.add(v.strip())
     except (ValueError, TypeError): fail("student_terms_failed", 3)
-    if work_dir.is_dir():
-        for top in sorted(os.scandir(work_dir), key=lambda e: e.name):
+    for place in (work_dir, archive):
+        if place is None or not place.is_dir(): continue
+        for top in sorted(os.scandir(place), key=lambda e: e.name):
             try:
                 if top.is_symlink() or not top.is_dir() or not re.search(r"(^|[._-])((edu|acad)($|[._0-9-])|academy|education)", top.name.lower()): continue
             except OSError: continue
@@ -752,8 +771,8 @@ def add_host_state(tar: tarfile.TarFile, host_root: Path, terms: Terms = ((), ()
     return added
 
 
-def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, terms: Terms = ((), (), 0), extra_repos: list[tuple[str, Path]] = (), stats: dict[str, object] | None = None, archive_state: Path | None = None, host_root: Path | None = None) -> tuple[str, int, int, int, int, int, int]:
-    """Archive allowlisted task dirs and unpushed commit bundles; return (sha256, files, links, changed, skipped, named, unread)."""
+def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, terms: Terms = ((), (), 0), extra_repos: list[tuple[str, Path]] = (), stats: dict[str, object] | None = None, archive_state: Path | None = None, host_root: Path | None = None, archive: Path | None = None, programs: tuple = (), closed: frozenset[str] = frozenset()) -> tuple[str, int, int, int, int, int, int]:
+    """Archive what takes() allows of work and archive, and unpushed commit bundles; return (sha256, files, links, changed, skipped, named, unread)."""
     spool, equal_path = tmp / ".spool", tmp / ".equal.txt"
     seen: Seen = {}; changed_paths: list[str] = []; dir_stats: list[tuple[str, int, int, int, float]] = []
     files = links = equal = changed = skipped = named = unread = 0
@@ -775,14 +794,30 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
         if exc.errno not in (errno.ENOENT, errno.ENOTDIR): unread += 1
     with tarfile.open(tar_path, "w:gz", compresslevel=6) as tar, equal_path.open("w", encoding="utf-8") as equal_fh:
         add_bytes(tar, "RESTORE.txt", RESTORE_TXT.encode("utf-8"))
-        if work_dir.is_dir():
-            for top in sorted(os.scandir(work_dir), key=lambda e: e.name):
+        def add(full: str, arcname: str) -> None:
+            nonlocal files, links, equal, changed, skipped, named, unread
+            res = add_live_file(tar, full, arcname, spool, terms, seen, remote_blobs, equal_fh)
+            if res == "stored": files += 1
+            elif res == "linked": links += 1
+            elif res == "equal": equal += 1
+            elif res == "changed": changed += 1; changed_paths.append(arcname)
+            elif res == "skipped": skipped += 1
+            elif res == "named": named += 1
+            elif res == "unread": unread += 1
+        if archive is not None and not archive.is_dir(): unread += 1
+        for place, arc in ((work_dir, "work"), (archive, "archive")):
+            if place is None or not place.is_dir(): continue
+            for top in sorted(os.scandir(place), key=lambda e: e.name):
                 try:
-                    if top.is_symlink() or not top.is_dir() or not allowed_work_root(top.name): continue
+                    if place is archive and top.is_file(follow_symlinks=False):
+                        if excluded(top.name, False) or top.path in closed or str(work_dir / top.name) in closed: named += 1
+                        else: add(top.path, f"{arc}/{top.name}")
+                        continue
+                    if top.is_symlink() or not top.is_dir() or not takes(top.path, str(work_dir), programs, closed): continue
                 except OSError as exc:
                     if exc.errno not in (errno.ENOENT, errno.ENOTDIR): unread += 1
                     continue
-                t_dir = time.monotonic(); d_files = d_links = d_equal = 0
+                t_dir = time.monotonic(); before = files, links, equal
                 for root, dirs, names in os.walk(top.path, topdown=True, followlinks=False, onerror=on_walk_error):
                     keep_dirs: list[str] = []
                     for d in sorted(dirs):
@@ -792,16 +827,8 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
                     for name in sorted(names):
                         if excluded(name, False): named += 1; continue
                         full = os.path.join(root, name)
-                        arcname = f"work/{os.path.relpath(full, work_dir)}"
-                        res = add_live_file(tar, full, arcname, spool, terms, seen, remote_blobs, equal_fh)
-                        if res == "stored": files += 1; d_files += 1
-                        elif res == "linked": links += 1; d_links += 1
-                        elif res == "equal": equal += 1; d_equal += 1
-                        elif res == "changed": changed += 1; changed_paths.append(arcname)
-                        elif res == "skipped": skipped += 1
-                        elif res == "named": named += 1
-                        elif res == "unread": unread += 1
-                dir_stats.append((top.name, d_files, d_links, d_equal, time.monotonic() - t_dir))
+                        add(full, f"{arc}/{os.path.relpath(full, place)}")
+                dir_stats.append((top.name, files - before[0], links - before[1], equal - before[2], time.monotonic() - t_dir))
         for name, rpath in repo_targets:
             unread += max(1 if name in blob_failed else 0, bundle_repo(tar, name, rpath, tmp))
         if archive_state is not None:
@@ -823,7 +850,7 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Nightly encrypted copy of live engineering work and unpushed commits.")
-    for flag, default in (("--config", os.environ.get("AP_BACKUP_CONFIG", "/etc/agent-platform/backup.json")), ("--work", "/root/workspace/work"), ("--repos", "/root/workspace/platforms"), ("--state", "/var/lib/agent-platform/live-copy"), ("--archive-state", DEFAULT_ARCHIVE_STATE), ("--host-root", DEFAULT_HOST_ROOT), ("--folder", "vps-live-copy-enc"), ("--academy-db", "/var/lib/ontology-platform/academy/academy_memory.sqlite"), ("--roster-dir", DEFAULT_ROSTER_DIR)):
+    for flag, default in (("--config", os.environ.get("AP_BACKUP_CONFIG", "/etc/agent-platform/backup.json")), ("--work", "/root/workspace/work"), ("--archive", "/root/workspace/archive"), ("--programs", str(table.TABLE)), ("--private-config", str(table.PRIVATE)), ("--repos", "/root/workspace/platforms"), ("--state", "/var/lib/agent-platform/live-copy"), ("--archive-state", DEFAULT_ARCHIVE_STATE), ("--host-root", DEFAULT_HOST_ROOT), ("--folder", "vps-live-copy-enc"), ("--academy-db", "/var/lib/ontology-platform/academy/academy_memory.sqlite"), ("--roster-dir", DEFAULT_ROSTER_DIR)):
         ap.add_argument(flag, default=default)
     ap.add_argument("--extra-repo", action="append", default=[])
     ap.add_argument("--keep", type=int, default=7)
@@ -832,13 +859,16 @@ def main() -> None:
     if args.check_store:
         sys.exit(check_store_cli(Path(args.academy_db)))
     recipient, target = load_config(args.config, args.folder, args.keep)
+    try: programs, closed = table.load(args.programs), table.private_paths(args.private_config, (args.work, args.archive))
+    except table.ProgramsError as exc: fail(str(exc), 2)
     extra_repos = parse_extra_repos(args.extra_repo)
+    archive = Path(args.archive).resolve()
     work_dir, repos_dir, state = Path(args.work).resolve(), Path(args.repos).resolve(), Path(args.state).resolve()
     state.mkdir(parents=True, mode=0o700, exist_ok=True)
     with (state / "lock").open("w") as lock_fh:
         try: fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError: print("live-copy: busy"); return
-        terms = load_student_terms(Path(args.academy_db), work_dir, Path(args.roster_dir))
+        terms = load_student_terms(Path(args.academy_db), work_dir, Path(args.roster_dir), archive)
         for stale in state.glob(".work.*"): shutil.rmtree(stale, ignore_errors=True)
         signal.signal(signal.SIGTERM, _handle_stop)
         signal.signal(signal.SIGINT, _handle_stop)
@@ -847,7 +877,7 @@ def main() -> None:
         try:
             gnupg.mkdir(mode=0o700); tar_path, enc_path = tmp / "live-copy.tar.gz", tmp / "live-copy.tar.gz.gpg"
             stats: dict[str, object] = {}
-            try: plain_sha, files, links, changed, skipped, named, unread = build_archive(work_dir, repos_dir, tar_path, tmp, terms, extra_repos, stats=stats, archive_state=Path(args.archive_state), host_root=Path(args.host_root))
+            try: plain_sha, files, links, changed, skipped, named, unread = build_archive(work_dir, repos_dir, tar_path, tmp, terms, extra_repos, stats=stats, archive_state=Path(args.archive_state), host_root=Path(args.host_root), archive=archive, programs=programs, closed=closed)
             except (OSError, tarfile.TarError): fail("archive_failed", 3)
             rc, _ = run_quiet(["gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--quiet", "--encrypt", "--recipient-file", recipient, "--output", str(enc_path), "--", str(tar_path)])
             head = enc_path.open("rb").read(2) if enc_path.is_file() else b""

@@ -1,0 +1,191 @@
+{
+  "copy": {
+    "edu-lessons": {
+      "trees": [
+        "/root/workspace/work/edu-lessons"
+      ],
+      "databases": []
+    },
+    "small": {
+      "trees": [
+        "/var/lib/academy-read/edu-ops/cards",
+        "/var/lib/gang-a/runner",
+        "/var/lib/gang-a/service",
+        "/var/lib/line-gateway/media",
+        "/root/workspace/tools/line-gateway/.git",
+        "/var/lib/learn-backend-arch",
+        "/var/lib/learn-tutor"
+      ],
+      "databases": [
+        "/var/lib/academy-read/edu-ops/edu-ops-cache.sqlite",
+        "/var/lib/academy-read/edu-ops-print/print-queue.sqlite",
+        "/var/lib/line-gateway/queue.sqlite"
+      ]
+    },
+    "bundles-open": {
+      "trees": [
+        "/root/workspace/archive/bundles/open"
+      ],
+      "databases": []
+    },
+    "bundles-asks": {
+      "trees": [
+        "/root/workspace/archive/bundles/asks"
+      ],
+      "databases": []
+    },
+    "studio-data": {
+      "trees": [
+        "/var/lib/studio"
+      ],
+      "databases": [
+        "postgres:studio-pg/studio/studio"
+      ]
+    },
+    "studio-commits": {
+      "trees": [
+        "/root/workspace/platforms/studio/.git"
+      ],
+      "databases": []
+    },
+    "academy-tasks": {
+      "trees": [
+        "/root/workspace/work/edu-counsel-app-link",
+        "/root/workspace/work/edu-item-cache-pgvector",
+        "/root/workspace/work/edu-ops-item-audit",
+        "/root/workspace/work/edu-print-queues",
+        "/root/workspace/work/edu-skills-eval",
+        "/root/workspace/work/edu-studyreport-create",
+        "/root/workspace/work/ws-edu-decision-evidence",
+        "/root/workspace/work/ws-edu-host-ontology",
+        "/root/workspace/work/ws-edu-math-theory-corpus"
+      ],
+      "databases": []
+    },
+    "academy-papers": {
+      "trees": [
+        "/root/workspace/archive/acad-reliability-review",
+        "/root/workspace/archive/acad-wrongnote-review",
+        "/root/workspace/archive/edu-dailyrecord-g3",
+        "/root/workspace/archive/edu-grade-authority",
+        "/root/workspace/archive/edu-item-text",
+        "/root/workspace/archive/edu-lesson-prompts",
+        "/root/workspace/archive/edu-lesson-run",
+        "/root/workspace/archive/edu-lessons-loop",
+        "/root/workspace/archive/edu-ops-alimtalk-plan",
+        "/root/workspace/archive/edu-ops-findings-20261216",
+        "/root/workspace/archive/edu-ops-isolated-worker",
+        "/root/workspace/archive/edu-ops-reliability",
+        "/root/workspace/archive/edu-ops-wrongnote",
+        "/root/workspace/archive/edu-paper-identity",
+        "/root/workspace/archive/edu-print",
+        "/root/workspace/archive/edu-retire-legacy-mcp",
+        "/root/workspace/archive/edu-skill-field-lessons",
+        "/root/workspace/archive/edu-skill-pattern-refit",
+        "/root/workspace/archive/edu-skill-refresh",
+        "/root/workspace/archive/edu-skill-refresh-2",
+        "/root/workspace/archive/edu-skill-written-grading",
+        "/root/workspace/archive/edu-skills-prevlesson",
+        "/root/workspace/archive/edu-skills-prevtarget",
+        "/root/workspace/archive/edu-student-db-arch",
+        "/root/workspace/archive/edu-student-history",
+        "/root/workspace/archive/edu-studyreport-save"
+      ],
+      "databases": []
+    },
+    "academy-records": {
+      "trees": [
+        "/root/workspace/private/academy-records"
+      ],
+      "databases": []
+    },
+    "lesson-marble": {
+      "trees": [
+        "/root/workspace/work/edu-lesson-marble"
+      ],
+      "databases": []
+    },
+    "lesson-marble-faces": {
+      "trees": [
+        "/root/workspace/work/edu-lesson-marble/research/faces"
+      ],
+      "databases": []
+    },
+    "lesson-marble-looks": {
+      "trees": [
+        "/root/workspace/work/edu-lesson-marble/research/eval",
+        "/root/workspace/work/edu-lesson-marble/research/look"
+      ],
+      "databases": []
+    },
+    "lesson-real": {
+      "trees": [
+        "/root/workspace/work/edu-lesson-marble/real"
+      ],
+      "databases": []
+    },
+    "lesson-real-rehearsal": {
+      "trees": [
+        "/root/workspace/work/edu-lesson-marble/real/rehearsal"
+      ],
+      "databases": []
+    },
+    "lesson-real-install": {
+      "trees": [
+        "/root/workspace/work/edu-lesson-marble/real/edu-install"
+      ],
+      "databases": []
+    },
+    "lesson-real-stores": {
+      "trees": [
+        "/root/workspace/work/edu-lesson-marble/real/store",
+        "/root/workspace/work/edu-lesson-marble/real/store-2",
+        "/root/workspace/work/edu-lesson-marble/real/store-3",
+        "/root/workspace/work/edu-lesson-marble/real/store-4",
+        "/root/workspace/work/edu-lesson-marble/real/store-5",
+        "/root/workspace/work/edu-lesson-marble/real/store-6",
+        "/root/workspace/work/edu-lesson-marble/real/store-7",
+        "/root/workspace/work/edu-lesson-marble/real/store-10",
+        "/root/workspace/work/edu-lesson-marble/real/store-19",
+        "/root/workspace/work/edu-lesson-marble/real/store-20"
+      ],
+      "databases": []
+    },
+    "lesson-real-days": {
+      "trees": [
+        "/root/workspace/work/edu-lesson-marble/real/house-back",
+        "/root/workspace/work/edu-lesson-marble/real/pgback-days",
+        "/root/workspace/work/edu-lesson-marble/real/pgback-store-19",
+        "/root/workspace/work/edu-lesson-marble/real/scratch-20261225",
+        "/root/workspace/work/edu-lesson-marble/real/whose"
+      ],
+      "databases": []
+    }
+  },
+  "real": {
+    "/root/workspace/work/edu-lesson-marble/real": "act-rq-de6a2580774d6c1230be2687096096fe"
+  },
+  "left_out": {
+    "/root/workspace/work/.claude": "made again by Claude Code: only the lock of its scheduled jobs",
+    "/root/workspace/work/edu-lesson-marble/wt": "not copied: worktrees, 1.2 GB; edits not committed there and commits not pushed are in no copy",
+    "/root/workspace/work/edu-lesson-marble/interview/kit/.venv": "made again by installing the packages; 55 MB",
+    "/root/workspace/work/edu-lesson-marble/tools/pc-browser.pack": "made again by tools/pc-browser.sh --pack; 99 MB",
+    "/root/workspace/work/edu-lesson-marble/tools/private-db/parts": "made again by downloading rclone and pgvector; 58 MB",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/old-tree.pack": "made again by git archive of commit 5edd79a6 of academy-platform, which is on GitHub; 54 MB",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/old-tree.pack": "made again by git archive of commit 08477f70 of academy-platform, which is on GitHub; 54 MB",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-08477f70": "made again by checking out commit 08477f70 of academy-platform, which is on GitHub",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-54b14b32": "made again by checking out commit 54b14b32 of academy-platform, which is on GitHub",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-ab1a59d6": "made again by checking out commit ab1a59d6 of academy-platform, which is on GitHub",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-d5c9f956": "made again by checking out commit d5c9f956 of academy-platform, which is on GitHub",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-f1821e97": "made again by checking out commit f1821e97 of academy-platform, which is on GitHub",
+    "/root/workspace/work/edu-python-course": "waits for its move to learning/sources, which the set learning copies",
+    "/root/workspace/archive/edu-lessons-backup-20261128T215119Z.tgz": "not copied: its commits and files are in the set edu-lessons, but for one file of local settings",
+    "/root/workspace/archive/edu-lessons-backup-20261128T220532Z.tgz": "not copied: its commits and files are in the set edu-lessons, but for one file of local settings",
+    "/root/workspace/archive/bundles": "not copied: a file directly in it; its folders open/ and asks/ are the sets bundles-open and bundles-asks",
+    "/var/lib/studio/pg": "not copied: the files of the running database, whose dump is in the set studio-data",
+    "/var/lib/studio/run": "made again by the container studio-pg: its socket",
+    "/root/workspace/tools/line-gateway": "made again by checking out its history (.git in the set small)",
+    "/root/workspace/tools/rea": "made again by downloading the tools",
+    "/root/workspace/tools/rea-android": "made again by downloading the tools"
+  }
+}

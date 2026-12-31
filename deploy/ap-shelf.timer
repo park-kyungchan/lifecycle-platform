@@ -1,0 +1,11 @@
+[Unit]
+Description=Move idle records to Drive daily at 19:50 UTC
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/shelf.md
+
+[Timer]
+OnCalendar=*-*-* 19:50:00 UTC
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

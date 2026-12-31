@@ -284,6 +284,14 @@ if [ -f "$in/head.bundle" ]; then
   g fetch -q --no-tags --no-write-fetch-head "$in/head.bundle" "+HEAD:refs/ap-check/head" || { say "bundle"; exit 3; }
 fi
 g update-ref --no-deref HEAD "$head" && [ "$(g rev-parse -q --verify HEAD)" = "$head" ] || { say "head"; exit 3; }
+if [ -f "$in/base" ]; then
+  base=$(cat -- "$in/base")
+  case $base in ????????????????????????????????????????) ;; *) say "base"; exit 3 ;; esac
+  case $base in *[!0-9a-f]*) say "base"; exit 3 ;; esac
+  g update-ref refs/remotes/origin/main "$base" && [ "$(g rev-parse -q --verify "refs/remotes/origin/main^{commit}")" = "$base" ] || { say "base"; exit 3; }
+else
+  g update-ref -d --no-deref refs/remotes/origin/main 2>/dev/null
+fi
 mkdir -p -- "$tree" && find "$tree" -mindepth 1 -maxdepth 1 -print0 | while IFS= read -r -d '' old; do clean "$old"; done
 tar -x -p --warning=no-timestamp -C "$tree" -f "$in/tree.tar" || { say "files"; exit 3; }
 [ ! -e "$tree/.git" ] && [ ! -L "$tree/.git" ] && mkdir -- "$tree/.git" || { say "files"; exit 3; }

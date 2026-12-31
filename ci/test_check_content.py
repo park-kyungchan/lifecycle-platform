@@ -7,9 +7,11 @@ Each test copies what the check reads into a scratch directory, changes one file
 (and its line of SHA256SUMS, so that only the case under test fails) and runs the copied check.
 Run: python3 -I -B -m unittest discover -s ci -p 'test_check_content.py'
 """
+import ast
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,7 +28,7 @@ READ_BY_THE_CHECK = (
 )
 # Read and never changed by a test: linked, not copied.
 LINKED = ("crates/ap/src", "engine/crates", "scripts")
-TARGET = "runtime-references/NAMING.md"
+TARGET = "runtime-references/CODEBASE-ORIENTATION.md"
 
 
 def run_check(root, corpus=None, host=None, skips=None):
@@ -121,7 +123,8 @@ class RetiredNames(Scratch, unittest.TestCase):
     """A file of content/ that names a removed skill or path fails, with its file and line."""
 
     def test_a_retired_skill_or_path_fails(self):
-        for name in ("lessons-loop", "hindsight-control", "memory/README.md", "publish-memory", "evaluate-memory", "explain-precisely", "herdr-hermes", "evals/instructions"):
+        for name in ("lessons-loop", "hindsight-control", "memory/README.md", "publish-memory", "evaluate-memory", "explain-precisely", "herdr-hermes", "evals/instructions",
+                     "google-ultra", "egress-tunnel", "lifecycle-tutor", "TASK-DIRECTORY", "NAMING.md"):
             with self.subTest(name=name):
                 root = self.fixture()
                 line = self.append(root, f"See {name} for the rest.")
@@ -231,6 +234,8 @@ class OwnerRules(Scratch, unittest.TestCase):
                                   ("skills/lead/SKILL.md", "never stands in for the user", "a counsel does not replace the user's word"),
                                   ("skills/lead/references/forms.md", "never through a question dialog", "confirmations come as typed messages"),
                                   ("skills/lead/references/forms.md", "These always block", "what always blocks a change"),
+                                  ("skills/report/SKILL.md", "Never show a credential", "no credential and no private data in a report"),
+                                  ("runtime-references/CLOUD-CREDITS.md", "Creative studio tools", "a creative tool only when the user names it"),
                                   ("skills/claude-print/SKILL.md", "is not optional", "a headless prompt is not recorded as the user's words")):
             with self.subTest(rule=rule):
                 root = self.fixture()
@@ -246,7 +251,8 @@ class OwnerRules(Scratch, unittest.TestCase):
             ("skills/lead/SKILL.md", "the policy file, ", "", "policy and whole-host designs are reviewed"),
             ("skills/lead/SKILL.md", "a change of the whole host, ", "", "policy and whole-host designs are reviewed"),
             ("AGENTS.md", "in a fresh run that did not write the change", "in any run", "the reviewer is always Opus 5.6 in a fresh run"),
-            ("AGENTS.md", "and a guarded change written by Opus also needs the owner's word for that pull request", "on any pull request", "the reviewer is always Opus 5.6 in a fresh run"),
+            ("AGENTS.md", "and a change that the reviewer reports as weakening a gate file needs the owner's word for that head", "on any pull request", "the reviewer is always Opus 5.6 in a fresh run"),
+            ("AGENTS.md", " and whose right result is already written", "", "Opus 5.6 counsel before a decision"),
             ("AGENTS.md", " Gemini gives no counsel; `agy-print` is for checking facts, not counsel.", "", "Opus 5.6 counsel before a decision"),
         )
         for name, old, new, rule in cases:
@@ -469,6 +475,77 @@ class AgentsFile(Scratch, unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertNotIn("agents_path_missing@", out)
         self.assertEqual(out.count("agents paths: skipped"), 1, out)
+
+
+class SkippableRules(unittest.TestCase):
+    """spec: specs/content/agents-file.md#R12: the one list of the rules that a strong model may skip."""
+
+    LIST = REPO / "content/skills/lead/references/orders.md"
+    HEADING = "## Rules a strong model may skip\n"
+    LIMITS = ("every other model keeps every rule", "`reviews.rank`", "a hold", "a stop", "a credential", "a pupil's data", "the front end", "the counsel", "the review", "the owner's word")
+    NEVER = re.compile(r"\bholds?\b|\bstops?\b|credential|secret|pupil|student|private|front.?end|counsel|review|the user|the owner|his word|delet", re.I)
+
+    def owner_rules(self):
+        """OWNER_RULES of ci/check-content.py, read and not run: the script checks and exits when it is imported."""
+        for node in ast.parse((REPO / "ci/check-content.py").read_text(encoding="utf-8")).body:
+            if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "OWNER_RULES":
+                return ast.literal_eval(node.value)
+        self.fail("ci/check-content.py has no OWNER_RULES")
+
+    def rows(self, text):
+        section = text.split(self.HEADING, 1)[1].split("\n## ", 1)[0]
+        return [line for line in section.splitlines() if line.startswith("|")][2:]
+
+    def faults(self, text):
+        if text.count(self.HEADING) != 1:
+            return ["list_missing"]
+        section = text.split(self.HEADING, 1)[1].split("\n## ", 1)[0].lower()
+        found = [f"limit_missing {words}" for words in self.LIMITS if words not in section]
+        rows = self.rows(text)
+        if not rows:
+            found.append("list_empty")
+        for row in rows:
+            cells = [cell.strip() for cell in row.strip().strip("|").split("|")]
+            if len(cells) != 4 or not all(cells):
+                found.append("row_incomplete")
+                continue
+            quote, link = re.fullmatch(r'"([^"]+)"', cells[0]), re.fullmatch(r"\[[^\]]+\]\(([^)]+)\)", cells[1])
+            path = (self.LIST.parent / link.group(1)).resolve() if link else None
+            if not quote or not path or not path.is_file() or not path.is_relative_to(REPO / "content"):
+                found.append("row_unreadable")
+                continue
+            words, name = quote.group(1), str(path.relative_to(REPO / "content"))
+            lines = [l for l in path.read_text(encoding="utf-8").splitlines() if words in l and not l.startswith("|")]
+            if not lines:
+                found.append("rule_not_in_its_file")
+            guarded = any(name == file and all(w.lower() in l.lower() for w in need) for file, _, need in self.owner_rules() for l in lines)
+            if guarded or self.NEVER.search(" ".join([name, words, *lines])):
+                found.append("rule_never_skipped")
+        return found
+
+    def test_the_list_stands_once_and_is_whole(self):
+        self.assertEqual(self.faults(self.LIST.read_text(encoding="utf-8")), [])
+        holders = [p for p in (REPO / "content").rglob("*.md") if self.HEADING in p.read_text(encoding="utf-8")]
+        self.assertEqual(holders, [self.LIST])
+
+    def test_a_planted_fault_is_found(self):
+        text = self.LIST.read_text(encoding="utf-8")
+        row = self.rows(text)[0]
+        cells = row.strip("|").split("|")
+        planted = lambda *new: text.replace(row, "|" + "|".join(new) + "|", 1)
+        skill = " [SKILL.md](../SKILL.md) "
+        for fault, changed in (
+            ("list_missing", text.replace(self.HEADING, "", 1)),
+            ("limit_missing every other model keeps every rule", text.replace("every other model keeps every rule", "the others keep some", 1)),
+            ("row_incomplete", planted(*cells[:3], " ")),
+            ("row_unreadable", planted(cells[0], " [gone.md](gone.md) ", *cells[2:])),
+            ("rule_not_in_its_file", planted(' "words that stand nowhere" ', *cells[1:])),
+            ("rule_never_skipped", planted(' "then set the hold, confirm that the workers have stopped" ', skill, *cells[2:])),
+            ("rule_never_skipped", planted(' "a login, a payment, a change of the goal" ', skill, *cells[2:])),
+        ):
+            with self.subTest(fault=fault):
+                self.assertNotEqual(changed, text)
+                self.assertEqual(self.faults(changed), [fault])
 
 
 WIDTH = REPO / "content/skills/report/scripts/width.py"

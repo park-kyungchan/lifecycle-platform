@@ -1,0 +1,11 @@
+[Unit]
+Description=Send the morning mail daily at 22:00 UTC (07:00 KST)
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/specs/ap/morning.md
+
+[Timer]
+OnCalendar=*-*-* 22:00:00 UTC
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

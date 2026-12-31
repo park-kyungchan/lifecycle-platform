@@ -1487,5 +1487,36 @@ else:
             self.assertEqual(st2.get("passed_90_credits"), ["monthly"], st2)
 
 
+    def test_caps_call_refuses_redirect_without_contacting_target(self):
+        import http.server, threading
+        from unittest import mock
+        caps, hits = _load_caps(), []
+
+        class Target(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_GET(self): hits.append(self.path); self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+            do_POST = do_GET
+
+        tgt = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
+        threading.Thread(target=tgt.serve_forever, daemon=True).start()
+
+        class Redir(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_GET(self):
+                self.send_response(302); self.send_header("Location", f"http://127.0.0.1:{tgt.server_port}/steal"); self.end_headers()
+            def do_POST(self): self.rfile.read(int(self.headers.get("Content-Length", "0"))); self.do_GET()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redir)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(caps, "API", f"http://127.0.0.1:{srv.server_port}/"):
+                for method in ("GET", "POST"):
+                    with self.assertRaisesRegex(RuntimeError, rf"^{method} 302:"):
+                        caps.call(method, "budgets", "tok", "proj", body={"a": 1} if method == "POST" else None)
+            self.assertEqual(hits, [])
+        finally:
+            srv.shutdown(); srv.server_close(); tgt.shutdown(); tgt.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -195,10 +195,21 @@ class ClaudeFeed(WithFakes):
     """The pool claude-max-api-monthly from the ledger of scripts/ap-batch-claude against credit_grants."""
 
     def test_spend_is_counted_as_summarize_spend_counts_it(self):
-        for month in ("2040-02", "2040-01", "2040-03"):
-            want = batch.summarize_spend(LEDGER, month, month + "-10")
-            self.assertEqual(feed.month_spend(LEDGER, month), (want["month_settled_usd"], want["month_reserved_usd"]))
+        with_open = LEDGER + [
+            {"reservation_id": "rsv-open", "job": "evals", "started_at": "2040-02-10T01:00:00Z", "reserved_usd": 3.5},
+            {"reservation_id": "rsv-rel", "job": "evals", "started_at": "2040-02-10T02:00:00Z", "reserved_usd": 9.0},
+            {"reservation_id": "rsv-rel", "released_at": "2040-02-10T02:01:00Z"},
+            {"reservation_id": "rsv-att", "job": "drift", "started_at": "2040-02-10T03:00:00Z", "reserved_usd": 4.0},
+            {"reservation_id": "rsv-att", "batch_id": "b-att", "job": "drift", "started_at": "2040-02-10T03:00:00Z", "reserved_usd": 4.0},
+            {"reservation_id": "rsv-prev", "job": "drift", "started_at": "2040-01-31T23:59:59Z", "reserved_usd": 2.25},
+        ]
+        for rows in (LEDGER, with_open):
+            for month in ("2040-02", "2040-01", "2040-03"):
+                want = batch.summarize_spend(rows, month, month + "-10")
+                self.assertEqual(feed.month_spend(rows, month), (want["month_settled_usd"], want["month_reserved_usd"]))
         self.assertEqual(feed.month_spend(LEDGER, "2040-02"), (7.5833, 12.5))
+        self.assertEqual(feed.month_spend(with_open, "2040-02"), (7.5833, 20.0))
+        self.assertEqual(feed.month_spend(with_open, "2040-01"), (0.0, 42.25))
         self.assertEqual(feed.month_spend([], "2040-02"), (0.0, 0.0))
         bad = LEDGER + [{"batch_id": "b9", "started_at": "2040-02-01T00:00:00Z", "reserved_usd": "many"}]
         with self.assertRaises(ValueError):
@@ -325,6 +336,31 @@ class Query(unittest.TestCase):
         dest = calls[0][1]["configuration"]["query"]["destinationTable"]
         self.assertEqual((dest["datasetId"], dest["tableId"]), ("billing_export", "credit_feed_result"))
         self.assertIn("/queries/j1?location=US", calls[1][0])
+
+    def test_http_json_refuses_redirect_without_contacting_target(self):
+        import http.server, threading, urllib.error
+        hits = []
+
+        class Target(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_GET(self): hits.append(self.path); self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+
+        tgt = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
+        threading.Thread(target=tgt.serve_forever, daemon=True).start()
+
+        class Redir(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_GET(self):
+                self.send_response(302); self.send_header("Location", f"http://127.0.0.1:{tgt.server_port}/steal"); self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redir)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                feed.http_json(f"http://127.0.0.1:{srv.server_port}/bq", "tok")
+            self.assertEqual((ctx.exception.code, hits), (302, []))
+        finally:
+            srv.shutdown(); srv.server_close(); tgt.shutdown(); tgt.server_close()
 
 
 class Units(unittest.TestCase):

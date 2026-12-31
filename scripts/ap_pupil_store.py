@@ -14,6 +14,7 @@ import json
 import os
 import sqlite3
 import stat
+from collections.abc import Callable
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -129,11 +130,16 @@ def _sqlite_state_matches(
 
 
 def _read_sqlite_rows(academy_db: Path) -> list[object]:
-    wal_path = Path(f"{academy_db}-wal")
     query = (
         "SELECT key, fields FROM history WHERE type='student' "
         "UNION SELECT key, fields FROM heads WHERE type='student'"
     )
+    return read_sqlite(academy_db, lambda con: con.execute(query).fetchall())
+
+
+def read_sqlite(academy_db: Path, read: Callable[[sqlite3.Connection], list[object]]) -> list[object]:
+    """What `read` takes from a SQLite file that another process may write meanwhile."""
+    wal_path = Path(f"{academy_db}-wal")
     for _ in range(3):
         before = _stat_sqlite_file(academy_db)
         has_wal = _wal_exists(wal_path)
@@ -146,7 +152,7 @@ def _read_sqlite_rows(academy_db: Path) -> list[object]:
             else:
                 uri = f"{uri}?mode=ro&immutable=1"
             con = sqlite3.connect(uri, uri=True, timeout=5.0)
-            rows = con.execute(query).fetchall()
+            rows = read(con)
         except (sqlite3.Error, OSError, ValueError, TypeError):
             if not has_wal and not _sqlite_state_matches(academy_db, wal_path, before):
                 continue

@@ -6069,9 +6069,10 @@ fn r6_r14_same_family_pairs_origin_main_and_base() {
 }
 
 // spec: specs/ap/review.md#R6
-// spec: specs/ap/review.md#R14
+// spec: specs/ap/review.md#R17
+// spec: specs/ap/review.md#R18
 #[test]
-fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
+fn r6_r14_cross_family_false_same_model_guarded_admitted_without_owner_word() {
     let mut h = GateHarness::new("cf-false-same-model");
     let wt = h.seed_work("wt");
     std::fs::write(wt.join("safe.txt"), b"base\n").unwrap();
@@ -6217,7 +6218,7 @@ fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
     );
     h.finish();
 
-    // 2. Opus on Opus with guarded path and no word: refused review_same_family (guarded_path).
+    // 2a. Opus on Opus with guarded path omitted from gate list: refused review_same_family naming it.
     let detail = gate_refusal(
         &mut h,
         "start",
@@ -6225,36 +6226,110 @@ fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
         "review_same_family",
         "model",
     );
-    assert_eq!(detail["family"], "anthropic");
-    assert_eq!(detail["author_family"], "anthropic");
     assert_eq!(detail["reason"], "guarded_path");
     assert_eq!(detail["paths"], json!(["guarded.rs"]));
     h.finish();
 
-    // 3. Opus on Opus with gate file and no word: refused review_same_family (guarded_path).
+    // 2b. Opus on Opus with guarded path covered by gate list: admitted (same_family_admitted: true).
+    let mut h_cov = GateHarness::new("cf-false-covered");
+    let wt_cov = h_cov.seed_work("wt");
+    std::fs::write(wt_cov.join("guarded.rs"), b"base\n").unwrap();
+    gate_put_list(&wt_cov, br#"{"paths":["gate-target.sh","guarded.rs"]}"#);
+    GateHarness::run_git(&wt_cov, &["add", "guarded.rs"]);
+    let cov_base = GateHarness::commit_at(&wt_cov, "base with covering list", None);
+    GateHarness::run_git(&wt_cov, &["push", "--quiet", "origin", "main"]);
+    GateHarness::run_git(&h_cov.clone, &["fetch", "--quiet", "origin", "main"]);
+    GateHarness::run_git(&wt_cov, &["checkout", "--quiet", "-b", "cov-br", &cov_base]);
+    std::fs::write(wt_cov.join("guarded.rs"), b"changed\n").unwrap();
+    GateHarness::run_git(&wt_cov, &["add", "guarded.rs"]);
+    let cov_head = GateHarness::commit_at(&wt_cov, "covered guarded change", None);
+    GateHarness::run_git(
+        &h_cov.clone,
+        &["fetch", "--quiet", wt_cov.to_str().unwrap(), &cov_head],
+    );
+    let cov_prompt = h_cov
+        .work
+        .join("example/prompt.md")
+        .to_string_lossy()
+        .into_owned();
+    h_cov
+        .files
+        .insert(cov_prompt.clone(), b"Review prompt\n".to_vec());
+    let cov_pol = json!({
+        "models": {"allowed": ["opus", "sonnet", "gemini-helium-high"], "never": ["*-xhigh"]},
+        "accounts": {"claude": ["/scratch/a"], "agy": ["/scratch/g"]},
+        "reviews": {"models": ["opus"], "rank": [["opus"], ["sonnet"], ["gemini-helium-*"]]},
+        "routing": {"cross_family": false},
+        "repositories": {"owner/repo": {"clone": h_cov.clone.to_str().unwrap()}},
+        "units": {"approval": {"contract": "verifier", "guarded": ["guarded.rs"], "sample": 2}},
+    });
+    std::fs::write(&h_cov.policy, serde_json::to_vec(&cov_pol).unwrap()).unwrap();
+    let cov_hash = hash(b"Review prompt\n");
+    let mut cov_req = req_with("opus", Some(&cov_base), &cov_head, true, None);
+    cov_req["prompt"] = json!(cov_prompt);
+    h_cov.steps = VecDeque::from(vec![
+        search_reviews(vec![]),
+        pr(&cov_head, "OPEN", "main"),
+        apply(
+            "start_unit_review",
+            format!(
+                "rv-start-{}",
+                &hash(format!("example\npacket\n{cov_head}\n{cov_hash}").as_bytes())[..40]
+            ),
+            json!({
+                "kind": "packet",
+                "head": cov_head,
+                "base": cov_base,
+                "model": "opus",
+                "effort": "high",
+                "prompt": cov_prompt,
+                "prompt_sha256": cov_hash,
+                "family": "anthropic",
+                "author_family": "anthropic",
+                "same_family_admitted": true,
+                "repository": "owner/repo",
+                "pull_request": 12,
+            }),
+        ),
+    ]);
+    assert_eq!(execute(&mut h_cov, "start", &cov_req).unwrap().1, 0);
+    h_cov.finish();
+
+    // 2c. More than ten uncovered guarded paths: refusal names at most ten (sorted).
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "many-br", &base_sha]);
+    std::fs::create_dir_all(wt.join("many")).unwrap();
+    for i in 1..=12 {
+        let name = format!("many/g{i:02}.rs");
+        std::fs::write(wt.join(&name), b"new\n").unwrap();
+        GateHarness::run_git(&wt, &["add", &name]);
+    }
+    let many_head = GateHarness::commit_at(&wt, "many uncovered guarded files", None);
+    GateHarness::run_git(
+        &h.clone,
+        &["fetch", "--quiet", wt.to_str().unwrap(), &many_head],
+    );
+    let mut many_pol: Value = serde_json::from_slice(&std::fs::read(&h.policy).unwrap()).unwrap();
+    many_pol["units"]["approval"]["guarded"] = json!(["guarded.rs", "many/**"]);
+    std::fs::write(&h.policy, serde_json::to_vec(&many_pol).unwrap()).unwrap();
     let detail = gate_refusal(
         &mut h,
         "start",
-        &req_with("opus", Some(&base_sha), &gate_head, true, None),
+        &req_with("opus", Some(&base_sha), &many_head, true, None),
         "review_same_family",
         "model",
     );
     assert_eq!(detail["reason"], "guarded_path");
-    assert_eq!(detail["paths"], json!(["gate-target.sh"]));
+    let expected: Vec<String> = (1..=10).map(|i| format!("many/g{i:02}.rs")).collect();
+    assert_eq!(detail["paths"], json!(expected));
     h.finish();
+    set_policy(&mut h, true);
 
-    // 4. Opus on Opus with guarded path and a good word: admitted.
+    // 3. Opus on Opus with gate file and no word: admitted (same_family_admitted: true).
     h.steps = VecDeque::from(vec![
-        word_get(
-            "w-ok",
-            same_family_word("owner/repo#12:same_family_review"),
-            NOW,
-        ),
-        get_of("request", "rq-1", json!({"words_verified": true})),
         search_reviews(vec![]),
-        pr(&guarded_head, "OPEN", "main"),
+        pr(&gate_head, "OPEN", "main"),
         start_step(
-            &guarded_head,
+            &gate_head,
             Some(&base_sha),
             json!({"author_family": "anthropic", "same_family_admitted": true}),
         ),
@@ -6263,7 +6338,7 @@ fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
         execute(
             &mut h,
             "start",
-            &req_with("opus", Some(&base_sha), &guarded_head, true, Some("w-ok"))
+            &req_with("opus", Some(&base_sha), &gate_head, true, None)
         )
         .unwrap()
         .1,
@@ -6271,62 +6346,45 @@ fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
     );
     h.finish();
 
-    // 5. Opus on Opus with guarded path and expired, foreign, or unverified word: refused.
-    h.steps = VecDeque::from(vec![
-        word_get(
-            "w-exp",
-            same_family_word("owner/repo#12:same_family_review"),
-            NOW + 1,
-        ),
-        get_of("request", "rq-1", json!({"words_verified": true})),
-    ]);
-    gate_refusal(
-        &mut h,
-        "start",
-        &req_with("opus", Some(&base_sha), &guarded_head, true, Some("w-exp")),
-        "word_expired",
-        "owner_word",
+    // 4. Closing that same review with a weakened gate file and no word: refused gate_weakened.
+    let weak_rep = h.report_path(
+        b"Verdict: accept\nhead\nGate: gate-target.sh: yes: bypass: lets caller pass\n",
     );
-    h.finish();
-
-    h.steps = VecDeque::from(vec![word_get(
-        "w-other",
-        same_family_word("owner/repo#99:same_family_review"),
-        NOW,
+    h.steps = VecDeque::from(vec![get(
+        "review",
+        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": gate_head, "pull_request": 12}),
     )]);
-    gate_refusal(
+    let err = execute(
         &mut h,
-        "start",
-        &req_with(
-            "opus",
-            Some(&base_sha),
-            &guarded_head,
-            true,
-            Some("w-other"),
-        ),
-        "word_other_target",
-        "owner_word",
+        "close",
+        &json!({"review": id("review"), "report": weak_rep}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str(), err.detail),
+        (
+            "gate_weakened",
+            "report",
+            json!({"files": ["gate-target.sh"]})
+        )
     );
     h.finish();
 
-    h.steps = VecDeque::from(vec![
-        word_get(
-            "w-unv",
-            same_family_word("owner/repo#12:same_family_review"),
-            NOW,
-        ),
-        get_of("request", "rq-1", json!({"words_verified": false})),
-    ]);
-    gate_refusal(
-        &mut h,
-        "start",
-        &req_with("opus", Some(&base_sha), &guarded_head, true, Some("w-unv")),
-        "word_not_verified",
-        "owner_word",
-    );
+    // 5. Reviewer outside reviews.models or below author in reviews.rank: still refused.
+    let mut bad_rev = req_with("opus", Some(&base_sha), &guarded_head, true, None);
+    bad_rev["model"] = json!("sonnet");
+    gate_refusal(&mut h, "start", &bad_rev, "reviewer_not_admitted", "model");
     h.finish();
 
-    // 6. Opus on Opus with unreadable paths (missing base): refused review_same_family (paths_unreadable).
+    let mut both_models: Value =
+        serde_json::from_slice(&std::fs::read(&h.policy).unwrap()).unwrap();
+    both_models["reviews"]["models"] = json!(["opus", "sonnet"]);
+    std::fs::write(&h.policy, serde_json::to_vec(&both_models).unwrap()).unwrap();
+    gate_refusal(&mut h, "start", &bad_rev, "review_below_author", "model");
+    h.finish();
+    set_policy(&mut h, true);
+
+    // 6. Opus on Opus with missing base: refused review_same_family (paths_unreadable).
     let detail = gate_refusal(
         &mut h,
         "start",
@@ -6337,7 +6395,8 @@ fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
     assert_eq!(detail["reason"], "paths_unreadable");
     h.finish();
 
-    // 7. Landed packet (no pull_request) with guarded path: refused, and no word opens it.
+    // 7. Landed packet (no pull_request) with guarded path: refused even with a gate list,
+    // and no word opens it (owner_word without pull_request stays invalid_input).
     let detail = gate_refusal(
         &mut h,
         "start",
@@ -6346,6 +6405,7 @@ fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
         "model",
     );
     assert_eq!(detail["reason"], "guarded_path");
+    assert_eq!(detail["paths"], json!(["guarded.rs"]));
     h.finish();
 
     gate_refusal(
@@ -6407,6 +6467,144 @@ fn r6_r14_cross_family_false_same_model_guarded_requires_owner_word() {
         0
     );
     h.finish();
+
+    // 10. Unmapped repository: refused review_same_family (paths_unreadable).
+    set_policy(&mut h, true);
+    let mut unmapped: Value = serde_json::from_slice(&std::fs::read(&h.policy).unwrap()).unwrap();
+    unmapped["repositories"] = json!({});
+    std::fs::write(&h.policy, serde_json::to_vec(&unmapped).unwrap()).unwrap();
+    let detail = gate_refusal(
+        &mut h,
+        "start",
+        &req_with("opus", Some(&base_sha), &guarded_head, true, None),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(detail["reason"], "paths_unreadable");
+    assert_eq!(detail["cause"], "repository_not_mapped");
+    h.finish();
+
+    // 11. Repository without `ci/gate-files.json`: guarded path needs owner_word of R14.
+    let mut h_nolist = GateHarness::new("cf-false-nolist");
+    let wt_nl = h_nolist.seed_work("wt");
+    std::fs::write(wt_nl.join("guarded.rs"), b"base\n").unwrap();
+    GateHarness::run_git(&wt_nl, &["add", "guarded.rs"]);
+    let nl_base = GateHarness::commit_at(&wt_nl, "base without list", None);
+    GateHarness::run_git(&wt_nl, &["push", "--quiet", "origin", "main"]);
+    GateHarness::run_git(&h_nolist.clone, &["fetch", "--quiet", "origin", "main"]);
+    GateHarness::run_git(&wt_nl, &["checkout", "--quiet", "-b", "nl-br", &nl_base]);
+    std::fs::write(wt_nl.join("guarded.rs"), b"changed\n").unwrap();
+    GateHarness::run_git(&wt_nl, &["add", "guarded.rs"]);
+    let nl_head = GateHarness::commit_at(&wt_nl, "guarded change", None);
+    GateHarness::run_git(
+        &h_nolist.clone,
+        &["fetch", "--quiet", wt_nl.to_str().unwrap(), &nl_head],
+    );
+    let nl_prompt = h_nolist
+        .work
+        .join("example/prompt.md")
+        .to_string_lossy()
+        .into_owned();
+    h_nolist
+        .files
+        .insert(nl_prompt.clone(), b"Review prompt\n".to_vec());
+    let nl_pol = json!({
+        "models": {"allowed": ["opus", "sonnet", "gemini-helium-high"], "never": ["*-xhigh"]},
+        "accounts": {"claude": ["/scratch/a"], "agy": ["/scratch/g"]},
+        "reviews": {"models": ["opus"], "rank": [["opus"], ["sonnet"], ["gemini-helium-*"]]},
+        "routing": {"cross_family": false},
+        "repositories": {"owner/repo": {"clone": h_nolist.clone.to_str().unwrap()}},
+        "units": {"approval": {"contract": "verifier", "guarded": ["guarded.rs"], "sample": 2}},
+    });
+    std::fs::write(&h_nolist.policy, serde_json::to_vec(&nl_pol).unwrap()).unwrap();
+    let nl_req = |word: Option<&str>| {
+        let mut r = admission_request("opus", None);
+        r["prompt"] = json!(nl_prompt);
+        r["author_model"] = json!("opus");
+        r["base"] = json!(nl_base);
+        r["head"] = json!(nl_head);
+        if let Some(w) = word {
+            r["owner_word"] = json!(w);
+        }
+        r
+    };
+    let detail = gate_refusal(
+        &mut h_nolist,
+        "start",
+        &nl_req(None),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(detail["reason"], "guarded_path");
+    assert_eq!(detail["paths"], json!(["guarded.rs"]));
+    h_nolist.finish();
+
+    let nl_hash = hash(b"Review prompt\n");
+    h_nolist.steps = VecDeque::from(vec![
+        word_get(
+            "w-ok",
+            same_family_word("owner/repo#12:same_family_review"),
+            NOW,
+        ),
+        get_of("request", "rq-1", json!({"words_verified": true})),
+        search_reviews(vec![]),
+        pr(&nl_head, "OPEN", "main"),
+        apply(
+            "start_unit_review",
+            format!(
+                "rv-start-{}",
+                &hash(format!("example\npacket\n{nl_head}\n{nl_hash}").as_bytes())[..40]
+            ),
+            json!({
+                "kind": "packet",
+                "head": nl_head,
+                "base": nl_base,
+                "model": "opus",
+                "effort": "high",
+                "prompt": nl_prompt,
+                "prompt_sha256": nl_hash,
+                "family": "anthropic",
+                "author_family": "anthropic",
+                "same_family_admitted": true,
+                "repository": "owner/repo",
+                "pull_request": 12,
+            }),
+        ),
+    ]);
+    assert_eq!(
+        execute(&mut h_nolist, "start", &nl_req(Some("w-ok")))
+            .unwrap()
+            .1,
+        0
+    );
+    h_nolist.finish();
+
+    // 12. Repository with unreadable `ci/gate-files.json`: refused review_same_family (paths_unreadable).
+    GateHarness::run_git(&wt_nl, &["checkout", "--quiet", "main"]);
+    gate_put_list(&wt_nl, b"{not json");
+    let bad_base = GateHarness::commit_at(&wt_nl, "bad gate list", None);
+    GateHarness::run_git(&wt_nl, &["push", "--quiet", "origin", "main"]);
+    GateHarness::run_git(&h_nolist.clone, &["fetch", "--quiet", "origin", "main"]);
+    std::fs::write(wt_nl.join("guarded.rs"), b"changed again\n").unwrap();
+    GateHarness::run_git(&wt_nl, &["add", "guarded.rs"]);
+    let bad_head = GateHarness::commit_at(&wt_nl, "guarded on bad list", None);
+    GateHarness::run_git(
+        &h_nolist.clone,
+        &["fetch", "--quiet", wt_nl.to_str().unwrap(), &bad_head],
+    );
+    let mut bad_req = nl_req(None);
+    bad_req["base"] = json!(bad_base);
+    bad_req["head"] = json!(bad_head);
+    let detail = gate_refusal(
+        &mut h_nolist,
+        "start",
+        &bad_req,
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(detail["reason"], "paths_unreadable");
+    assert_eq!(detail["cause"], "gate_files_unread");
+    h_nolist.finish();
 }
 
 // spec: specs/ap/review.md#R7

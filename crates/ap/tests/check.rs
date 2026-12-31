@@ -1118,6 +1118,48 @@ fn r6_a_file_stamped_in_the_future_reaches_the_pc_without_a_line() {
     assert_eq!(stamp(&w.tree()), sent);
 }
 
+// spec: specs/ap/check.md#R6
+#[test]
+fn r6_the_pc_repository_knows_the_merge_base_with_origin_main() {
+    let w = World::new();
+    let d = w.dir();
+    sh(
+        &w.repo,
+        "git -c user.name=t -c user.email=t@e checkout -qb other \
+         && echo m > main.txt && git add main.txt && git -c user.name=t -c user.email=t@e commit -qm main \
+         && git update-ref refs/remotes/origin/main HEAD \
+         && git checkout -q - \
+         && echo h > head.txt && git add head.txt && git -c user.name=t -c user.email=t@e commit -qm head",
+    );
+    let want = sh(&w.repo, "git merge-base refs/remotes/origin/main HEAD");
+    let out = w.ap(&[
+        &d,
+        "--",
+        "git",
+        "merge-base",
+        "refs/remotes/origin/main",
+        "HEAD",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), want);
+    assert!(w.payload_members().contains(&"base".to_owned()));
+    assert_eq!(
+        sh(&w.tree(), "git merge-base refs/remotes/origin/main HEAD"),
+        want
+    );
+    // Without refs/remotes/origin/main the stale ref on the PC is deleted.
+    sh(&w.repo, "git update-ref -d refs/remotes/origin/main");
+    let args = [&[d.as_str()][..], &WHERE].concat();
+    w.ran_on_pc("without origin/main", &w.ap(&args));
+    assert!(!w.payload_members().contains(&"base".to_owned()));
+    let gone = Command::new("git")
+        .current_dir(w.tree())
+        .args(["rev-parse", "--verify", "-q", "refs/remotes/origin/main"])
+        .output()
+        .unwrap();
+    assert!(!gone.status.success(), "{gone:?}");
+}
+
 // spec: specs/ap/check.md#R7
 #[test]
 fn r7_only_the_payload_and_the_script_reach_the_pc() {
@@ -2479,8 +2521,8 @@ fn r15_each_call_appends_one_record_line() {
     // Neither output named a failed test.
     assert_eq!(r[0]["failed_tests"], serde_json::json!([]));
     assert_eq!(r[1]["failed_tests"], serde_json::json!([]));
-    // The PC's own wait is not measured; here no lock file exists.
-    assert_eq!(r[0]["lock_wait_seconds"], Value::Null);
+    // On the PC a slot was free at once; here no lock file exists.
+    assert_eq!(r[0]["lock_wait_seconds"], Value::from(0.0));
     assert_eq!(r[1]["lock_wait_seconds"], Value::Null);
     assert_eq!(r[0]["command"], serde_json::json!(["sh", "-c", "exit 7"]));
     // On the PC: what the probe read, and the lowest Linux memory while the command ran.
@@ -2790,6 +2832,45 @@ fn r15_the_row_holds_the_lock_wait() {
     let out = w.command(&[&d]).env_remove("CI").output().unwrap();
     assert_eq!(lines(&out.stdout), ["past unset unset"], "{out:?}");
     assert_eq!(last_wait(&w), Value::Null);
+}
+
+// spec: specs/ap/check.md#R9
+// spec: specs/ap/check.md#R15
+#[test]
+fn r15_the_row_of_a_call_that_queued_on_the_pc_holds_its_wait() {
+    let w = World::new();
+    let d = w.dir();
+    w.policy(&format!(
+        r#"{{"hosts": {{"pc": {{"ssh": "tester@fake-pc", "work": "{}", "busy_load": 0.75, "max_slots": 1, "slot_wait_seconds": 60}}}}}}"#,
+        w.s("pc/work")
+    ));
+    fs::create_dir_all(w.p("pc/work/locks")).unwrap();
+    let slot = fs::File::create(w.p("pc/work/locks/slot.0")).unwrap();
+    rustix::fs::flock(&slot, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let mut child = w
+        .command(&[&d, "--", "echo", "ran"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = BufReader::new(child.stderr.take().unwrap()).lines();
+    assert!(
+        err.any(|l| l.unwrap().starts_with("check: pc: waiting up to ")),
+        "the call did not wait for the slot"
+    );
+    std::thread::sleep(Duration::from_millis(1000));
+    drop(slot);
+    let rest: Vec<String> = err.map(|l| l.unwrap()).collect();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?} {rest:?}");
+    assert_eq!(lines(&out.stdout), ["ran"]);
+    let r = w.records().pop().unwrap();
+    assert_eq!(r["host"], "pc", "{r}");
+    let wait = r["lock_wait_seconds"].as_f64().unwrap();
+    assert!(
+        (0.5..=r["seconds"].as_f64().unwrap()).contains(&wait),
+        "{r}"
+    );
 }
 
 /// A fake `cargo` on the fake PC: notes its directory, its arguments and three variables as it has
@@ -4699,6 +4780,7 @@ exit 2
     assert_eq!(lost_rec["host"], "not_run", "{lost_rec}");
     assert_eq!(lost_rec["reason"], "cloud_lost", "{lost_rec}");
     assert_eq!(lost_rec["exit"], 75, "{lost_rec}");
+    assert_eq!(lost_rec["pc_reason"], "pc_unreachable", "{lost_rec}");
     assert_eq!(lost_rec["pc_cpus"], 12, "{lost_rec}");
     let out = w.ap(&[&d, "--", "sh", "-c", "echo cloud-lost-targeted"]);
     assert_eq!(out.status.code(), Some(75), "{out:?}");
@@ -4938,6 +5020,9 @@ exit 2
         (&r["host"], &r["reason"]),
         (&Value::from("cloud"), &Value::from("pc_held"))
     );
+    // The cloud host's queue was free, and `reason` already is the PC's.
+    assert_eq!(r["lock_wait_seconds"], Value::from(0.0), "{r}");
+    assert!(r.get("pc_reason").is_none(), "{r}");
 
     // 2. Both PC and cloud held: whole check ends exit 75 `not_run`, without contacting either
     // worker or running `./check` on this host.
@@ -4968,6 +5053,8 @@ exit 2
             &Value::from(75)
         )
     );
+    assert_eq!(r["cloud_reason"], "cloud_held", "{r}");
+    assert_eq!(r["lock_wait_seconds"], Value::Null, "{r}");
 
     // 3. A targeted command when both are held is not run either (`pc_held`, R47).
     let out = w.ap(&[&d, "--", "sh", "-c", "echo \"in $PWD\""]);
@@ -6693,6 +6780,7 @@ fn r4_short_timeout_respects_monthly_cap_and_cloud_hold() {
         (&rec["host"], &rec["reason"]),
         (&Value::from("not_run"), &Value::from("cloud_held"))
     );
+    assert_eq!(rec["pc_reason"], "pc_unreachable", "{rec}");
     fs::remove_file(w.p("cloud/held")).unwrap();
 
     // 2. Closed monthly usage at the 1-hour cap blocks even describing the RUNNING VM.

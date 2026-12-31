@@ -31,6 +31,11 @@ from typing import Any
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_SCHEMA = REPO_ROOT / "schemas" / "lifecycle-arch-snapshot-v1.schema.json"
 WATCH_MAX_AGE_S = 900  # three passes of ap watch
+# SNAPSHOT_KV on Cloudflare's free plan (specs/ap/watch.md R62; developers.cloudflare.com/kv/platform/limits).
+KV_WRITES_PER_DAY = 1000
+KV_WRITES_PER_POST = 1  # assumed: the Worker stores the snapshot once per ingest
+KV_FINDING_PCT = 80
+EXIT_KV_NEAR_LIMIT = 5  # RestartPreventExitStatus of the unit: pushed, not to be pushed again
 _ALERT_CODE_RE = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 
 TRIPWIRE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -443,6 +448,52 @@ def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]
     }
 
 
+def report_kv_writes(day: str, writes: int | None) -> None:
+    """One line for the unit's journal (its standard output is discarded); null is unknown."""
+    pct = None if writes is None else round(writes * 100 / KV_WRITES_PER_DAY, 1)
+    print(json.dumps({"status": "kv_writes", "day": day, "writes": writes, "limit": KV_WRITES_PER_DAY,
+                      "percent": pct, "source": "counted posts"}), file=sys.stderr)
+
+
+def count_post(now_epoch: int) -> int | None:
+    """Count the POST about to be sent; the writes of this UTC day with it, or None when unknown.
+
+    A day whose count was absent or malformed stays unknown to its end. A failure here never stops the push.
+    """
+    state_dir = os.environ.get("STATE_DIRECTORY")
+    if not state_dir:
+        return None
+    path = pathlib.Path(state_dir) / "kv-writes.json"
+    today = time.strftime("%Y-%m-%d", time.gmtime(now_epoch))
+    day, writes = today, None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        time.strptime(doc["day"], "%Y-%m-%d")
+        day = doc["day"]
+        if type(doc["writes"]) is int and doc["writes"] >= 0:
+            writes = doc["writes"]
+    except (KeyError, OSError, TypeError, ValueError):
+        pass
+    ended = None if day == today else (day, writes)
+    if ended:
+        writes = 0
+    if writes is not None:
+        writes += KV_WRITES_PER_POST
+    try:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"day": today, "writes": writes}), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        print(json.dumps({"status": "kv_count_failed", "type": type(exc).__name__}), file=sys.stderr)
+        return None
+    if ended:
+        report_kv_writes(*ended)
+    return writes
+
+
+_NO_REDIRECT = type("_NoRedirect", (urllib.request.HTTPRedirectHandler,), dict.fromkeys(("redirect_request", *(f"http_error_{c}" for c in (301, 302, 303, 307, 308))), lambda *a: None))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Fail-closed push publisher for kcpalantir.tech")
     ap.add_argument("--schema", type=pathlib.Path, default=DEFAULT_SCHEMA)
@@ -479,8 +530,10 @@ def main() -> int:
 
     headers = build_signed_headers(raw_payload, hmac_secret, cf_id, cf_secret, int(time.time()))
     req = urllib.request.Request(endpoint, data=raw_payload.encode("utf-8"), headers=headers, method="POST")
+    post_epoch = int(time.time())
+    kv_writes = count_post(post_epoch)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.build_opener(_NO_REDIRECT).open(req, timeout=10) as resp:
             if resp.status < 200 or resp.status >= 300:
                 print(json.dumps({"status": "push_failed", "http_status": resp.status}), file=sys.stderr)
                 return 4
@@ -492,6 +545,10 @@ def main() -> int:
         return 4
 
     print(json.dumps({"status": "pushed", "bytes": size}))
+    if kv_writes is not None and kv_writes * 100 > KV_FINDING_PCT * KV_WRITES_PER_DAY:
+        # The failed unit is the finding: ap watch reads it (specs/ap/watch.md R11, R62).
+        report_kv_writes(time.strftime("%Y-%m-%d", time.gmtime(post_epoch)), kv_writes)
+        return EXIT_KV_NEAR_LIMIT
     return 0
 
 

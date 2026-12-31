@@ -1652,6 +1652,26 @@ fn count_relevels_and_overlap(
     Ok((relevels, overlap_files, guarded_overlap))
 }
 
+/// Whether a repository-relative path belongs to the engine or its work schema (`specs/ap/merge.md` R27).
+fn is_engine_path(path: &str) -> bool {
+    path.starts_with("engine/") || path == "ontology/work.schema.json"
+}
+
+/// Returns the key of an active hold on host `local` whose `effect` is exactly `land engine`,
+/// if one stands (`specs/ap/merge.md` R27). An unreadable hold list returns `Err`.
+fn active_engine_hold(s: &mut impl System, store: Option<&str>) -> Result<Option<String>, Failure> {
+    let holds = store::search_bulk(s, store, "hold", vec![json!({"eq": ["status", "active"]})])?;
+    Ok(holds
+        .into_iter()
+        .filter(|(_, h)| {
+            h["subject"]["object_type"].as_str() == Some("host")
+                && h["subject"]["native_key"].as_str() == Some("local")
+                && h["effect"].as_str() == Some("land engine")
+        })
+        .map(|(k, _)| k)
+        .min())
+}
+
 /// Returns the newest closed `needs_approval` merge of `(trunk_key, pull_request, head)` in the
 /// store, optionally excluding `exclude_key` (`specs/ap/merge.md` R5, R13).
 fn newest_needs_approval(
@@ -2971,6 +2991,23 @@ fn process_queued_merge(
                 })));
             }
         };
+
+        // R27: While an active hold `land engine` stands on host `local`, close a queued merge
+        // whose candidate changes `engine/` or `ontology/work.schema.json` so merges behind it go on.
+        if let Some(hold_key) = active_engine_hold(s, store)? {
+            let changed = diff_paths(s, &wt, &tip, &built.candidate)?;
+            if changed.iter().any(|p| is_engine_path(p)) {
+                let detail = clamp_detail(&format!("land_engine:{hold_key}"));
+                apply_refuse_merge(s, store, merge_key, MergeOutcome::Held, None, Some(&detail))?;
+                return Ok(Some(json!({
+                    "merge": merge_key,
+                    "trunk": trunk_key,
+                    "pull_request": pull_request,
+                    "outcome": "held",
+                    "detail": detail,
+                })));
+            }
+        }
 
         // R5: Count re-levels and overlap files; refuse needs_approval on unapproved guarded
         // overlap, or when a guarded overlapping file changed on trunk after the approved tip.

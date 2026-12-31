@@ -253,12 +253,113 @@ class TestDashboardSanitizer(unittest.TestCase):
             snap_file.write_text(json.dumps(valid_snapshot()), encoding="utf-8")
             with (
                 mock.patch.dict(feed.os.environ, env),
-                mock.patch.object(feed.urllib.request, "urlopen", side_effect=urlopen),
+                mock.patch.object(feed.urllib.request, "build_opener", return_value=mock.Mock(open=urlopen)),
                 mock.patch.object(sys, "argv", [str(FEED_PATH), "--input-json", str(snap_file)]),
                 mock.patch.object(sys, "stdout", io.StringIO()),
             ):
                 self.assertEqual([feed.main(), feed.main()], [0, 0])
         self.assertEqual(len(posts), 2)
+
+    def _push_with_count(self, state_dir: pathlib.Path, now: int = 1797676800) -> tuple[int, int, list[dict]]:
+        """One run of main(): its exit, the POSTs it sent and the lines of its standard error."""
+        resp = mock.MagicMock(status=200)
+        resp.__enter__.return_value = resp
+        opener = mock.Mock()
+        opener.open.return_value = resp
+        env = {
+            "INGEST_HMAC_SECRET": "test-hmac",
+            "CF_ACCESS_CLIENT_ID": "test-id",
+            "CF_ACCESS_CLIENT_SECRET": "test-sec",
+            "STATE_DIRECTORY": str(state_dir),
+        }
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as td:
+            snap_file = pathlib.Path(td) / "snap.json"
+            snap_file.write_text(json.dumps(valid_snapshot()), encoding="utf-8")
+            with (
+                mock.patch.dict(feed.os.environ, env),
+                mock.patch.object(feed.urllib.request, "build_opener", return_value=opener),
+                mock.patch.object(feed.time, "time", return_value=now),
+                mock.patch.object(sys, "argv", [str(FEED_PATH), "--input-json", str(snap_file)]),
+                mock.patch.object(sys, "stdout", io.StringIO()),
+                mock.patch.object(sys, "stderr", err),
+            ):
+                rc = feed.main()
+        return rc, opener.open.call_count, [json.loads(ln) for ln in err.getvalue().splitlines()]
+
+    # spec: specs/ap/watch.md#R62
+    def test_a_day_above_80_percent_of_the_kv_writes_pushes_and_exits_5(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state = pathlib.Path(td)
+            (state / "kv-writes.json").write_text('{"day": "2026-12-19", "writes": 799}', encoding="utf-8")
+            self.assertEqual(self._push_with_count(state), (0, 1, []))  # 800 of 1,000 is not above 80 %
+            line = {"status": "kv_writes", "day": "2026-12-19", "writes": 801, "limit": 1000, "percent": 80.1,
+                    "source": "counted posts"}
+            self.assertEqual(self._push_with_count(state), (5, 1, [line]))
+            # The next UTC day gives the ended day's number once and starts again.
+            self.assertEqual(self._push_with_count(state, 1797676800 + 86400), (0, 1, [line]))
+            self.assertEqual(self._push_with_count(state, 1797676800 + 86400), (0, 1, []))
+            self.assertEqual(
+                json.loads((state / "kv-writes.json").read_text(encoding="utf-8")), {"day": "2026-12-20", "writes": 2}
+            )
+        unit = (REPO_ROOT / "deploy" / "ap-dashboard-feed.service").read_text(encoding="utf-8").splitlines()
+        self.assertIn(f"RestartPreventExitStatus={feed.EXIT_KV_NEAR_LIMIT}", unit)
+        self.assertIn("StateDirectory=ap-dashboard-feed", unit)
+
+    # spec: specs/ap/watch.md#R62
+    def test_an_unreadable_kv_count_is_unknown_for_its_day_and_never_stops_the_push(self) -> None:
+        for held in (None, "", '{"day": "2026-12-', "[]", '{"day": "2026-12-19"}', '{"day": "2026-12-19", "writes": "9"}'):
+            with self.subTest(held=held), tempfile.TemporaryDirectory() as td:
+                state = pathlib.Path(td)
+                if held is not None:
+                    (state / "kv-writes.json").write_text(held, encoding="utf-8")
+                for _ in range(2):
+                    self.assertEqual(self._push_with_count(state), (0, 1, []))
+                rc, posts, lines = self._push_with_count(state, 1797676800 + 86400)
+                self.assertEqual((rc, posts, len(lines)), (0, 1, 1))
+                self.assertEqual((lines[0]["day"], lines[0]["writes"], lines[0]["percent"]), ("2026-12-19", None, None))
+        with tempfile.TemporaryDirectory() as td:
+            rc, posts, lines = self._push_with_count(pathlib.Path(td) / "absent")
+            self.assertEqual((rc, posts, [ln["status"] for ln in lines]), (0, 1, ["kv_count_failed"]))
+
+    def test_push_refuses_redirect_without_contacting_target(self) -> None:
+        import http.server
+        hits: list[str] = []
+
+        class Target(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_GET(self): hits.append(self.path); self.send_response(200); self.end_headers()
+            do_POST = do_GET
+
+        tgt = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
+        threading.Thread(target=tgt.serve_forever, daemon=True).start()
+
+        class Redir(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(302); self.send_header("Location", f"http://127.0.0.1:{tgt.server_port}/steal"); self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redir)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            env = {
+                "KCPALANTIR_INGEST_URL": f"http://127.0.0.1:{srv.server_port}/ingest",
+                "INGEST_HMAC_SECRET": "test-hmac",
+                "CF_ACCESS_CLIENT_ID": "test-id",
+                "CF_ACCESS_CLIENT_SECRET": "test-sec",
+            }
+            with tempfile.TemporaryDirectory() as td:
+                snap_file = pathlib.Path(td) / "snap.json"
+                snap_file.write_text(json.dumps(valid_snapshot()), encoding="utf-8")
+                err = io.StringIO()
+                with mock.patch.dict(feed.os.environ, env), \
+                     mock.patch.object(sys, "argv", [str(FEED_PATH), "--input-json", str(snap_file)]), \
+                     mock.patch.object(sys, "stderr", err):
+                    rc = feed.main()
+            self.assertEqual((rc, json.loads(err.getvalue().splitlines()[0]), hits), (4, {"status": "push_failed", "http_status": 302}, []))
+        finally:
+            srv.shutdown(); srv.server_close(); tgt.shutdown(); tgt.server_close()
 
     def _alerts(self, doc: object, now: int = 1797676800) -> object:
         with tempfile.TemporaryDirectory() as td:

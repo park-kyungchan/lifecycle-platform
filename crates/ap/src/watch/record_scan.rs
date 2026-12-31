@@ -1,7 +1,7 @@
 //! The detector `transcripts` of `ap watch` (`specs/ap/watch.md` R50): the session records of this
 //! host's Claude Code and Antigravity sessions under the four record roots of
-//! `specs/ap/request.md` R25, judged line by line by the five forms of `scan::form` and by
-//! two forms of pasted sign-in output. Only the bytes a record added since the last pass are read,
+//! `specs/ap/request.md` R25, judged line by line by the five forms of `scan` that pass `keep` and by
+//! two forms of pasted sign-in output and a Google OAuth client secret. Only the bytes a record added since the last pass are read,
 //! at most `BOUND` bytes per pass. Record bytes are held in memory only: of a hit only its path,
 //! its line and its form are kept.
 use super::{EVIDENCE, Read, Reading, SUMMARY, Severity, Signal, cut, key, refusal};
@@ -39,8 +39,10 @@ const NAMED: usize = 10;
 /// The two forms of pasted sign-in output.
 pub const OAUTH_CODE: &str = "oauth code";
 pub const ENCODED_TOKEN: &str = "encoded token";
+/// The form of a Google OAuth client secret.
+pub const GOOGLE_SECRET: &str = "google client secret";
 /// Every form, in the order a line is judged and signals are yielded.
-pub const FORMS: [&str; 7] = [
+pub const FORMS: [&str; 8] = [
     "private_key",
     "github_token",
     "model_key",
@@ -48,9 +50,83 @@ pub const FORMS: [&str; 7] = [
     "assigned_value",
     OAUTH_CODE,
     ENCODED_TOKEN,
+    GOOGLE_SECRET,
+];
+const FORMS_VERSION: u64 = 2;
+/// An assigned value with one of these endings is the name of a file.
+const FILE_ENDINGS: [&[u8]; 10] = [
+    b".json", b".md", b".txt", b".log", b".lnk", b".py", b".rs", b".ts", b".sh", b".sql",
 ];
 /// The members of a decoded token object that make it a secret.
 const TOKEN_MEMBERS: [&str; 4] = ["client_secret", "refresh_token", "access_token", "id_token"];
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+fn base62_6(mut n: u32) -> [u8; 6] {
+    const ABC: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut out = [b'0'; 6];
+    for slot in out.iter_mut().rev() {
+        *slot = ABC[(n % 62) as usize];
+        n /= 62;
+    }
+    out
+}
+fn key_body(v: &[u8]) -> bool {
+    let Some(close) = v
+        .get(11..)
+        .and_then(|r| r.windows(5).position(|w| w == b"-----"))
+    else {
+        return false;
+    };
+    let (mut i, mut run) = (11 + close + 5, 0);
+    while i < v.len() {
+        if v[i] == b'\\' {
+            // An escaped slash belongs to the key; an escaped line end or any other parts it.
+            i += v[i..].iter().take_while(|b| **b == b'\\').count();
+            match v.get(i) {
+                Some(b'/') => {}
+                Some(b) if b"nrtbf".contains(b) => (run, i) = (0, i + 1),
+                _ => run = 0,
+            }
+        } else if v[i].is_ascii_alphanumeric() || v[i] == b'+' || v[i] == b'/' {
+            run += 1;
+            if run >= 40 {
+                return true;
+            }
+            i += 1;
+        } else {
+            (run, i) = (0, i + 1);
+        }
+    }
+    false
+}
+/// Second look for a `scan::spans` hit (R50 (b)); `scan.rs` stays wide for PRs and requests.
+fn keep(line: &[u8], s: scan::Span) -> bool {
+    let v = &line[s.start..s.end];
+    match s.form {
+        "github_token" if v.starts_with(b"github_pat_") => v.len() >= 93,
+        "github_token" => {
+            v.len() > 40 || (v.len() == 40 && base62_6(crc32(&v[4..34])) == v[34..40])
+        }
+        // Inside a base64 text: at least 40 bytes of it on both sides.
+        "model_key" if v.starts_with(b"AIza") => {
+            let b64 = |b: &&u8| b.is_ascii_alphanumeric() || b"+/".contains(b);
+            line[..s.start].iter().rev().take_while(b64).count() < 40
+                || line[s.end..].iter().take_while(b64).count() < 40
+        }
+        "assigned_value" => !FILE_ENDINGS.iter().any(|e| v.ends_with(e)),
+        "private_key" => key_body(v),
+        _ => true,
+    }
+}
 
 fn name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
@@ -62,7 +138,7 @@ fn base64_byte(b: u8) -> bool {
 /// sides: the byte before `4` is not one of A-Z a-z 0-9 + / (or the line begins there), and the run
 /// ends at a byte that is not one of A-Z a-z 0-9 _ - + / = (or the line ends). So `4/0` inside
 /// base64 data, such as a pasted image, is no hit.
-fn oauth_code_end(line: &[u8], i: usize) -> Option<usize> {
+fn oauth_code_end(line: &[u8], i: usize, min_tail: usize) -> Option<usize> {
     let before = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
     let after = |b: u8| name_byte(b) || b"+/=".contains(&b);
     if !line[i..].starts_with(b"4/0") || (i > 0 && before(line[i - 1])) {
@@ -70,10 +146,10 @@ fn oauth_code_end(line: &[u8], i: usize) -> Option<usize> {
     }
     let start = i + 3;
     let n = line[start..].iter().take_while(|b| name_byte(**b)).count();
-    (n >= 20 && line.get(start + n).is_none_or(|b| !after(*b))).then_some(start + n)
+    (n >= min_tail && line.get(start + n).is_none_or(|b| !after(*b))).then_some(start + n)
 }
 fn oauth_code(line: &[u8]) -> bool {
-    (0..line.len()).any(|i| oauth_code_end(line, i).is_some())
+    (0..line.len()).any(|i| oauth_code_end(line, i, 57).is_some())
 }
 /// The six bits of a base64 or base64url byte.
 fn sextet(b: u8) -> Option<u32> {
@@ -133,12 +209,41 @@ pub(crate) fn encoded_token_end(line: &[u8], i: usize) -> Option<usize> {
 fn encoded_token(line: &[u8]) -> bool {
     (0..line.len()).any(|i| encoded_token_end(line, i).is_some())
 }
-/// The form a line of a record holds: the first of `scan::form`'s, else `oauth code`, else
-/// `encoded token`; a line yields at most one hit.
-pub fn form(line: &[u8]) -> Option<&'static str> {
+/// The exclusive end offset of a Google OAuth client secret at `i`: `GOCSPX-` and the whole run of
+/// at least 28 bytes of A-Z a-z 0-9 _ - after it, so the prefix alone is none. The byte before is
+/// not asked: in a record it is often the letter of a JSON escape (`\n`).
+pub(crate) fn google_secret_end(line: &[u8], i: usize) -> Option<usize> {
+    let body = line[i..].strip_prefix(b"GOCSPX-")?;
+    let n = body.iter().take_while(|b| name_byte(**b)).count();
+    (n >= 28).then_some(i + 7 + n)
+}
+fn google_secret(line: &[u8]) -> bool {
+    (0..line.len()).any(|i| google_secret_end(line, i).is_some())
+}
+/// Whether a line holds `f` by the forms as they were before `keep`: the triage compares a hit
+/// that stands from them too.
+fn wide(line: &[u8], f: &str) -> bool {
+    let code = || (0..line.len()).any(|i| oauth_code_end(line, i, 20).is_some());
     scan::form(line)
-        .or_else(|| oauth_code(line).then_some(OAUTH_CODE))
+        .or_else(|| code().then_some(OAUTH_CODE))
         .or_else(|| encoded_token(line).then_some(ENCODED_TOKEN))
+        == Some(f)
+}
+/// The form a line of a record holds: the first of `scan`'s whose span passes `keep`, else
+/// `oauth code`, else `encoded token`, else `google client secret`; a line yields at most one hit.
+pub fn form(line: &[u8]) -> Option<&'static str> {
+    if scan::form(line).is_some() {
+        let all = scan::spans(line);
+        for name in &FORMS[..5] {
+            if all.iter().any(|s| s.form == *name && keep(line, *s)) {
+                return Some(name);
+            }
+        }
+    }
+    oauth_code(line)
+        .then_some(OAUTH_CODE)
+        .or_else(|| encoded_token(line).then_some(ENCODED_TOKEN))
+        .or_else(|| google_secret(line).then_some(GOOGLE_SECRET))
 }
 
 /// A record of the window: its path, modification time and size at the listing.
@@ -147,12 +252,14 @@ struct Record {
     mtime: i64,
     size: u64,
 }
-/// What `state.json` keeps of a record: the bytes scanned, the lines they hold and the hits.
+/// What `state.json` keeps of a record: the bytes scanned, the lines they hold, the hits, and
+/// the `FORMS_VERSION` that judged them.
 #[derive(Clone)]
 struct Entry {
     length: u64,
     lines: u64,
     hits: Vec<(u64, &'static str)>,
+    forms: Option<u64>,
 }
 impl Entry {
     fn of(v: &Value) -> Option<Entry> {
@@ -164,15 +271,21 @@ impl Entry {
             let name = pair[1].as_str()?;
             hits.push((pair[0].as_u64()?, *FORMS.iter().find(|f| **f == name)?));
         }
+        let forms = v.get("forms").and_then(Value::as_u64);
         Some(Entry {
             length,
             lines,
             hits,
+            forms,
         })
     }
     fn value(&self) -> Value {
         let hits: Vec<Value> = self.hits.iter().map(|(l, f)| json!([l, f])).collect();
-        json!({"length": self.length, "lines": self.lines, "hits": hits})
+        let mut obj = json!({"length": self.length, "lines": self.lines, "hits": hits});
+        if let (Some(forms), Some(m)) = (self.forms, obj.as_object_mut()) {
+            m.insert("forms".into(), json!(forms));
+        }
+        obj
     }
 }
 
@@ -315,42 +428,38 @@ fn read_from(
     Ok(Some(got))
 }
 
-/// Judges again the `oauth code` hits of an entry, which may have been kept under the form before
-/// it stood apart from base64: the record's lines up to the last such hit are read from 0 and each
-/// such line is judged by `form`, keeping the hit it yields now, if any; every other hit, line and
-/// length stays. Done only when the record did not shrink and its scanned length fits in `left`;
-/// the bytes read (0 when not done), or None when the record is gone.
+/// Judges again every hit of an entry written under another or absent `FORMS_VERSION`: the
+/// record's lines up to the last hit are read from 0 and each hit line is judged by `form`,
+/// keeping or renaming the hit it yields now, or dropping it; lines without a hit gain none. Done
+/// only when the record did not shrink and its scanned length fits in `left`.
 fn rejudge(path: &str, e: &mut Entry, size: u64, left: u64) -> Result<Option<u64>, String> {
-    let marked: Vec<u64> = e
-        .hits
-        .iter()
-        .filter(|h| h.1 == OAUTH_CODE)
-        .map(|h| h.0)
-        .collect();
+    if e.forms == Some(FORMS_VERSION) {
+        return Ok(Some(0));
+    }
+    let marked: Vec<u64> = e.hits.iter().map(|h| h.0).collect();
     let Some(&until) = marked.iter().max() else {
+        e.forms = Some(FORMS_VERSION);
         return Ok(Some(0));
     };
     if e.length > size || e.length > left {
         return Ok(Some(0));
     }
-    let judge = |n: u64, line: &[u8]| {
-        if marked.contains(&n) {
-            form(line)
-        } else {
-            None
-        }
-    };
+    let judge = |n: u64, line: &[u8]| marked.contains(&n).then(|| form(line)).flatten();
     let Some(got) = read_from(path, 0, e.length, 0, until, judge)? else {
         return Ok(None);
     };
     e.hits = e
         .hits
         .iter()
-        .filter_map(|&(n, f)| match f {
-            OAUTH_CODE if n <= got.lines => got.hits.iter().find(|h| h.0 == n).copied(),
-            _ => Some((n, f)),
+        .filter_map(|&(n, f)| {
+            (n > got.lines)
+                .then_some((n, f))
+                .or_else(|| got.hits.iter().find(|h| h.0 == n).copied())
         })
         .collect();
+    if got.lines >= until {
+        e.forms = Some(FORMS_VERSION);
+    }
     Ok(Some(got.read))
 }
 
@@ -363,8 +472,8 @@ pub struct Scanned {
 }
 /// Lists the records of the window under `home` and reads, newest first and at most `bound` bytes
 /// in all, what each added since its entry of `prior`: an unchanged size is not read, a grown one
-/// is read from its scanned length, a shrunk or new one from 0. An entry's `oauth code` hits are
-/// judged again first (`rejudge`). A record not reached keeps its entry; one outside the window or
+/// is read from its scanned length, a shrunk or new one from 0. The hits of an entry
+/// of older forms are judged again first (`rejudge`). A record not reached keeps its entry; one outside the window or
 /// gone has none.
 pub fn scan(home: &Path, now: u64, prior: Option<&Value>, bound: u64) -> Result<Scanned, String> {
     let mut records = vec![];
@@ -386,14 +495,14 @@ pub fn scan(home: &Path, now: u64, prior: Option<&Value>, bound: u64) -> Result<
                 None => continue,
             }
         }
-        let (from, lines, mut hits) = match &old {
+        let (from, lines, mut hits, forms) = match &old {
             Some(e) if e.length == r.size => {
                 next.insert(r.path.clone(), e.value());
                 order.push(r.path.clone());
                 continue;
             }
-            Some(e) if e.length < r.size => (e.length, e.lines, e.hits.clone()),
-            _ => (0, 0, vec![]),
+            Some(e) if e.length < r.size => (e.length, e.lines, e.hits.clone(), e.forms),
+            _ => (0, 0, vec![], Some(FORMS_VERSION)),
         };
         let left = bound.saturating_sub(read);
         if left == 0 {
@@ -413,6 +522,7 @@ pub fn scan(home: &Path, now: u64, prior: Option<&Value>, bound: u64) -> Result<
             length: got.length,
             lines: got.lines,
             hits,
+            forms,
         };
         next.insert(r.path.clone(), entry.value());
         order.push(r.path.clone());
@@ -903,7 +1013,11 @@ fn spans(line: &[u8]) -> Vec<Secret> {
         }
     }
     for i in 0..line.len() {
-        if let Some(end) = oauth_code_end(line, i) {
+        if let Some(end) = google_secret_end(line, i) {
+            out.push(Secret(line[i..end].to_vec()));
+            continue;
+        }
+        if let Some(end) = oauth_code_end(line, i, 20) {
             out.push(Secret(line[i..end].to_vec()));
             continue;
         }
@@ -1006,7 +1120,8 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
         let judged: RefCell<BTreeMap<u64, Option<BTreeSet<usize>>>> = RefCell::default();
         let judge = |n: u64, line: &[u8]| {
             if let Some(f) = wanted.get(&n) {
-                let held = (form(line) == Some(*f)).then(|| matched(line, &creds.values));
+                let held =
+                    (form(line) == Some(*f) || wide(line, f)).then(|| matched(line, &creds.values));
                 judged.borrow_mut().insert(n, held);
             }
             None

@@ -589,7 +589,6 @@ pub(super) fn author(role: &str) -> bool {
 /// Outcome of `place_or_wait` (R58, R63).
 pub(super) struct Outcome {
     pub(super) place: Place,
-    pub(super) reading: Option<bool>,
     pub(super) counted: Option<(u64, u64)>,
     pub(super) windows_mb: Option<u64>,
     pub(super) windows_unknown: Option<&'static str>,
@@ -598,26 +597,16 @@ pub(super) struct Outcome {
 }
 /// The placement of a look (R58): once per call, after the claim of `out`. Before the ping the
 /// active holds are read once: one on host `pc` keeps the look here (`pc_held`), and so does a read
-/// that fails (`pc_hold_unread`), with nothing sent to the PC (R82). For a request with an
-/// `intent` whose probe was parsed, the probe's reading is recorded on the host object of the PC
-/// before the decisions (R76), once and without a retry; whether the store took it changes no
-/// decision and is the second member (None when nothing was parsed or the request has no `intent`).
-/// The third is the count of stages the probe found and the bound R77 computed from it, once the
-/// probe was parsed, whatever was decided (R63). The fourth is the fresh Windows free memory
-/// reading when `hosts.pc.windows` is configured, and the fifth is why it was unknown otherwise.
+/// that fails (`pc_hold_unread`), with nothing sent to the PC (R82). Nothing of the
+/// probe is written to the store (R76). `counted` is the count of stages the probe found and the bound
+/// R77 computed from it, once the probe was parsed, whatever was decided (R63); `windows_mb` the fresh
+/// Windows free memory reading when `hosts.pc.windows` is configured, and `windows_unknown` why it was
+/// unknown otherwise.
 pub(super) fn place(s: &mut impl System, q: &Request) -> Outcome {
-    let (mut reading, mut counted, mut windows_mb, mut windows_unknown) = (None, None, None, None);
-    let place = decide(
-        s,
-        q,
-        &mut reading,
-        &mut counted,
-        &mut windows_mb,
-        &mut windows_unknown,
-    );
+    let (mut counted, mut windows_mb, mut windows_unknown) = (None, None, None);
+    let place = decide(s, q, &mut counted, &mut windows_mb, &mut windows_unknown);
     Outcome {
         place,
-        reading,
         counted,
         windows_mb,
         windows_unknown,
@@ -882,7 +871,6 @@ pub(super) fn place_or_wait(s: &mut impl System, q: &Request) -> Outcome {
                 .min(q.place_wait_seconds);
             return Outcome {
                 place: Place::Here("pc_busy"),
-                reading: None,
                 counted: None,
                 windows_mb: None,
                 windows_unknown: None,
@@ -994,11 +982,10 @@ fn held(s: &mut impl System, store: Option<&str>) -> Option<bool> {
             && h["subject"]["native_key"] == "pc"
     }))
 }
-/// The decisions of `place`, with `reading` set by the recording of R76.
+/// The decisions of `place`.
 fn decide(
     s: &mut impl System,
     q: &Request,
-    reading: &mut Option<bool>,
     counted: &mut Option<(u64, u64)>,
     windows_mb: &mut Option<u64>,
     windows_unknown: &mut Option<&'static str>,
@@ -1054,11 +1041,9 @@ fn decide(
     let Some(found) = parse(&String::from_utf8_lossy(&out)) else {
         return Place::Here("pc_unreachable");
     };
-    // One reading of this host's clock: the reading's time and the sign-in test's now, taken
-    // before the write so that a slow write moves neither.
+    // One reading of this host's clock for every test of this probe.
     let wall_time = s.wall();
     let wall = wall_time.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let at = crate::watch::utc(wall.as_secs());
     let win_reading = if pc.windows.is_some() {
         match check::read_windows_memory_status(&s.environment(), wall_time) {
             check::WindowsMemoryRead::Fresh(w) => {
@@ -1075,20 +1060,11 @@ fn decide(
     } else {
         None
     };
-    let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
+    let r = check::reading_of(&found.probe, found.probe.wsl_mb);
     let total_stages = found.stages.saturating_add(pending_total);
     let total_review = found.stages_review.saturating_add(pending_review);
     let (bound, memory) = bound_of(&r, pc, &q.role, total_stages, total_review);
     *counted = Some((total_stages, bound));
-    if q.intent.is_some() {
-        *reading = Some(check::record_host_readings(
-            s,
-            q.store.as_deref(),
-            "ap-run",
-            pc,
-            &r,
-        ));
-    }
     if !found.programs || !found.ready {
         return Place::Here("pc_not_ready");
     }

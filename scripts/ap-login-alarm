@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Alert the owner in Korean on root logins, failures, auth file edits, and tailnet changes."""
+import argparse, datetime as dt, hashlib, hmac, ipaddress, json, os, re, stat, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+DEF_CFG, DEF_TOK, DEF_STATE, DEF_MCP = "/root/.config/hostinger-mail/config.json", "/root/.config/hostinger-mail/token", "/var/lib/agent-platform/login-alarm", "https://mcp.mail.hostinger.com/mcp"
+WATCH_FILES = {"/etc/shadow": "계정 비밀번호(shadow)", "/etc/passwd": "계정 목록(passwd)", "/root/.ssh/authorized_keys": "SSH 접속 열쇠(authorized_keys)", "/etc/pam.d/login": "콘솔 로그인 규칙(pam login)", "/etc/pam.d/sshd": "SSH 로그인 규칙(pam sshd)", "/etc/sudoers": "관리자 권한 규칙(sudoers)"}  # the name the mail says: its service refuses a body with the path of the first two
+KST = dt.timezone(dt.timedelta(hours=9))
+LOGIN_RE = re.compile(r"^ROOT\s+LOGIN(?:\s+ON\s+(\S+))?(?:\s+FROM\s+(\S+))?\s*$", re.IGNORECASE)
+SSH_FROM_RE = re.compile(r"\s+from\s+(\S+)(?=\s+port\s+\d+(?:\s|$)|\s*$)")
+ALLOW_FROM_RE = re.compile(r"\s+from\s+(\S+)(?=\s+not\s+allowed\b)")
+FROM_RE = re.compile(r"\bfrom\s+['\"]?([^'\",\s]+)['\"]?", re.IGNORECASE)
+ON_RE = re.compile(r"\bon\s+['\"]?([^'\",\s]+)['\"]?", re.IGNORECASE)
+PAM_FAIL, MAX_AUTH = "error: PAM: Authentication failure", "error: maximum authentication attempts exceeded"
+def _err(e): return str(e) if isinstance(e, RuntimeError) else type(e).__name__
+def _mail_err(e): return f"HTTP_{e.code}" if isinstance(e, urllib.error.HTTPError) else _err(e)
+def _need(ok, code):
+    if not ok: raise RuntimeError(code)
+def _issue(key, msg, err, prev_i, cur_i, ev, errs):
+    cur_i.add(key); errs.append(err)
+    if key not in prev_i: ev.append(msg)
+def _is_root(e): u = e.get("_UID"); return u == "0" or (type(u) is int and u == 0)
+def _ssh_src(msg, allow=False):
+    ms = (ALLOW_FROM_RE if allow else SSH_FROM_RE).findall(msg)
+    try: ipaddress.ip_address(ms[-1]); return ms[-1]
+    except (IndexError, ValueError): return "unknown"
+def _login_src(msg):
+    mt = LOGIN_RE.match(msg); g = mt and (mt.group(2) if mt.group(2) is not None else mt.group(1))
+    return (g.strip("'\"") or "unknown") if g is not None else "unknown"
+def _ts_us(e):
+    r = e.get("__REALTIME_TIMESTAMP"); s = str(r) if not isinstance(r, bool) and isinstance(r, (int, str)) else ""
+    return int(s) if s.isascii() and s.isdigit() else None
+def _parse_ts(e):
+    try: return None if (us := _ts_us(e)) is None else dt.datetime.fromtimestamp(us / 1_000_000, tz=KST).strftime("%Y-%m-%d %H:%M:%S KST")
+    except (OverflowError, OSError, ValueError): return None
+def _read_private(path, limit=1 << 20):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)); st = os.fstat(fd)
+    if not (stat.S_ISREG(st.st_mode) and st.st_uid == 0 and not (st.st_mode & 0o077)):
+        os.close(fd); raise RuntimeError("private_file_refused")
+    with os.fdopen(fd, "rb") as f: data = f.read(limit + 1)
+    _need(len(data) <= limit, "private_file_too_large"); return data
+def _atomic_write(path, data):
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(path) or ".")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f: f.write(data); f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp): os.unlink(tmp)
+        raise
+def _run(cmd):
+    try: r = subprocess.run(cmd, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e: raise RuntimeError(f"cmd_{type(e).__name__}") from None
+    _need(r.returncode == 0, "cmd_nonzero"); return r.stdout
+def _json_obj(b):
+    try: return o if isinstance(o := json.loads(b.decode("utf-8")), dict) else None
+    except (ValueError, UnicodeDecodeError): return None
+def read_journal(now, prev_since, prev_seen, known, errs):
+    jb, first, cur_seen = ["journalctl", "--no-pager"], prev_since is None, {k: v for k, v in prev_seen.items() if now - v <= 900}
+    old = [] if first else [l for l in _run(jb + ["-o", "json", "--lines=+1"]).split(b"\n") if l.strip()]
+    ous = _ts_us(_json_obj(old[0]) or {}) if old else None
+    rotated, bad = (not first and (not old or (ous is not None and ous > prev_since * 1_000_000))), int(bool(old) and ous is None)
+    unusual, usual, fcnt, fsrcs, procs, nonroot = (["기록이 비었습니다"] if rotated else []), [], 0, {}, {}, {}
+    for idx, line in enumerate(_run(jb + ["--all", "-o", "json", "--since", f"@{max(0, (now if first else prev_since) - 600)}", "-t", "sshd", "-t", "sshd-session", "-t", "login"]).split(b"\n")):
+        if not line.strip(): continue
+        e = _json_obj(line); c = e.get("__CURSOR") if e else None
+        key = c if isinstance(c, str) and c.strip() else hashlib.sha256(line).hexdigest()
+        if key in prev_seen: continue
+        if e is None: cur_seen[key] = now; bad += (not first); continue
+        if first:
+            if (tus := _ts_us(e)) is None or tus < now * 1_000_000: cur_seen[key] = now
+            continue
+        cur_seen[key] = now
+        ident = e.get("SYSLOG_IDENTIFIER") if isinstance(e.get("SYSLOG_IDENTIFIER"), str) and e.get("SYSLOG_IDENTIFIER") else "unknown"
+        if not _is_root(e): nonroot[ident] = nonroot.get(ident, 0) + 1; continue
+        m = e.get("MESSAGE")
+        if isinstance(m, list) and all(type(x) is int and 0 <= x <= 255 for x in m): msg = bytes(m).decode("utf-8", "replace")
+        elif isinstance(m, str): msg = m
+        else: bad += 1; continue
+        ts = _parse_ts(e)
+        if "__REALTIME_TIMESTAMP" in e and ts is None: bad += 1
+        ssh, up = ident in ("sshd", "sshd-session"), msg.upper()
+        if (ssh and msg.startswith("Accepted ")) or (ident == "login" and up.startswith("ROOT LOGIN")):
+            if ts is None: bad += ("__REALTIME_TIMESTAMP" not in e); ts = "시간 알 수 없음"
+            src = _ssh_src(msg) if ssh else _login_src(msg)
+            (usual if (src != "unknown" and src in known and ts != "시간 알 수 없음") else unusual).append(f"로그인 ({ts}, {'SSH' if ssh else 'console'}, {src})")
+        elif ssh and (msg.startswith((PAM_FAIL, "Failed ", "Invalid user", MAX_AUTH)) or (msg.startswith("User ") and " not allowed" in msg)):
+            pid = e.get("_PID"); key = str(pid) if (not isinstance(pid, bool) and isinstance(pid, (int, str)) and str(pid)) else f"_nopid:{idx}"; pam, fld, oth = procs.setdefault(key, ([], [], []))
+            (pam if msg.startswith(PAM_FAIL) else fld if msg.startswith("Failed ") else oth).append(_ssh_src(msg, allow=msg.startswith("User ")))
+        elif ident == "login" and up.startswith(("FAILED LOGIN", "TOO MANY LOGIN TRIES")):
+            mt = FROM_RE.search(msg) or ON_RE.search(msg); src = mt.group(1) if mt else "unknown"; fcnt += 1; fsrcs[src] = fsrcs.get(src, 0) + 1
+    for pam, fld, oth in procs.values():
+        for src in ((fld if len(fld) >= len(pam) else pam) if (pam or fld) else oth): fcnt += 1; fsrcs[src] = fsrcs.get(src, 0) + 1
+    if fcnt: unusual.append(f"로그인 실패 {fcnt}회 (출처: {', '.join(f'{k}({v})' for k, v in sorted(fsrcs.items()))})")
+    if nonroot: unusual.append(f"다른 계정 기록 {sum(nonroot.values())}건 (태그: {', '.join(f'{k}({v})' for k, v in sorted(nonroot.items()))})")
+    if bad: unusual.append(f"읽을 수 없는 기록 {bad}건"); errs.append(f"journal:bad_journal_entry:{bad}")
+    return unusual, usual, {"since": now, "seen": cur_seen}
+def read_files(state_dir, prev, root, first, prev_i, cur_i, errs):
+    kp = os.path.join(state_dir, "shadow.key")
+    try: key = _read_private(kp, 128); _need(len(key) >= 32, "bad_shadow_key")
+    except FileNotFoundError: _need(first, "missing_shadow_key"); key = os.urandom(32); _atomic_write(kp, key)
+    cur, ev = {}, []
+    for name in WATCH_FILES:
+        real, ikey = (os.path.join(root, name.lstrip("/")) if root else name), f"file_unreadable:{name}"
+        try:
+            with open(real, "rb") as f: data = f.read()
+        except FileNotFoundError: cur_i.discard(ikey); cur[name] = "absent"
+        except OSError:
+            _issue(ikey, f"파일 읽기 실패: {WATCH_FILES[name]}", f"files:{ikey}", prev_i, cur_i, ev, errs)
+            if prev is not None and name in prev: cur[name] = prev[name]
+            continue
+        else: cur_i.discard(ikey); cur[name] = "hmac-sha256:" + hmac.new(key, data, "sha256").hexdigest() if name == "/etc/shadow" else "sha256:" + hashlib.sha256(data).hexdigest()
+        if prev is not None and prev.get(name) != cur[name]: ev.append(f"파일 {'없음' if cur[name] == 'absent' else '변경'}: {WATCH_FILES[name]}")
+    return ev, [], {"files": cur}
+def read_tailnet(prev_nodes, prev_lock, prev_i, cur_i, errs):
+    ev, patch = [], {}
+    try:
+        st = json.loads(_run(["tailscale", "status", "--json"]))
+        _need(isinstance(st, dict) and st.get("BackendState") == "Running" and "Self" in st and "Peer" in st and (st["Peer"] is None or isinstance(st["Peer"], dict)), "bad_tailscale_status")
+        cur_i.discard("tailnet:status_failed"); nodes, bad_n = set(), 0
+        for info in [st["Self"]] + (list(st["Peer"].values()) if st["Peer"] else []):
+            tags = info.get("Tags") if isinstance(info, dict) else False
+            if tags is False or not (tags is None or (isinstance(tags, list) and all(isinstance(t, str) for t in tags))): bad_n += 1; continue
+            if tags and "tag:ingress" in tags: continue
+            dns = info.get("DNSName"); name = dns.rstrip(".") if isinstance(dns, str) and dns.strip() else info.get("HostName")
+            if isinstance(name, str) and name.strip(): nodes.add(name.strip())
+            else: bad_n += 1
+        if bad_n: _issue("tailnet:bad_node_name", f"테일넷 노드 이름 없음 ({bad_n}개)", "tailnet:bad_tailnet_node_name", prev_i, cur_i, ev, errs)
+        else: cur_i.discard("tailnet:bad_node_name")
+        cur_n = sorted(nodes); patch["nodes"] = cur_n
+        if prev_nodes is not None: ev += [f"테일넷 노드 추가: {n}" for n in sorted(set(cur_n) - set(prev_nodes))] + [f"테일넷 노드 제거: {n}" for n in sorted(set(prev_nodes) - set(cur_n))]
+    except (RuntimeError, ValueError) as e: _issue("tailnet:status_failed", "테일넷 상태 읽기 실패", f"tailnet:status:{_err(e)}", prev_i, cur_i, ev, errs)
+    try:
+        lk = json.loads(_run(["tailscale", "lock", "status", "--json"]))
+        _need(isinstance(lk, dict) and isinstance(lk.get("Enabled"), bool), "bad_tailscale_lock"); rk = lk.get("TrustedKeys")
+        _need((rk is None and not lk["Enabled"]) or (isinstance(rk, list) and all(isinstance(k, dict) and isinstance(k.get("Public"), str) and k["Public"].strip() for k in rk)), "bad_trusted_keys")
+        keys = [] if rk is None else sorted(k["Public"] for k in rk); cur_i.discard("tailnet:lock_failed")
+        sha = hashlib.sha256(json.dumps({"enabled": lk["Enabled"], "keys": keys}).encode()).hexdigest(); cur_l = {"enabled": lk["Enabled"], "sha256": sha, "count": len(keys)}; patch["lock"] = cur_l
+        if prev_lock is not None and (cur_l["enabled"] != prev_lock.get("enabled") or sha != prev_lock.get("sha256")): ev.append(f"테일넷 신뢰 키 변경 (enabled={cur_l['enabled']}, count={cur_l['count']})")
+    except (RuntimeError, ValueError) as e: _issue("tailnet:lock_failed", "테일넷 신뢰 키 상태 읽기 실패", f"tailnet:lock:{_err(e)}", prev_i, cur_i, ev, errs)
+    return ev, [], patch
+def send_mail(cfg, tok, url, subject, body, leaving=lambda: None, plain=None):  # leaving() runs just before the call that lets the mail go; plain() gives the text that goes when body is refused
+    u = urllib.parse.urlsplit(url); _need(u.username is None and u.password is None and "@" not in u.netloc and bool(u.hostname) and (u.scheme == "https" or (u.scheme == "http" and u.hostname in ("127.0.0.1", "::1"))), "bad_mcp_url"); sid = []; op = urllib.request.build_opener(type("_NoRedirect", (urllib.request.HTTPRedirectHandler,), dict.fromkeys(("redirect_request", *(f"http_error_{c}" for c in (301, 302, 303, 307, 308))), lambda *a: None)))
+    def rpc(i, method, params):
+        h = {"Authorization": "Bearer " + tok, "Content-Type": "application/json", "User-Agent": "ap-login-alarm/1",
+             "Accept": "application/json, text/event-stream", **({"Mcp-Session-Id": sid[0]} if sid else {})}
+        p = {"jsonrpc": "2.0", "method": method, "params": params, **({"id": i} if i is not None else {})}
+        with op.open(urllib.request.Request(url, json.dumps(p).encode(), h), timeout=30) as r:
+            if r.headers.get("Mcp-Session-Id") and not sid: sid.append(r.headers["Mcp-Session-Id"])
+            raw, ctype = r.read().decode("utf-8"), r.headers.get("Content-Type", "")
+        if i is None: return None
+        if "event-stream" in ctype:
+            d = None
+            for b in re.split(r"(?:\r\n|\n|\r){2,}", raw):
+                t = "\n".join(l[5:].strip() for l in re.split(r"\r\n|\n|\r", b) if l.startswith("data:"))
+                try: o = json.loads(t) if t else None
+                except ValueError: o = None
+                if isinstance(o, dict) and o.get("id") == i: d = o; break
+            _need(d is not None, "sse_missing_reply")
+        else: d = json.loads(raw)
+        if not isinstance(d, dict) or "error" in d or "result" not in d:
+            er = d.get("error") if isinstance(d, dict) else None
+            raise RuntimeError(f"rpc_error_{er.get('code') if isinstance(er, dict) and isinstance(er.get('code'), int) else 'bad'}")
+        return d["result"]
+    def tool(i, name, args):
+        res = rpc(i, "tools/call", {"name": name, "arguments": args})
+        _need(isinstance(res, dict) and not res.get("isError"), f"{name}_is_error")
+        out = json.loads(res["content"][0]["text"]); st = out.get("status") if isinstance(out, dict) else None
+        _need(type(st) is int and 200 <= st <= 299, f"{name}_status_{st}"); return out.get("body")
+    rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "ap-login-alarm", "version": "1"}})
+    rpc(None, "notifications/initialized", {}); bid, dest = cfg.get("mailboxResourceId"), cfg.get("to")
+    if not bid or not dest:
+        box = tool(2, "account_current", {})["data"]["mailboxes"][0]; bid, dest = bid or box["resourceId"], dest or box["address"]
+    leaving(); send = lambda i, text: tool(i, "send_email", {"mailboxResourceId": bid, "to": dest if isinstance(dest, list) else [dest], "subject": subject, "text": text, "displayName": cfg.get("displayName", "ap-login-alarm")})
+    try: send(3, body)
+    except (urllib.error.HTTPError, RuntimeError) as e:  # the codes below say that the mail did not go; after any other failure it may have
+        if plain is None or not re.fullmatch(r"(HTTP|send_email_status)_(400|403|406|413|422)", _mail_err(e)): raise
+        send(4, plain()); return _mail_err(e)
+def read_config(path):
+    cfg = json.loads(_read_private(path).decode("utf-8")); _need(isinstance(cfg, dict), "bad_config")
+    known, tf = cfg.get("known_sources", []), cfg.get("token_file", DEF_TOK)
+    _need(isinstance(known, list) and all(isinstance(x, str) and x for x in known), "bad_known_sources"); _need(isinstance(tf, str) and tf, "bad_token_file")
+    tok = _read_private(tf, 16384).decode("utf-8").strip(); _need(bool(tok), "empty_token"); return cfg, tok, set(known)
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ap-login-alarm")
+    for fl, val in (("--config", DEF_CFG), ("--state-dir", DEF_STATE), ("--mcp-url", DEF_MCP), ("--files-root", "")): ap.add_argument(fl, default=val)
+    args = ap.parse_args(argv); now = int(time.time()); os.makedirs(args.state_dir, mode=0o700, exist_ok=True)
+    sp, errors, ok, sent = os.path.join(args.state_dir, "state.json"), [], {}, False
+    try: cfg, tok, known = read_config(args.config)
+    except Exception as e: print(json.dumps({"ok": False, "errors": [f"config:{_err(e)}"]})); return 1
+    try:
+        state = json.loads(_read_private(sp).decode("utf-8"))
+        _need(isinstance(state, dict) and type(state.get("since")) is int and state["since"] >= 0
+              and isinstance(state.get("seen"), dict) and all(isinstance(k, str) and k and type(v) is int for k, v in state["seen"].items())
+              and isinstance(state.get("files"), dict) and isinstance(state.get("nodes"), list) and isinstance(state.get("lock"), dict)
+              and ("issues" not in state or (isinstance(state["issues"], list) and all(isinstance(x, str) for x in state["issues"]))), "bad_state")
+        first = False
+    except FileNotFoundError: state, first = None, True
+    except Exception as e: print(json.dumps({"ok": False, "errors": [f"state:{_err(e)}"]})); return 1
+    prev_i = set() if first else set(state.get("issues", [])); cur_i, unusual, usual, subject = set(prev_i), [], [], None
+    for label, fn in (("journal", lambda: read_journal(now, None if first else state["since"], {} if first else state["seen"], known, errors)),
+                      ("files", lambda: read_files(args.state_dir, None if first else state["files"], args.files_root, first, prev_i, cur_i, errors)),
+                      ("tailnet", lambda: read_tailnet(None if first else state["nodes"], None if first else state["lock"], prev_i, cur_i, errors))):
+        try: u, g, patch = fn(); unusual += u; usual += g; ok.update(patch)
+        except Exception as e: errors.append(f"{label}:{_err(e)}")
+    if cur_i or (state and "issues" in state): ok["issues"] = sorted(cur_i)
+    if first and errors: print(json.dumps({"ok": False, "errors": errors, "mail": "skipped"})); return 1
+    if first: subject, body = "[ap-login-alarm] 감시를 시작했습니다", "감시를 시작했습니다"
+    elif unusual or usual:
+        parts = (["처음 보는 접속\n" + "\n".join(f"- {x}" for x in unusual)] if unusual else []) + (["평소 기기\n" + "\n".join(f"- {x}" for x in usual)] if usual else [])
+        subject, body = "[ap-login-alarm] 접속·변경 알림", "\n\n".join(parts)
+    if subject is not None:
+        plain = None if first else lambda: (_atomic_write(os.path.join(args.state_dir, f"refused-{hashlib.sha256(body.encode()).hexdigest()[:12]}.txt"), body.encode("utf-8")), f"처음 보는 접속 {len(unusual)}건(그중 로그인 성공 {sum(x.startswith('로그인 (') for x in unusual)}건), 평소 기기 {len(usual)}건\n메일 서비스가 자세한 내용을 거절해 개수만 보냅니다. Claude에게 \"로그인 경보 자세히 보여줘\"라고 하세요.")[1]
+        try: refused = send_mail(cfg, tok, args.mcp_url, subject, body, plain=plain); sent = True; errors += [f"mail:{refused}:counts_only"] if refused else []
+        except Exception as e: print(json.dumps({"ok": False, "errors": errors + [f"mail:{_mail_err(e)}"], "mail": "failed"})); return 1
+    new_state = {**(state or {}), **ok}
+    if new_state and (first or ok) and (sent or not (unusual or usual)) and new_state != state: _atomic_write(sp, json.dumps(new_state, sort_keys=True).encode("utf-8"))
+    print(json.dumps({"ok": not errors, "first": first, "unusual": len(unusual), "usual": len(usual), "mail": "sent" if sent else "none", "errors": errors}))
+    return 1 if errors else 0
+if __name__ == "__main__": sys.exit(main())
