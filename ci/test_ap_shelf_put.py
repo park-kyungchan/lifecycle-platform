@@ -1714,6 +1714,21 @@ class ApShelfPutTest(unittest.TestCase):
         self.assertEqual([[x[1]["paths"][0] for x in g] for g in g_skip], [["/w/small"]])
         self.assertEqual(r3, {"budget": 1})
 
+    # spec: specs/ap/shelf.md#R24
+    def test_the_units(self):
+        svc, tmr = ((REPO / "deploy" / f"ap-shelf.{x}").read_text(encoding="utf-8").splitlines() for x in ("service", "timer"))
+        self.assertEqual([x for x in svc if x.startswith("Exec")],
+                         ["ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-shelf pass"])
+        for line in ("Type=oneshot", "Slice=night.slice", "UMask=0077", "ProtectSystem=full", "TimeoutStartSec=14400", "Environment=ONT_ROLE=verifier"):
+            self.assertEqual(svc.count(line), 1, line)
+        # Read in its own mount namespace the rows must be the host's: a hidden path would read as gone.
+        self.assertNotRegex("\n".join(svc), r"(?m)^(PrivateTmp|InaccessiblePaths|TemporaryFileSystem|RootDirectory|RootImage|ProtectHome|ProtectProc|Restart)=")
+        calendar = [x for x in tmr if x.startswith("OnCalendar=")]
+        self.assertEqual(calendar, ["OnCalendar=*-*-* 19:50:00 UTC"])
+        start, limit = 19 * 3600 + 50 * 60, 14400
+        hours = {(start + s) // 3600 % 24 for s in range(0, limit + 1, 600)}
+        self.assertFalse(hours & self.shelf.QUIET_HOURS)
+
 
 if __name__ == "__main__":
     unittest.main()

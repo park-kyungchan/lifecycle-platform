@@ -7,7 +7,7 @@ This page is the written storage policy of the platform's host: for each kind of
 1. Can Git, a registry or a build make it again? Delete it; never archive it.
 2. Is it live (database, open file, worktree, open unit, held path, or used within the idle days of its row in `scripts/ap-shelf.json`)? It stays.
 3. Everything else that is closed and idle for the days of its row (`scripts/ap-shelf.json`: Helium 1, Claude and Codex 3, runs and work 7, dumps 2; for a class of `ap-archive` its own age) may move to Drive.
-4. Move only through `ap-shelf` (the rows and ages of `scripts/ap-shelf.json`, `specs/ap/shelf.md`) or a class of `ap-archive`. No row and no class: it stays; propose one.
+4. Move only through `ap-shelf` (the rows and ages of `scripts/ap-shelf.json`, `specs/ap/shelf.md`) or a class of `ap-archive`. No row and no class: it stays; propose one. `ap-shelf.timer` runs `ap-shelf pass` daily at 19:50 UTC.
 5. Never archive a home, a credential file or a raw database directory. Dump a database first.
 6. `edu-*` and `phone-*` stay until the owner names them.
 7. Archive a class only when it holds 512 MiB or more.

@@ -502,6 +502,7 @@ fn every_service_names_its_role() {
         ("ap-observatory-record", "verifier"),
         ("ap-morning", "verifier"),
         ("ap-place", "verifier"),
+        ("ap-shelf", "verifier"),
         ("ap-observatory-page", "none"),
         ("ap-disk-auto-prune", "prune_runner"),
         ("ap-merge", "train"),
