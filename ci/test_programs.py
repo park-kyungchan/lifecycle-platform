@@ -16,9 +16,11 @@ ws-ops-health-truth ws-opus56-brain ws-palantir-road ws-pc-first-placement ws-po
 ws-reliability-bottlenecks ws-security-hardening ws-skills-agnostic ws-tiered-harness ws-usage-metering ws-verified-ops-facts
 ws-work-consolidation ont-x mem-x learn-linux""".split()
 # The folders of academy and phone: only the encrypted copy takes them, by the owner's word of 2026-12-31.
-PRIVATE = """academy phone edu-lesson-marble edu-item-cache-pgvector edu-lesson-prompts edu-lessons-loop edu-ops-findings-20261216
-edu-ops-item-audit edu-print-queues edu-skill-pattern-refit edu-skills-eval edu-student-db-arch edu-studyreport-create
-edu-counsel-app-link phone-backend-arch ws-edu-decision-evidence ws-edu-host-ontology ws-edu-math-theory-corpus""".split()
+PRIVATE = """academy phone edu-lesson-marble edu-lesson-prompts edu-lessons-loop edu-ops-findings-20261216
+edu-ops-item-audit edu-skill-pattern-refit edu-student-db-arch phone-backend-arch""".split()
+# Of these, what lies in the archive as academy-<name>: the set academy takes it from there without being named in the config.
+FINISHED = """edu-counsel-app-link edu-item-cache-pgvector edu-print-queues edu-skills-eval edu-studyreport-create
+ws-edu-decision-evidence ws-edu-host-ontology ws-edu-math-theory-corpus""".split()
 
 
 def load_script(name: str, file: str):
@@ -58,7 +60,8 @@ class ProgramsTest(unittest.TestCase):
         for path in (f"{WORK}/host", f"{WORK}/lead", f"{WORK}/studio", f"{ARCHIVE}/host-one-order", f"{ARCHIVE}/content-report-visuals", f"{ARCHIVE}/x"):
             with self.subTest(path=path): self.assertTrue(self.takes(path))
         for path in (f"{WORK}/learning", f"{ARCHIVE}/learning-first-unit", f"{WORK}/foreign", f"{ARCHIVE}/ws-edu-new", f"{ARCHIVE}/bundles",
-                     f"{ARCHIVE}/real", f"{WORK}/edu-lessons", *(f"{r}/{n}" for r in (WORK, ARCHIVE) for n in PRIVATE)):
+                     f"{ARCHIVE}/real", f"{WORK}/edu-lessons", *(f"{r}/{n}" for r in (WORK, ARCHIVE) for n in (*PRIVATE, *FINISHED)),
+                     *(f"{ARCHIVE}/academy-{n}" for n in FINISHED)):
             with self.subTest(path=path): self.assertFalse(self.takes(path))
         # A bundle passes no filter for pupils' names: the commits of a program that holds pupils' data go into the private copy
         self.assertEqual({r for p in self.programs for r in p.repositories if self.live.allowed_repo(r)},
@@ -77,6 +80,19 @@ class ProgramsTest(unittest.TestCase):
                 self.assertTrue(copied & {f"{WORK}/{name}", f"{ARCHIVE}/{name}"})
                 self.assertFalse(left_out.keys() & {f"{WORK}/{name}", f"{ARCHIVE}/{name}"})
         self.assertEqual([p for p, why in left_out.items() if "waits for the owner" in why], [])
+
+    # spec: specs/ap/archive.md#R66
+    def test_a_finished_folder_of_the_academy_is_in_its_set_from_the_archive(self) -> None:
+        copy_sets, left_out, _real = self.private.load_config(str(self.private.DEFAULT_CONFIG))
+        config = {p for trees, _ in copy_sets.values() for p in trees} | left_out.keys()
+        with tempfile.TemporaryDirectory() as archive:
+            for name in (*FINISHED, "host-x"): Path(archive, name if name == "host-x" else f"academy-{name}").mkdir()
+            self.private.add_program_sets(copy_sets, left_out, self.programs, archive)
+            moved = sorted(f"{archive}/academy-{n}" for n in FINISHED)
+            self.assertEqual([t for t in copy_sets["academy"][0] if t.startswith(archive)], moved)
+            for tree in moved: self.assertIn(f"{tree}/wt", left_out)
+        # No path of theirs in work/ stays behind in the config: a set with a tree that is gone is not sent at all
+        self.assertEqual(config & {f"{r}/{n}" for r in (WORK, ARCHIVE) for n in FINISHED}, set())
 
     # spec: specs/ap/archive.md#R67
     def test_a_path_belongs_to_the_program_with_the_deepest_home_or_place(self) -> None:
@@ -109,7 +125,7 @@ class ProgramsTest(unittest.TestCase):
         checkouts = [f"/root/workspace/platforms/{r}/" for p in self.programs for r in p.repositories]
         homeless = {path for s in config["copy"].values() for path in s["trees"] + s["databases"]
                     if path.startswith("/") and self.table.holder_of(self.programs, path) is None and not path.startswith(tuple(checkouts))}
-        # Copied, and of no program yet: the older task directories of the Academy, until they move into its archive, the bundles
+        # Copied, and of no program yet: the Academy's older papers and the one task directory that a hold keeps in work/, the bundles
         # of commits of several repositories, and the history of the gateway's own checkout. One more is a change of this test.
         sets = config["copy"]
         self.assertTrue(all(os.path.basename(t).startswith(("edu-", "ws-edu-", "acad-")) for n in ("academy-tasks", "academy-papers") for t in sets[n]["trees"]))
