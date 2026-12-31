@@ -66,7 +66,7 @@ def _at_or_below(path: str, tops: frozenset[str]) -> bool:
 
 
 def _walk(root: str, on_err, skip: frozenset[str] = frozenset(), real: frozenset[str] = frozenset()):
-    """os.walk without any directory named real, private rows that never leave this host (host/programs.json), but those at
+    """os.walk without any directory named real, private rows that stay on this host (host/programs.json), but those at
     or below a path of `real`, which the owner named, and without the paths of `skip`: what left_out names inside a tree,
     and what another tree copies."""
     for d, ds, fs in os.walk(root, followlinks=False, onerror=on_err):
