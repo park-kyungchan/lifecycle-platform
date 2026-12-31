@@ -1570,6 +1570,57 @@ pass_if "rustfmt: generated .rs prints format_not_checked" \
   out_has '^format_not_checked: 1 staged \.rs files \(generated, not parsed, or rustfmt did not run\); the hosted check decides$'
 pass_if "rustfmt: generated .rs line count" equals "$(out_lines)" 1
 
+# --- 8. the quick check and the wrap, after the guard ---------------------------
+# A repository without the mode is asked nothing (every push above). One with it is refused until its tree is noted.
+long="- R1: $(printf 'alpha %.0s' {1..55})first. Second."
+new_push_pair
+stage "$ws" check 'quick_record() {'
+commit_try "$ws"
+push_try "$ws"
+pass_if "quick: a tree that was not checked is refused" equals "$rc" 1
+pass_if "quick: the refusal names the command" out_has '^quick_check_missing: run \./check quick '
+git -C "$ws" rev-parse 'HEAD^{tree}' >"$ws/.git/quick-ok"
+push_try "$ws"
+pass_if "quick: a noted tree passes" equals "$rc" 0
+stage "$ws" red.txt 'red on purpose'
+commit_try "$ws"
+runner=(env AP_NO_QUICK=1 git)
+push_try "$ws"
+pass_if "quick: a head red on purpose passes when it says so" equals "$rc" 0
+stage "$ws" secret.txt 'Zelda Quillfeather'
+git -C "$ws" commit -q --no-verify -m probe
+git -C "$ws" rev-parse 'HEAD^{tree}' >>"$ws/.git/quick-ok"
+push_try "$ws"
+runner=(git)
+pass_if "quick: neither the note nor the word opens the guard" equals "$rc" 1
+pass_if "quick: the guard speaks" out_has '^private_term_pushed@secret.txt'
+
+# The wrap runs from beside the hook, and its absence changes nothing. In GitHub Actions the program takes its base from
+# the run's merge commit, which this scratch repository has none of.
+unset GITHUB_ACTIONS
+new_push_pair
+mkdir -p "$ws/ci" "$ws/specs"
+stage "$ws" ci/check-spec-trace.py 'def wrap_line(line):'
+stage "$ws" specs/a.md "$long"
+commit_try "$ws"
+pass_if "wrap: without the program the commit passes as it is" equals "$rc:$(git -C "$ws" show HEAD:specs/a.md)" "0:$long"
+cp "$repo_root/../ci/check-spec-trace.py" "$scratch/lib/hooks/"
+for how in staged all; do
+  printf '%s\n' "$long" "- R2: $how ${long#- R1: }" >"$ws/specs/a.md"
+  rc=0
+  if [[ $how == staged ]]; then git -C "$ws" add specs/a.md; commit_try "$ws"
+  else git -C "$ws" commit -qam probe >"$scratch/out" 2>&1 || rc=$?; fi
+  pass_if "wrap: commit ($how) passes and says so" equals "$rc:$(cat "$scratch/out")" "0:wrapped@specs/a.md"
+  pass_if "wrap: commit ($how) holds the wrapped lines" equals "$(git -C "$ws" show HEAD:specs/a.md | tail -n 1)" "  Second."
+  pass_if "wrap: commit ($how) leaves a clean worktree" equals "$(git -C "$ws" status --porcelain)" ""
+done
+printf '%s\n' "$long Zelda Quillfeather" >"$ws/specs/a.md"
+git -C "$ws" add specs/a.md
+commit_try "$ws"
+pass_if "wrap: the guard refuses first" equals "$rc" 1
+pass_if "wrap: a refused commit is not touched" equals "$(git -C "$ws" show :specs/a.md)" "$long Zelda Quillfeather"
+rm "$scratch/lib/hooks/check-spec-trace.py"
+
 if (( failures > 0 )); then
   printf 'test-git-config: %d of %d checks failed\n' "$failures" "$checks" >&2
   exit 1

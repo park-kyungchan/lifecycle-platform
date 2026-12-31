@@ -19,12 +19,17 @@
 #   --jobs <N>       (modes all, content, shell and python; N is 1 to 16) runs the Python steps (and in content,
 #                    the shell steps too; in shell, only the shell steps) as up to N processes at once, each step's
 #                    output printed whole in the steps' order; python defaults to 4, all/content/shell to 1
+#   ./check quick    before every push, on this host too, about 15 seconds and no cargo: wraps the changed lines of the
+#                    specifications, then the static checks and the tests that hold a list whole; a green tree is noted
+#                    for the push hook (host/git/hooks/pre-push)
+#   ./check touched  once before the push of a change of Rust or of tests, through `ap check`: clippy, then the test
+#                    files that the diff itself changes
 #   ./check engine   only the engine's steps: rustfmt, clippy and the tests of the workspace engine/, its trace of
 #                    specs/ont/ and the test of its installer (the CI job `engine` when engine/ changed)
 set -euo pipefail
 self=$(realpath "$0")
 cd "$(dirname "$self")"
-usage_line="usage: ./check [all|content|shell|python [--part <k>/<n>]|python-pg [--ci-ephemeral-pg]|engine-pg [--ci-ephemeral-pg]|lint|test [--shard <name>]|engine] [--jobs <N>] (--jobs <N>, N 1 to 16, only with all, content, shell or python; --part <k>/<n>, k 1 to n and n 1 to 4, only with python)"
+usage_line="usage: ./check [all|content|shell|python [--part <k>/<n>]|python-pg [--ci-ephemeral-pg]|engine-pg [--ci-ephemeral-pg]|lint|test [--shard <name>]|engine|quick|touched] [--jobs <N>] (--jobs <N>, N 1 to 16, only with all, content, shell or python; --part <k>/<n>, k 1 to n and n 1 to 4, only with python)"
 mode=all
 shard=""
 shard_set=0
@@ -40,7 +45,7 @@ if [ "$#" -gt 0 ] && [ "$1" != --jobs ]; then
   rest=("${@:2}")
 fi
 case "$mode" in
-  all|content|shell|python|python-pg|engine-pg|lint|test|engine) ;;
+  all|content|shell|python|python-pg|engine-pg|lint|test|engine|quick|touched) ;;
   *) echo "$usage_line" >&2; exit 2 ;;
 esac
 i=0
@@ -481,6 +486,89 @@ shell_steps() {
   done
 }
 
+# The steps of `./check quick` (specs/ap/check.md R54): the static checks of the list above, and the tests that hold a
+# list whole; all of them are steps of `./check python` too, so the hosted check loses nothing by a change of this list.
+quick_step_list() {
+  local raw file name
+  raw=$(python_step_list) || return $?
+  grep -E '(^|\|\| )python3 -I -B ci/(check-[a-z-]+|skips)\.py( |$)' <<< "$raw" || return $?
+  while read -r file name; do
+    printf 'python3 -I -B -m unittest discover -s ci -p %s -k %s\n' "$file" "$name"
+  done <<'TESTS'
+test_gate_files.py test_gate_files_list_is_valid_and_whole
+test_ci_lists.py test_shards_cover_every_ap_test_binary_once_and_match_workflow
+test_ci_lists.py test_no_rust_source_reads_a_path_in_the_no_test_set
+test_workflow_hygiene.py test_
+test_observatory_units.py test_
+TESTS
+}
+# Note the tree of the index as green, when the working tree is the index, no untracked unignored files stand,
+# and the index tree id has not changed since the wrap; the push hook reads the note.
+quick_record() {
+  local before=$1 note tree untracked dirty=0
+  if ! git diff --quiet; then
+    dirty=1
+  fi
+  if ! untracked=$(git -c core.quotePath=false ls-files --others --exclude-standard); then
+    echo "quick: the note for the push could not be written"
+    return 0
+  fi
+  if [ "$dirty" -ne 0 ]; then
+    echo "quick: not noted for the push: stage or commit the changes, then run it again"
+  fi
+  if [ -n "$untracked" ]; then
+    echo "quick: not noted for the push: untracked files stand; stage, commit or ignore them, then run it again:"
+    sed 's/^/  /' <<< "$untracked"
+  fi
+  if [ "$dirty" -ne 0 ] || [ -n "$untracked" ]; then
+    return 0
+  fi
+  if [ -z "$before" ] || ! tree=$(git write-tree 2> /dev/null); then
+    echo "quick: the note for the push could not be written"
+    return 0
+  fi
+  if [ "$tree" != "$before" ]; then
+    echo "quick: not noted for the push: the index changed while the checks ran; run it again"
+    return 0
+  fi
+  { note=$(git rev-parse --path-format=absolute --git-common-dir)/quick-ok \
+    && echo "$tree" >> "$note"; } 2> /dev/null || echo "quick: the note for the push could not be written"
+}
+changed_paths() {
+  local base
+  base=$(git merge-base refs/remotes/origin/main HEAD) || { echo "no_base@check: no refs/remotes/origin/main" >&2; return 2; }
+  git -c core.quotePath=false diff --no-renames --name-only --diff-filter=d "$base" -- || return $?
+  git -c core.quotePath=false ls-files --others --exclude-standard || return $?
+}
+if [ "$mode" = quick ]; then
+  python3 -I -B ci/check-spec-trace.py --wrap
+  quick_tree_before=$(git write-tree 2> /dev/null) || quick_tree_before=""
+  raw_quick=$(quick_step_list) || exit $?
+  quick_steps=()
+  while IFS= read -r line; do
+    [ -z "$line" ] || quick_steps+=("$line")
+  done <<< "$raw_quick"
+  # As in the hosted check: a page that this change brings is not installed on this host yet.
+  export CONTENT_CHECK_HOST=/dev/null/none
+  steps_parallel 4 "${quick_steps[@]}"
+  quick_record "$quick_tree_before"
+  if changed=$(changed_paths); then
+    if grep -qE '\.rs$|(^|/)Cargo\.(toml|lock)$|^(ci|tests)/test_[^/]*\.py$' <<< "$changed"; then
+      echo "quick: next, once before the push: ap check . -- ./check touched"
+    fi
+    if grep -qx 'ontology/work.schema.json' <<< "$changed"; then
+      echo "quick: the pull request is opened with the table of ontology/try in its text (a rerun reads the old text); try it:" \
+        "PR_BODY=\"\$(cat <file>)\" python3 -I -B ci/check-ontology-pr.py --pr-body-env PR_BODY"
+    fi
+  else
+    rc=$?
+    if [ "$rc" -ne 2 ]; then exit "$rc"; fi
+  fi
+  say_skips
+  echo "check: ok (quick)"
+  exit 0
+fi
+
 if [ "$mode" = shell ]; then
   if [ "$jobs" -gt 1 ]; then
     shell_steps_parallel
@@ -739,6 +827,39 @@ if [ "$mode" = engine ]; then
   engine_steps
   say_skips
   echo "check: ok (engine)"
+  exit 0
+fi
+
+# What the diff itself changes (specs/ap/check.md R55): one compile error ends it before any test runs.
+if [ "$mode" = touched ]; then
+  changed=$(changed_paths)
+  export CARGO_BUILD_WARNINGS=deny
+  if grep -qE '^engine/.*(\.rs|Cargo\.(toml|lock))$' <<< "$changed"; then
+    (cd engine && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/engine-tree/build" cargo clippy --workspace --all-targets --locked)
+  fi
+  if grep -qE '^(crates/.*\.rs|(crates/.*)?Cargo\.(toml|lock))$' <<< "$changed"; then
+    ONT_BIN=$(bash ci/engine.sh)
+    export ONT_BIN
+    cargo clippy --workspace --all-targets --locked
+    # Two quick suites that hold lists of the sources, then each changed test file and that of a changed source file.
+    names=$({ printf 'roles\nscope\n'; sed -nE 's#^crates/ap/(tests|src)/([a-z0-9_]+)\.rs$#\2#p' <<< "$changed"; } | LC_ALL=C sort -u)
+    test_args=()
+    for name in $names; do [ ! -f "crates/ap/tests/$name.rs" ] || test_args+=(--test "$name"); done
+    # The review tests need a private root, as below.
+    AP_S03_TEST_ROOT=$(mktemp -d "$PWD/.ap-rust-test.XXXXXXXX")
+    export AP_S03_TEST_ROOT
+    trap 'rm -rf -- "$skips_dir"; rmdir -- "$AP_S03_TEST_ROOT"' EXIT
+    cargo test --locked -p ap --no-fail-fast "${test_args[@]}"
+  fi
+  while IFS= read -r file; do
+    name=${file##*/}
+    case " $after_build ${TESTS_EXCLUDE[*]} " in
+      *" $name "* | *" $file "*) echo "touched: left to the hosted check: $file"; continue ;;
+    esac
+    python3 -I -B -m unittest discover -s "${file%/*}" -p "$name" < /dev/null
+  done < <(grep -E '^(ci|tests)/test_[^/]*\.py$' <<< "$changed" || true)
+  say_skips
+  echo "check: ok (touched)"
   exit 0
 fi
 

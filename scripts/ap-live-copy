@@ -75,6 +75,7 @@ CRED_NAMES = frozenset({".env", ".netrc", ".npmrc", ".pypirc", "rclone.conf", "i
 CRED_RE = re.compile(r"(^|[._-])(credentials?|secrets?|service[-_]account)([._-].*)?\.(json|ya?ml|toml|ini|conf|txt)$")
 SCRATCH_SKIP_DIRS = frozenset({"wt", "target", "node_modules", ".git", "dist", "build", ".next", "fixtures", "tests", "__pycache__"})
 STUDENT_JSON_RE = re.compile(r'"(?:studentName|student_name)"\s*:\s*("[^"\r\n]{2,128}")')
+STUDENT_JSON_TYPE_WORDS = frozenset({"string", "number", "integer", "boolean", "object", "array", "null", "undefined", "any", "unknown"})
 PLACEHOLDER_TERMS = frozenset({"test", "student", "example", "demo", "sample", "unknown", "none", "null"})
 BLOB_MAX_BYTES = 4 * 1024 * 1024
 RESTORE_TXT = """Live copy archive - restore instructions
@@ -305,7 +306,7 @@ def load_student_terms(academy_db: Path, work_dir: Path, roster_dir: Path = Path
                     for m in STUDENT_JSON_RE.findall(txt):
                         try: s = json.loads(m).strip()
                         except ValueError: continue
-                        if len(s) >= 2 and not re.fullmatch(r"[0-9]{1,5}", s): terms.add(s)
+                        if len(s) >= 2 and not re.fullmatch(r"[0-9]{1,5}", s) and s.lower() not in STUDENT_JSON_TYPE_WORDS: terms.add(s)
     try: rst = os.lstat(roster_dir)
     except FileNotFoundError: rst = None
     except OSError: fail("student_terms_failed", 3)

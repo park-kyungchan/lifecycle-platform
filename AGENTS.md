@@ -4,8 +4,10 @@ Start at `map.json` (components, entries, specs, tests) and `README.md`. This re
 
 ## The check
 
-Run through `ap check <worktree>` before pushing (`specs/ap/check.md`); it routes `./check` (or any Cargo command after `--`) to the PC check host through a bounded FIFO slot queue (default `max_slots=3`, `cargo_jobs=6`) when configured and admitted, waits for a busy PC within a bound, then uses the cloud host, and else ends 75 `not run`: no command falls back to this host (`--here` runs one here, on `/var/lib/agent-platform/build.lock` and giving way to a delivery; never run bare `./check` when `ap check` is available, and never wrap `ap check` or `./check` in `flock`):
+Run through `ap check <worktree>` before pushing (`specs/ap/check.md`); it routes `./check` (or any Cargo command after `--`) to the PC check host through a bounded FIFO slot queue (default `max_slots=3`, `cargo_jobs=6`) when configured and admitted, waits for a busy PC within a bound, then uses the cloud host, and else ends 75 `not run`: no command falls back to this host (`--here` runs one here, on `/var/lib/agent-platform/build.lock` and giving way to a delivery; never run bare `./check` when `ap check` is available, but for `./check quick`, and never wrap `ap check` or `./check` in `flock`):
 
+- `./check quick`, before every push and on this host too (about 15 seconds, no cargo): wraps the specifications, runs the static checks and the list tests, and notes the green tree, for which the push hook asks (`specs/ap/check.md` R54).
+- `ap check <worktree> -- ./check touched`, once before the push when Rust or a test changed: clippy, then the test files the diff changes (R55).
 - `ap check <worktree> --timeout 2700`: full suite (`check: ok`); CI `rust` requires `python`, `lint`, `test`, `engine`.
 - `ap check <worktree> -- ./check content`: Python and shell steps, no Rust build (`check: ok (content)`); enough for `content/` or doc edits.
 - `ap check <worktree> -- ./check python`: Python checks and `ci/test_*.py` tests (CI job `python`).

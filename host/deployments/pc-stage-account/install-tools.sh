@@ -52,7 +52,7 @@ esac
 # readable when this was written, so the URL stays empty.
 AGY_INSTALLER=
 
-PINS_DEFAULT='bun 1.4.3 7ce7d6b654eddeec20afddf2396317fba6dc19ab52788a27e894e1806bf8f24b
+PINS_DEFAULT='bun 1.4.5 f05d28a3862f4b84395c7fa32480b835dd47482e80b7e7a49a115227f0c06083
 gh 2.102.0 7469124f706944133d6a169691dd1c6c3511b12e85878d255e044e2948df4c9b'
 
 bindir=$HOME/.local/bin

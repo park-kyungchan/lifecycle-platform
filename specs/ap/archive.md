@@ -126,5 +126,7 @@ Purpose: the disk of this host keeps room because the records nobody reads any m
   `DOMAIN_RE` and the other exclusions still hold for both, and a directory named `real` is taken at no depth (nor does `archive-cold` of R5 select a directory that holds one).
   An archive that is not there counts as `unread` (exit 4).
   Pupils' names for the filter are read from the Academy's directories of the archive as from those of `work/`.
+  A JSON value matched by `STUDENT_JSON_RE` that equals one of the type words (`string`, `number`, `integer`, `boolean`, `object`, `array`, `null`, `undefined`, `any`, `unknown`), compared whole in lower case, is not added as a pupil's name;
+  roster files and every other source of names are unchanged.
   A bundle of unpushed commits passes no filter for names, so it is made for `lifecycle-platform`, `lifecycle-corpus` and `kcpalantir-dashboard` only; those of `studio`, whose `data` is `pupils`, go with its whole `.git` into the private copy (set `studio-commits`, R66).
   Tests: `ci/test_programs.py`, `ci/test_live_copy.py`.

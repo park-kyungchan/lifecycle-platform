@@ -227,4 +227,12 @@ if (( fmt_unchecked > 0 )); then
   printf 'format_not_checked: %s staged .rs files (generated, not parsed, or rustfmt did not run); the hosted check decides\n' "$fmt_unchecked" >&2
 fi
 
+# 6. A repair, after every check above and only of a commit that passed them: long lines of a changed specification are
+# wrapped as its repository's own check wants them. The program is the installed copy of ci/check-spec-trace.py beside
+# this file, never one of the worktree; without it, or when it fails, the commit goes on as it is.
+wrap=${BASH_SOURCE[0]%/*}/check-spec-trace.py
+if (( refused == 0 )) && [[ -f "$wrap" ]]; then
+  python3 -I -B "$wrap" --wrap-staged >&2 2>/dev/null || true
+fi
+
 exit "$refused"

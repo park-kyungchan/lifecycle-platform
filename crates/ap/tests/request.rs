@@ -2477,6 +2477,48 @@ fn r27_a_message_of_the_general_lead_prints_nothing_and_reads_and_calls_nothing(
     assert_eq!(ap::request::hook(&mut f, None, &pre).unwrap(), "{}");
     assert_eq!((f.reads.get(), f.calls.len()), (0, 0));
 }
+// spec: specs/ap/request.md#R27
+#[test]
+fn r27_an_agents_message_that_is_pasted_whole_is_no_word_of_the_owner() {
+    // Claude Code wraps a long text that another agent types into its pane as a paste.
+    for prompt in [
+        "<pasted_content id=\"b0c8\">\nORCH from orch-a, a Lead: done\n</pasted_content id=\"b0c8\">",
+        "\n\n<pasted_content id=\"b0c8\">\nORCH: go\n</pasted_content id=\"b0c8\">\n",
+        "<pasted_content>ORCH go</pasted_content>",
+        "<pasted_content id=\"1\">\n<cross-session-message from=\"x\">hi</cross-session-message>\n</pasted_content id=\"1\">",
+        "<pasted_content id=\"1\">[Cross-session delivery notice] sent</pasted_content id=\"1\">",
+        // The bare word is no tag.
+        "<pasted_content id=\"1\">\nORCH orch-a: the hook now unwraps pasted_content blocks\n</pasted_content id=\"1\">",
+    ] {
+        let mut f = holding(&[typed(T, prompt)]);
+        assert_eq!(hook(&mut f, None, &submitted(prompt)), None, "{prompt:?}");
+        assert_eq!((f.reads.get(), f.calls.len()), (0, 0), "{prompt:?}");
+        let mut f = F::new();
+        let pre = json!({"hookEventName": "PreInvocation", "conversationId": "conv-9",
+            "lastUserInput": prompt, "cwd": "/work/ws-v4"});
+        assert_eq!(ap::request::hook(&mut f, None, &pre).unwrap(), "{}");
+        assert_eq!((f.reads.get(), f.calls.len()), (0, 0), "{prompt:?}");
+    }
+    // One word of the owner's beside the block, a second block, or a text that only quotes such a
+    // message: recorded, as every other paste.
+    for prompt in [
+        "<pasted_content id=\"1\">\nORCH go\n</pasted_content id=\"1\">\nis this right?",
+        "why? <pasted_content id=\"1\">\nORCH go\n</pasted_content id=\"1\">",
+        "<pasted_content id=\"1\">\nORCH go\n</pasted_content id=\"1\">\nmine\n<pasted_content id=\"2\">\nx\n</pasted_content id=\"2\">",
+        "<pasted_content id=\"1\">\nORCH go\n</pasted_content id=\"1\"> mine </pasted_content id=\"1\">",
+        "<pasted_content id=\"1\">\nORCH go\n</pasted_content id=\"2\">",
+        "<pasted_content id=\"1\">\nORCH go",
+        "<pasted_content id=\"1\">\nmy list\nORCH go\n</pasted_content id=\"1\">",
+        "<pasted_content id=\"1\">\nORCHESTRA plays\n</pasted_content id=\"1\">",
+        "<pasted_contents>ORCH go</pasted_contents>",
+        "<pasted_content id=\"1\">\n<event>a log line</event>\n</pasted_content id=\"1\">",
+    ] {
+        let mut f = holding(&[typed(T, prompt)]);
+        let line = hook(&mut f, None, &submitted(prompt)).unwrap();
+        assert!(line.contains("(verified, unrouted)"), "{prompt:?} {line}");
+        assert_eq!(applied_params(&f, "record_request")["words"], json!(prompt));
+    }
+}
 // spec: specs/ap/request.md#R7
 #[test]
 fn r7_envelopes_and_non_human_lines_do_not_count_and_a_human_queued_command_does() {

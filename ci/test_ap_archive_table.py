@@ -13,7 +13,6 @@ import json
 import os
 import shutil
 import sys
-import tempfile
 import unittest
 from unittest import mock
 
@@ -435,7 +434,7 @@ def _setup_case(e, ap, reason, cls, moment):
 
 
 def _run_case(reason, cls, moment, expect, note):
-    td = tempfile.TemporaryDirectory(prefix="ap-table-")
+    td = keeps._safe_tempdir("ap-table-")
     try:
         e = ArchiveEnv(td.name)
         ap = keeps._load_ap_archive()
@@ -629,7 +628,7 @@ class PruneTableTest(unittest.TestCase):
         self.assertEqual(set(ap.CLASSES) - set(upload_only), set(CLASSES))
         for cls in upload_only:
             with self.subTest(cls=cls):
-                td = tempfile.TemporaryDirectory(prefix="ap-table-uo-")
+                td = keeps._safe_tempdir("ap-table-uo-")
                 try:
                     e = ArchiveEnv(td.name)
                     rid = f"{cls}-older-7d-20261211T140000Z-00000000"
