@@ -324,6 +324,15 @@ exit 1
         self.assertEqual(rises[0]["ends"], "ap-shelf, 7 days")
         self.assertIn("removed too little", rises[0]["why"])
 
+    # spec: specs/ap/census.md#R2
+    def test_the_checkout_of_a_programs_repository_is_owned_and_no_other(self):
+        self.write_programs([{"name": "host", "directory": "/root/workspace/work/host", "also": [], "intent": "host",
+                              "repositories": ["lifecycle-platform", "lp-new"], "data": "none", "copy": "open", "places": []}])
+        self.assertEqual(self.run_it("pass").returncode, 0)
+        for name in ("lp-new", "lp-stray"): (self.root / "root/workspace/platforms" / name).mkdir()
+        self.assertEqual(self.run_it("pass").returncode, 0)
+        self.assertEqual([x["path"] for x in self.read_census()["rows"] if x["kind"] == "new"], ["/root/workspace/platforms/lp-stray"])
+
     def write_private(self, trees):
         (self.root / PROGRAMS_REL).with_name("private-copy.json").write_text(json.dumps(
             {"copy": {"a": {"trees": trees, "databases": ["postgres:box/usr/base"]}}, "left_out": {}}), encoding="utf-8")
@@ -663,7 +672,8 @@ exit 1
         self.assertEqual(others, {
             "studio": {"/var/lib/studio": "live"},
             "academy": {"/var/lib/ontology-platform/academy": "owner", "/var/lib/gang-a": "owner", "/var/lib/academy-read": "owner",
-                        "/var/lib/academy-gated-writes": "owner", "/root/workspace/private/academy-records": "owner"},
+                        "/var/lib/academy-gated-writes": "owner", "/root/workspace/private/academy-records": "owner",
+                        "/root/workspace/private/lms-page-source": "owner", "/root/workspace/private/textbook-structure": "owner"},
             "phone": {"/var/lib/phoneagent": "owner", "/var/lib/phoneworker": "owner", "/var/lib/line-gateway": "owner"},
             "learning": {"/var/lib/learn-backend-arch": "owner", "/var/lib/learn-tutor": "owner"}})
 

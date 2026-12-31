@@ -83,12 +83,12 @@ def load_programs(path, copy_path):
         priv.append("/".join(p.split("/")[:4]) if below(p, "/var/lib") else p)
     for p in table:
         name = p["name"]
-        homes = [os.path.normpath(p["directory"]), *(os.path.normpath(x) for x in p.get("also", ()))]
+        homes = [os.path.normpath(p["directory"]), *(os.path.normpath(x) for x in p.get("also", ())), *("/root/workspace/platforms/" + r for r in p.get("repositories", ()))]
         for pl in validate_places(p.get("places", [])):
             if pl["at"] in places: raise ValueError("a place stands in two rows")
             places[pl["at"]] = (pl, name); homes.append(pl["at"])
         claims += [(h, name) for h in homes]
-        if p.get("data") in ("pupils", "owner"): priv += homes + ["/root/workspace/platforms/" + r for r in p.get("repositories", ())]; names.append(name)
+        if p.get("data") in ("pupils", "owner"): priv += homes; names.append(name)
     priv = Private(sorted(set(priv), key=len)); priv.names = tuple(names)
     return claims, places, priv
 

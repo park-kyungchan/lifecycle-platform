@@ -289,7 +289,7 @@ def without_copy():
     said = subprocess.run(["journalctl", "-q", "--no-pager", "-o", "cat", "-u", "ap-private-copy.service", "--since", "-26h"],
                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True).stdout
     run = re.split(r"^Starting ap-private-copy\.service", said, flags=re.M)[-1]
-    told = re.findall(r"^private-copy: (?:gap \d+ uncovered: (.+)|.*)$", run, re.M)  # an empty one is a failure
+    told = re.findall(r"^private-copy: (?!in no copy, \d+ named: )(?:gap \d+ uncovered: (.+)|.*)$", run, re.M)  # an empty one is a failure
     for g in (g for gaps in told if gaps for g in gaps.split(", ")):
         yield {"kind": "no_copy", "path": g, "why": "in no nightly copy"}
     if not (all(told) if told else re.search(r"^Finished ap-private-copy\.service", run, re.M)):

@@ -7,7 +7,9 @@
     {"at":"/var/lib/gang-a","ends":"owner"},
     {"at":"/var/lib/academy-read","ends":"owner"},
     {"at":"/var/lib/academy-gated-writes","ends":"owner"},
-    {"at":"/root/workspace/private/academy-records","ends":"owner"}
+    {"at":"/root/workspace/private/academy-records","ends":"owner"},
+    {"at":"/root/workspace/private/lms-page-source","ends":"owner"},
+    {"at":"/root/workspace/private/textbook-structure","ends":"owner"}
   ]},
   {"name":"phone","directory":"/root/workspace/work/phone","also":["/root/workspace/work/phone-backend-arch"],"intent":"phone-backend-arch-v2","repositories":["phone-harness-workspace"],"data":"owner","copy":"private","places":[
     {"at":"/var/lib/phoneagent","ends":"owner"},

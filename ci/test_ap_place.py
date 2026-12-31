@@ -394,6 +394,17 @@ class Place(unittest.TestCase):
                 found = json.loads(self.run_it("--json").stdout)
                 self.assertEqual((found["unread"], [r["path"] for r in found["rows"] if r["why"] == "in no nightly copy"]), (["copies"], gaps))
 
+    # spec: specs/ap/place.md#R6
+    def test_what_the_nightly_copy_leaves_out_by_name_is_neither_a_gap_nor_a_failure(self):
+        named = "private-copy: in no copy, 2 named: /by/name (below real/), 1 files directly in /work"
+        gap = "private-copy: gap 1 uncovered: /a/gap"
+        for lines, unread, gaps in (((EQUAL, named, FINISHED), [], []), ((gap, EQUAL, named), [], ["/a/gap"]), ((EQUAL, named), ["copies"], []),
+                                    (("private-copy: small: send_failed", EQUAL, named), ["copies"], [])):
+            with self.subTest(lines):
+                self.nightly(START, *lines)
+                found = json.loads(self.run_it("--json").stdout)
+                self.assertEqual((found["unread"], [r["path"] for r in found["rows"] if r["why"] == "in no nightly copy"]), (unread, gaps))
+
     # spec: specs/ap/place.md#R7
     def test_the_units(self):
         svc, tmr = ((REPO / "deploy" / f"ap-place.{x}").read_text().splitlines() for x in ("service", "timer"))

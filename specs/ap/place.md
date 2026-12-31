@@ -31,7 +31,9 @@ It moves nothing, ends no process, deletes no branch, fetches nothing and never 
   After a failure the pass removes nothing more and exits `1`; later passes leave that worktree at that head to a person, also when another reason kept it in between (`refused` in its row), and go on with the others.
 - R6: The list, `/var/lib/agent-platform/place/list.json`: `at`, `removes_from`, `unread` (sources that could not be read) and `rows`, each with `kind`, `path` and `why`, those of worktrees also with `repository`, `branch` and `head`.
   Kinds: `half` (a worktree that has not landed or holds files in no commit, and a main checkout or clone with such files, ignored ones not counted);
-  `no_copy` (a repository with branches whose tip no remote-tracking ref holds, or with stashes, and each gap that the last nightly `ap-private-copy` named; `copies` is in `unread` unless that run ended well or failed for its gaps alone);
+  `no_copy` (a repository with branches whose tip no remote-tracking ref holds, or with stashes, and each gap that the last nightly `ap-private-copy` named;
+  `copies` is in `unread` unless that run ended well or failed for its gaps alone;
+  its line `in no copy, <n> named`, what it leaves out on purpose, is neither);
   `foreign` (a name directly in `work/` other than `AGENTS.md` and `lead` that no program of `host/programs.json` of the same checkout has as `directory` or in `also`, and a worktree outside `work/`);
   `empty`; `landed` (`why` is empty when it may go, `gone` when it went, else what keeps it).
   No row names a file. Without `pass` the program prints the list, or with `--json` its object, and writes nothing, no object into a repository either.
