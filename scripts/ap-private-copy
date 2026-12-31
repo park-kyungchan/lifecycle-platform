@@ -523,7 +523,8 @@ def main(argv: list[str] | None = None) -> int:
         if opts.recipient is None:
             opts.recipient = _load_recipient(os.environ.get("AP_BACKUP_CONFIG", DEFAULT_BACKUP_CONFIG))
     except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); return 2
-    chosen = opts.sets or list(copy_sets)
+    # What holds a directory named real runs last: it is large, and a night cut short shall not cost the other sets
+    chosen = opts.sets or sorted(copy_sets, key=lambda n: any(_at_or_below(t, real) for t in copy_sets[n][0]))
     if unknown := [s for s in chosen if s not in copy_sets]:
         print(f"private-copy: unknown_set ({','.join(unknown)})", file=sys.stderr); return 2
     try: lock_fd = _acquire_lock(opts.lock_file)

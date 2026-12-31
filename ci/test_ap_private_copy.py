@@ -382,9 +382,10 @@ class PrivateCopyTest(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True); path.write_text(path.name, encoding="utf-8")
         sets = {"tasks": {"trees": [str(task), str(other)], "databases": []}, "rows": {"trees": [str(real)], "databases": []},
                 "rows-big": {"trees": [str(real / "big")], "databases": []}}
-        self.write_cfg(copy_sets=sets, real={str(real): word})
-        res = self.run_copy(extra_args=("--set", "tasks", "--set", "rows", "--set", "rows-big"))
+        self.write_cfg(copy_sets={k: sets[k] for k in ("rows", "tasks", "rows-big")}, real={str(real): word})
+        res = self.run_copy()
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)  # the gaps of the fixture; no set failed
+        self.assertEqual([line.split(":")[0] for line in res.stdout.splitlines() if ": sent " in line], ["tasks", "rows", "rows-big"])  # real last
         took = {f.name.split("-2")[0]: {"/" + n for n in self.decrypt_members(f)} for f in (self.remote / "fake" / "vps-private-copy-enc").iterdir()}
         self.assertEqual(took, {"tasks": {str(task / "a.md"), str(other / "a.md")}, "rows": {str(real / "rows.json"), str(real / "w" / "real" / "deep.json")},
                                 "rows-big": {str(real / "big" / "b.json")}})
