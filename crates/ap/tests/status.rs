@@ -5720,6 +5720,72 @@ fn r63_without_a_table_an_open_intent_names_the_directory_and_a_broken_one_is_sa
     }
 }
 
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_git_is_asked_while_the_store_has_not_answered() {
+    // The invented store answers no list of the first five until Git was started. A brief that asks Git only after
+    // the store would wait for ever; the bound only ends such a run, and then the store says that it came to it.
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("ap-brief-order-{}-{n}", std::process::id()));
+    let home = dir.join("work/loom");
+    std::fs::create_dir_all(home.join("wt/tree")).unwrap();
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let ont = r#"#!/bin/sh
+read -r asked || :
+case "$asked" in
+*'"request"'*) ;;
+*)
+    i=0
+    while [ ! -e "$ORDER/git" ]; do
+        i=$((i + 1))
+        if [ "$i" -gt 200 ]; then
+            : > "$ORDER/late"
+            break
+        fi
+        /bin/sleep 0.1
+    done
+    ;;
+esac
+echo '{"status":"ok","now":1,"schema":{"work":{"version":"1"}},"result":{"basis":{"qualified":true},"objects":[],"continuation":null}}'
+"#;
+    let git = "#!/bin/sh\n: > \"$ORDER/git\"\n";
+    for (name, script) in [("ont", ont), ("git", git)] {
+        let path = dir.join("bin").join(name);
+        std::fs::write(&path, script).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&path, mode).unwrap();
+    }
+    let table = json!([{"name": "loom", "directory": home, "also": [], "intent": "loom-goal",
+        "repositories": [], "data": "none"}]);
+    std::fs::write(dir.join("programs.json"), table.to_string()).unwrap();
+    let mut seen = vec![];
+    for place in [dir.join("work"), home] {
+        let _ = std::fs::remove_file(dir.join("git"));
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ap"))
+            .args(["status", "--brief", "--directory"])
+            .arg(&place)
+            .arg("--store")
+            .arg(&dir)
+            .env("PATH", dir.join("bin"))
+            .env("ORDER", &dir)
+            .env("AP_WORKSPACE_ROOT", &dir)
+            .env("AP_PROGRAMS_FILE", dir.join("programs.json"))
+            .env("AP_POLICY_FILE", dir.join("no-policy.json"))
+            .env("AP_CALLS_LOG", "")
+            .env_remove("AP_STORE_URL")
+            .output()
+            .unwrap();
+        seen.push((place, out, dir.join("late").exists()));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    for (place, out, late) in seen {
+        assert!(out.status.success(), "{place:?} {out:?}");
+        assert!(!late, "{place:?}: Git was asked only after the store");
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert!(said.contains("\nhalf done: nothing seen\n"), "{said}");
+    }
+}
+
 // spec: specs/ap/status.md#R64
 #[test]
 fn r64_whatever_the_store_holds_the_brief_is_short_and_no_hold_is_silent() {
@@ -5783,6 +5849,9 @@ fn r64_whatever_the_store_holds_the_brief_is_short_and_no_hold_is_silent() {
         }
         let older = "must not: 24 older holds, read each before you act: member holds of ap status --all (long: into a file)";
         assert!(lines.contains(&older.to_owned()), "{lines:#?}");
+        // At the desk the number of his open questions is whole, though the call beside it may be cut.
+        let asked = starting(&lines, "questions that wait for the owner: 30 (");
+        assert!(!place.is_empty() || asked.len() == 1, "{lines:#?}");
         for kept in [
             "waits for approval (30): a-00 of 4be19c2, ",
             "half done:",
