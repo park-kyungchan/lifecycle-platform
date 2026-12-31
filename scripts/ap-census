@@ -24,6 +24,10 @@ def _prefixed(p): return os.path.join(os.path.abspath(os.environ["AP_SHELF_ROOT"
 
 def below(path, top): return top == "/" or path == top or path.startswith(top + "/")
 def printable(path): return path.encode("unicode_escape").decode("ascii")  # one line of ASCII, and no two names become one
+def plain(shown): return shown.encode("ascii").decode("unicode_escape")
+def as_written(shown):
+    try: return isinstance(shown, str) and printable(plain(shown)) == shown
+    except ValueError: return False
 def clean_path(path, priv):
     """A path as it may be written: cut at what is private, and before a name such as -root-workspace-work-x, which spells a working directory."""
     path = next((r for r in priv if below(path, r)), path)
@@ -34,6 +38,7 @@ def clean_path(path, priv):
 class Private(list):
     """The private paths, outermost first, and in `names` the private programs, whose finished work lies in the archive as <name>-<outcome>."""
     names = ()
+ROW = ("kind", "path", "program", "ends", "files", "rise", "mb", "since", "why")
 def ts_fmt(ts, fmt): return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime(fmt)
 def row(kind, path, prog, ends, files, rise, mb, since, why):
     return {"kind": kind, "path": path, "program": prog, "ends": ends, "files": files, "rise": rise, "mb": mb, "since": since, "why": why}
@@ -149,7 +154,8 @@ def walk_stock(now, live_set, log_places, watch, priv, unread, parents=FIXED_PAR
     while stack:
         fr = stack[-1]
         try: entry = next(fr[2])
-        except StopIteration:
+        except (StopIteration, OSError) as end:
+            if isinstance(end, OSError): unread.append(clean_path(fr[1], priv))
             fr[2].close(); stack.pop()
             _, log, _, o0, o7, sz, sub, inside, wanted = fr
             if log in log_places: log_stats[log] = (o0, sz); continue
@@ -159,13 +165,18 @@ def walk_stock(now, live_set, log_places, watch, priv, unread, parents=FIXED_PAR
                 watched[shown] = tuple(a + b for a, b in zip(watched.get(shown, (0, 0, 0)), (o0, o0 - o7, sz)))
                 if first or wanted: shared.add(shown)
             rise = o0 - o7
-            fold = log not in parents and sum(new for new, _ in sub) >= DATED  # one new folder a day: the folder above is the stock
-            emit = [r for new, rows in sub for r in rows if not (new and fold)]
-            rest = rise - sum(r[2] for r in emit)
-            if log in priv_set: emit = [(log, o0, rise, sz)] if (emit or rise >= MIN_RISE) else []
-            elif rest >= MIN_RISE: emit.append((log, o0, rest, sz))
+            fold = log not in parents and sum(new for new, _, _ in sub) >= DATED  # one new folder a day: the folder above is the stock
+            groups = {}
+            for _, rows, _ in sub:
+                for r in rows:
+                    if r[0] == "group": groups[r[1]] = tuple(a + b for a, b in zip(groups.get(r[1], (0, 0, 0)), r[2:]))
+            sub = [(new, [r for r in rows if r[0] != "group"], cov) for new, rows, cov in sub] + [(False, [(g, *v)], v[1]) for g, v in groups.items() if v[1] >= MIN_RISE]
+            emit = [r for new, rows, _ in sub for r in rows if not (new and fold)]
+            covered = sum(cov for new, _, cov in sub if not (new and fold))
+            if inside: emit, covered = ([("group", plain(shown), o0, rise, sz)], 0) if first and stack[-1][1] == ARCHIVE else ([(log, o0, rise, sz)], rise) if first and rise >= MIN_RISE else ([], 0)
+            elif rise - covered >= MIN_RISE: emit.append((log, o0, rise if wanted else rise - covered, sz)); covered = rise
             if stack:
-                par = stack[-1]; par[3] += o0; par[4] += o7; par[5] += sz; par[6].append((o0 > 0 == o7, emit))
+                par = stack[-1]; par[3] += o0; par[4] += o7; par[5] += sz; par[6].append((o0 > 0 == o7, emit, covered))
             else: risers = emit
             continue
         if entry.name in (".git", "node_modules"): continue
@@ -177,7 +188,7 @@ def walk_stock(now, live_set, log_places, watch, priv, unread, parents=FIXED_PAR
         if st.st_dev != root_dev or stat.S_ISLNK(st.st_mode): continue
         if stat.S_ISDIR(st.st_mode):
             spelt, own = entry.name.startswith("-"), fr[1] == ARCHIVE and any(entry.name == n or entry.name.startswith(n + "-") for n in priv.names)
-            if spelt and not fr[7]: fr[8] = True  # written as the directory above it, whose sum counts
+            if spelt and not fr[7] and clog not in log_places: fr[8] = True  # written as the directory above it, whose sum counts
             try: stack.append([entry.path, clog, os.scandir(entry.path), 0, 0, 0, [], fr[7] or own or spelt or clog in priv_set, False])
             except FileNotFoundError: continue
             except OSError: unread.append(clean_path(clog, priv))
@@ -191,18 +202,27 @@ def walk_stock(now, live_set, log_places, watch, priv, unread, parents=FIXED_PAR
 def load_old(path):
     try: data = read_json(path)
     except FileNotFoundError: return "absent", {}
-    except (OSError, ValueError): return "corrupt", {}
+    except (OSError, ValueError, RecursionError): return "corrupt", {}
     ok = (isinstance(data, dict) and isinstance(data.get("at"), str) and isinstance(data.get("unread"), list)
           and isinstance(data.get("first_day"), list) and isinstance(data.get("rows"), list)
-          and all(isinstance(x, str) for x in data["unread"] + data["first_day"])
-          and all(isinstance(r, dict) and isinstance(r.get("kind"), str) and "path" in r for r in data["rows"])
-          and ("peaks" not in data or (isinstance(data["peaks"], dict) and all(isinstance(k, str) and isinstance(v, (int, float)) for k, v in data["peaks"].items()))))
+          and all(isinstance(x, str) for x in data["unread"]) and all(as_written(x) for x in data["first_day"])
+          and all(isinstance(r, dict) and isinstance(r.get("kind"), str) and as_written(r.get("path")) and isinstance(r.get("since"), str)
+                  and set(r) == set(ROW) and (r["kind"] != "rises" or type(r["files"]) is int) for r in data["rows"])
+          and ("peaks" not in data or (isinstance(data["peaks"], dict) and all(as_written(k) and type(v) is int for k, v in data["peaks"].items()))))
     return ("ok", data) if ok else ("corrupt", {})
 
 
 def survey(old_kind, before, now, unread):
     today = ts_fmt(now, "%Y-%m-%d")
     claims, places, priv = load_programs(_prefixed(REPO + "/host/programs.json"), _prefixed(REPO + "/host/private-copy.json"))
+    if old_kind == "ok":  # what became private since is cut in what was written before, too
+        def recut(q): return clean_path(plain(q), priv)
+        rows, peaks = {}, {}
+        for r in before["rows"]:
+            r = r if r["kind"] == "first_day" else {**r, "path": recut(r["path"])}
+            k = (r["kind"], r["path"]); rows[k] = {**r, "since": min(r["since"], rows[k]["since"])} if k in rows else r
+        for q, n in before.get("peaks", {}).items(): peaks[recut(q)] = max(n, peaks.get(recut(q), 0))
+        before = {**before, "rows": list(rows.values()), "peaks": peaks, "first_day": sorted({recut(q) for q in before["first_day"]})}
     units = deploy_units(_prefixed(REPO + "/deploy"), unread, priv)
     parents = listed_parents(unread, priv)
     unowned = collect_unowned(parents, claims, units, unread, priv)
@@ -217,26 +237,25 @@ def survey(old_kind, before, now, unread):
     first_day = unowned if old_kind == "absent" else [p for p in unowned if p in set(before.get("first_day", []))] if old_kind == "ok" else []
     if old_kind != "absent":
         fd_set = set(first_day)
-        rows += [row("new", p, *match_owner(p, claims, places), None, None, None, prev_new.get(p, today), "not owned by a program, deploy/ or dpkg")
+        rows += [row("new", p, *match_owner(plain(p), claims, places), None, None, None, prev_new.get(p, today), "not owned by a program, deploy/ or dpkg")
                  for p in unowned if p not in fd_set]
     live_set = {at for at, (pl, _) in places.items() if pl["ends"] == "live"}
     log_places = {at: pl for at, (pl, _) in places.items() if pl["ends"] == "log"}
     risers, log_stats, watched, shared = walk_stock(now, live_set, log_places, set(prev_rises), priv, unread, frozenset(parents))
     for at, pl in sorted(log_places.items()):
         old0, size = log_stats.get(at, (0, 0))
-        if size > pl["limit_mb"] * MB:
-            rows.append(row("over_limit", clean_path(at, priv), match_owner(at, claims, places)[0], "log", old0, None, round(size / MB, 2), prev_over.get(at, today), f"log over limit {pl['limit_mb']} MB: {pl['reason']}"))
+        if size > pl["limit_mb"] * MB and not any(r["kind"] == "over_limit" and r["path"] == clean_path(at, priv) for r in rows):
+            rows.append(row("over_limit", clean_path(at, priv), match_owner(at, claims, places)[0], "log", old0, None, round(size / MB, 2), prev_over.get(clean_path(at, priv), today), f"log over limit {pl['limit_mb']} MB: {pl['reason']}"))
     rising = {}
     for path, old0, rise, size in risers:
         cp = clean_path(path, priv)
         rising[cp] = watched[cp] if cp in shared else (old0, rise, size)  # what several directories are written as has one count: their sum
     peaks = {}
     for cp in sorted(set(rising) | set(prev_rises)):
-        if any(below(cp, x) for x in live_set | log_places.keys()): continue
         old0, rise, size = rising[cp] if cp in rising else watched.get(cp, (0, 0, 0))
         peak = max(prev_peaks.get(cp, prev_rises[cp].get("files") or 0) if cp in prev_rises else 0, old0)
         if cp not in rising and old0 <= 0.8 * peak: continue
-        peaks[cp] = peak; prog, ends = match_owner(cp, claims, places)
+        peaks[cp] = peak; prog, ends = match_owner(plain(cp), claims, places)
         why = (f"old files rose by {rise}" + ("" if cp in shared else " beside what is named below it") if cp in rising else f"still high ({old0} of peak {peak} old files)") + (f"; end ({ends}) removed too little" if ends else "")
         rows.append(row("rises", cp, prog, ends, old0, rise, round(size / MB, 2), prev_rises[cp].get("since", today) if cp in prev_rises else today, why))
     if unread and old_kind == "ok":  # a day on which something could not be read takes nothing off: not seen is not gone

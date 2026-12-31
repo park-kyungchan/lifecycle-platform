@@ -432,6 +432,91 @@ exit 1
         self.assertEqual((d["first_day"], (self.state / "census.json.unread").read_text(encoding="utf-8")), ([], "{not valid json"))
         self.assertIn("/opt/later", {x["path"] for x in d["rows"] if x["kind"] == "new"})
 
+    # Found by comparing the program with a small model over random trees; one test for each fault.
+    # spec: specs/ap/census.md#R4
+    # spec: specs/ap/census.md#R7
+    def test_a_directory_above_a_shared_path_counts_only_what_lies_beside_it(self):
+        rises = lambda: {x["path"]: (x["files"], x["rise"]) for x in self.read_census()["rows"] if x["kind"] == "rises"}
+        for case, made, want in (
+                ("one file beside", {"academy-a": 300, "academy-b": 299, "other": 1}, {"/root/workspace/archive/academy": (599, 599)}),
+                ("rises only together", {"academy-a": 200, "academy-b": 200}, {"/root/workspace/archive/academy": (400, 400)}),
+                ("enough beside", {"academy-a": 300, "other": 300}, {"/root/workspace/archive/academy": (300, 300), "/root/workspace/archive/other": (300, 300)})):
+            with self.subTest(case):
+                shutil.rmtree(self.root / "root/workspace/archive", ignore_errors=True); shutil.rmtree(self.state, ignore_errors=True)
+                for name, n in made.items(): make_files(self.root / "root/workspace/archive" / name, n, self.now - 5 * DAY)
+                self.assertEqual(self.run_it("pass").returncode, 0)
+                self.assertEqual(rises(), want)
+        shutil.rmtree(self.root / "root/workspace/archive"); shutil.rmtree(self.state)
+        make_files(self.root / "root/s/x/-a", 300, self.now - 5 * DAY); make_files(self.root / "root/s/x", 200, self.now - 5 * DAY); make_files(self.root / "root/s/y", 100, self.now - 5 * DAY)
+        self.assertEqual(self.run_it("pass").returncode, 0)
+        self.assertEqual(rises(), {"/root/s/x": (500, 500)})
+
+    # spec: specs/ap/census.md#R6
+    # spec: specs/ap/census.md#R7
+    def test_what_becomes_private_is_cut_in_the_earlier_file_too(self):
+        make_files(self.root / "root/workspace/archive/kim-letters", 300, self.now - 5 * DAY)
+        self.assertEqual(self.run_it("pass").returncode, 0)
+        since = next(x["since"] for x in self.read_census()["rows"] if x["kind"] == "rises")
+        rows = json.loads((self.root / PROGRAMS_REL).read_text(encoding="utf-8"))
+        rows.append({"name": "kim", "directory": "/root/workspace/work/kim", "also": [], "intent": "kim", "repositories": [], "data": "pupils", "copy": "private"})
+        self.write_programs(rows)
+        for day in (1, 20):
+            self.assertEqual(self.run_it("pass", now=self.now + day * DAY).returncode, 0)
+            d = self.read_census()
+            self.assertNotIn("kim-letters", json.dumps(d))
+            self.assertEqual({(x["path"], x["files"], x["since"]) for x in d["rows"] if x["kind"] == "rises"}, {("/root/workspace/archive/kim", 300, since)})
+            self.assertEqual([x for x in d["rows"] if x["kind"] == "new"], [])
+            self.assertIn("/root/workspace/archive/kim", d["first_day"])
+
+    # spec: specs/ap/census.md#R7
+    def test_an_earlier_file_with_one_wrong_value_is_kept_and_replaced(self):
+        make_files(self.root / "opt/pile", 300, self.now - 5 * DAY)
+        self.assertEqual(self.run_it("pass").returncode, 0)
+        good = self.read_census()
+        for case, spoil in (("path is a list", lambda d: d["rows"].append({**d["rows"][-1], "path": []})), ("path is null", lambda d: d["rows"][-1].update(path=None)),
+                            ("path is no escape", lambda d: d["rows"][-1].update(path="/opt/\\x1")), ("path is not ASCII", lambda d: d["first_day"].append("/opt/책")),
+                            ("since is a number", lambda d: d["rows"][-1].update(since=5)), ("a member is missing", lambda d: d["rows"][-1].pop("why")), ("a peak is text", lambda d: d["peaks"].update(x="9"))):
+            with self.subTest(case):
+                bad = json.loads(json.dumps(good)); spoil(bad); text = json.dumps(bad)
+                (self.state / "census.json").write_text(text, encoding="utf-8")
+                self.assertEqual(self.run_it("pass").returncode, 1)
+                self.assertEqual((self.state / "census.json.unread").read_text(encoding="utf-8"), text)
+                self.assertEqual(self.run_it("pass").returncode, 0)
+
+    # spec: specs/ap/census.md#R7
+    def test_a_listing_that_breaks_off_is_unread_and_the_walk_goes_on(self):
+        make_files(self.root / "root/s", 3, self.now - 5 * DAY); make_files(self.root / "var/lib/pile", 300, self.now - 5 * DAY)
+        mod, real, shut = load_census(), os.scandir, str(self.root / "root/s")
+
+        class Broken:
+            def __init__(self, it): self.it = it
+            def __enter__(self): return self
+            def __exit__(self, *a): self.it.close()
+            def __iter__(self): return self
+            def __next__(self): raise OSError(5, "Input/output error")
+            def close(self): self.it.close()
+        with mock.patch.dict(os.environ, self.env), mock.patch("os.scandir", side_effect=lambda p: Broken(real(p)) if os.path.normpath(str(p)) == shut else real(p)):
+            self.assertEqual(mod.main(["pass"]), 1)
+        d = self.read_census()
+        self.assertEqual((d["unread"], [x["path"] for x in d["rows"] if x["kind"] == "rises"]), (["/root/s"], ["/var/lib/pile"]))
+
+    # spec: specs/ap/census.md#R5
+    # spec: specs/ap/census.md#R7
+    def test_places_are_matched_by_the_true_path_and_shown_by_the_written_one(self):
+        self.write_programs([
+            {"name": "host", "directory": "/root/workspace/work/host", "also": [], "intent": "host", "repositories": [], "data": "none", "copy": "open",
+             "places": [{"at": "/root/kept/책", "ends": "ap-shelf, 3 days"}, *({"at": f"/root/logs/-{x}", "ends": "log", "reason": "kept", "limit_mb": 0} for x in "xy"),
+                        {"at": "/root/workspace/archive/academy", "ends": "log", "reason": "kept", "limit_mb": 9}]},
+            {"name": "academy", "directory": "/root/workspace/work/academy", "also": [], "intent": "academy", "repositories": [], "data": "pupils", "copy": "private"}])
+        make_files(self.root / "root/kept/책", 300, self.now - 5 * DAY); make_files(self.root / "root/workspace/archive/academy-a", 300, self.now - 5 * DAY)
+        for x in "xy": make_files(self.root / f"root/logs/-{x}", 1, self.now)
+        for day in (0, 2):
+            self.assertEqual(self.run_it("pass", now=self.now + day * DAY).returncode, 0)
+            rows = [x for x in self.read_census()["rows"] if x["kind"] in ("rises", "over_limit")]
+            if not day: since = rows[0]["since"]
+            self.assertEqual(sorted((x["kind"], x["path"], x["ends"], x["since"]) for x in rows), sorted([("over_limit", "/root/logs", "log", since),
+                             ("rises", "/root/kept/\\ucc45", "ap-shelf, 3 days", since), ("rises", "/root/workspace/archive/academy", "log", since)]))
+
     # spec: specs/ap/census.md#R7
     def test_a_name_that_is_not_ascii_rises_like_any_other(self):
         for n in ("한글", "영어"): make_files(self.root / "opt" / n, 350, self.now - 5 * DAY)

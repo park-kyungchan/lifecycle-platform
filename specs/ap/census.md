@@ -32,7 +32,7 @@ It reads only: it deletes, moves, sends and opens nothing, and it names no file 
   A `log` place is excluded from rising counts and is named only as `over_limit` when its size exceeds `limit_mb` (1048576 bytes per MB), with `why` saying so.
   A place with another `ends` is still named when it rises, with `why` stating that this end removed too little.
 - R6: Retention of rising rows.
-  A pass with something in `unread` takes nothing off: every earlier row that it does not find again, and every name of `first_day`, stays as it was.
+  A pass with something in `unread` takes nothing off: every earlier row that it does not find again, and every name of `first_day`, stays as it was, its path cut by the tables of today; paths that are written alike since then become one row with the earliest `since` and the highest count.
   A `rises` row once named stays, even when its rise stops, until its count of old files is at least 20% below the highest count seen for it, or an accepted `log` or `live` place takes it.
 - R7: Output format, privacy, unread entries and corrupt state.
   Each row holds `kind` (`new`, `rises`, `first_day`, or `over_limit`), `path`, `program` (longest matching row, else `null`), `ends` (or `null`), `files`, `rise`, `mb`, `since` (first day named) and `why`.
@@ -41,11 +41,13 @@ It reads only: it deletes, moves, sends and opens nothing, and it names no file 
   its finished work `archive/<program>` and `archive/<program>-*`, written as `archive/<program>`;
   a path that `host/private-copy.json` copies, below `/var/lib` the first directory of it;
   and a name that begins with `-`, as session records spell a working directory, with all below it.
-  Directories that are so written as one path are counted together and once: `files`, `rise`, `mb` and the highest count of its row are the sums over all that lies in them, also when the directory of that path rises itself.
+  Directories that are so written as one path are counted together and once: `files`, `rise`, `mb` and the highest count of its row are the sums over all that lies in them, also when the directory of that path rises itself; here this goes before the `rise` of R4.
+  A directory above them is named only for what lies beside that sum, and `program` and `ends` are found by the true path.
   When either table cannot be read nothing is written.
   Any character outside printable ASCII, and a backslash, is written as its Python escape (`unicode_escape`), so no two names are written as one.
-  A directory that cannot be listed goes to `unread` (after the same cut and escape) without ending the walk; a directory that vanishes during the walk is no fault.
-  `pass` exits `1` when `unread` is non-empty or when an existing `census.json` cannot be read as a valid census file; in the second case the old file is kept as `census.json.unread`, once the new one is ready and not before, and `unread` says so without making a new first day silently.
+  A directory that cannot be listed, or not to its end, goes to `unread` (after the same cut and escape) without ending the walk; a directory that vanishes during the walk is no fault.
+  `pass` exits `1` when `unread` is non-empty or when an existing `census.json` cannot be read as a valid census file (one wrong value is enough);
+  in the second case the old file is kept as `census.json.unread`, once the new one is ready and not before, and `unread` says so without making a new first day silently.
 - R8: Scheduled run.
   `deploy/ap-place.service` runs `scripts/ap-census pass` before `ap-place` as `ExecStartPre=-`, for 900 seconds at most: a pass that fails or hangs does not keep `ap-place` from running, and no stop limit of the unit changes.
   A pass that failed shows in `unread` of its file, or in an `at` that is more than a day old.
