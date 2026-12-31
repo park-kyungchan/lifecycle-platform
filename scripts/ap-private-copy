@@ -389,10 +389,11 @@ def _refused_inside(home: str, live_copy, cutoff: float) -> list[str]:
     return out
 
 
-def _holds_real(root: str) -> bool:
-    """Whether a directory named real below `root` holds a file."""
+def _holds_real(root: str, skip: frozenset[str] | None = None) -> bool:
+    """Whether a directory named real below `root` holds a file. With `skip` the tree is one that _walk copies: every directory
+    is looked at, also below wt/, but what left_out names itself."""
     for d, ds, _ in os.walk(root, followlinks=False):
-        ds[:] = [n for n in ds if n not in GAP_SKIP_DIRS]
+        ds[:] = [n for n in ds if (n not in GAP_SKIP_DIRS if skip is None else os.path.join(d, n) not in skip)]
         if any(n.lower() == "real" and any(fs for _, _, fs in os.walk(os.path.join(d, n))) for n in ds): return True
     return False
 
@@ -464,7 +465,7 @@ def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[s
             if not copied and why is not None:
                 if not why.startswith("made again by "): quiet.append(shown(full))
                 if not (why.startswith("waits for ") and _dir_is_live(full, cutoff)): continue
-            elif own and not loose and _holds_real(full): quiet.append(f"{shown(full)} (below real/)")
+            elif own and not loose and _holds_real(full, frozenset(left_out) if copied else None): quiet.append(f"{shown(full)} (below real/)")
             if copied:
                 for inner, said in left_out.items():
                     if not inner.startswith(full + "/") or said.startswith("made again by ") or not os.path.lexists(inner): continue
@@ -480,6 +481,7 @@ def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[s
                 continue
             if why is not None or loose or _dir_is_live(full, 0.0 if own else cutoff):
                 gaps.append("<academy directory>" if live_copy.DOMAIN_RE.search(entry.name.lower()) else full)
+    quiet.extend(f"{t} (below real/)" for t in trees if not any(r and t.startswith(r + "/") for r in (work, archive)) and _holds_real(t, frozenset(left_out)))
     return gaps
 
 

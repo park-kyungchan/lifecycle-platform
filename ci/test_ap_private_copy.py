@@ -373,6 +373,20 @@ class PrivateCopyTest(unittest.TestCase):
         self.assertEqual((bad.returncode, "programs_invalid" in bad.stderr), (2, True), bad.stderr)
 
     # spec: specs/ap/archive.md#R66
+    def test_a_real_below_a_copied_worktree_or_outside_work_is_named(self) -> None:
+        task, state = self.work / "edu-task", self.root / "state"
+        self.write_cfg(copy_sets={"tasks": {"trees": [str(task), str(state)], "databases": []}}, left_out={str(task / "real"): "not copied: asked"})
+        for path in (task / "a.md", task / "real" / "rows.json", state / "a.md"):
+            path.parent.mkdir(parents=True, exist_ok=True); path.write_text("x", encoding="utf-8")
+        said = lambda: next(line for line in self.run_copy(extra_args=("--set", "tasks")).stdout.splitlines() if line.startswith("private-copy: in no copy"))
+        self.assertIn(str(task / "real"), said())
+        self.assertNotIn("(below real/)", said())
+        for path in (task / "wt" / "x" / "real" / "rows.json", state / "Real" / "rows.json"):
+            path.parent.mkdir(parents=True, exist_ok=True); path.write_text("x", encoding="utf-8")
+        self.assertIn(f"{task} (below real/)", said())
+        self.assertIn(f"{state} (below real/)", said())
+
+    # spec: specs/ap/archive.md#R66
     def test_what_waits_for_a_word_stays_a_gap_while_it_is_worked_on(self) -> None:
         self.write_programs(host="open", academy="private", phone="private")
         self.write_cfg(left_out={str(self.work / "academy"): "waits for the owner: asked", str(self.work / "phone"): "waits for the owner: asked",
