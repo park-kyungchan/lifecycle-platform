@@ -32,7 +32,7 @@ It reads only: it deletes, moves, sends and opens nothing, and it never prints t
   A `log` place is excluded from rising counts and is named only as `over_limit` when its size exceeds `limit_mb` (1048576 bytes per MB), with `why` saying so.
   A place with another `ends` is still named when it rises, with `why` stating that this end removed too little.
 - R6: Retention of rising rows.
-  What could not be read on a day keeps its row as it was.
+  A pass with something in `unread` takes nothing off: every earlier row that it does not find again, and every name of `first_day`, stays as it was.
   A `rises` row once named stays, even when its rise stops, until its count of old files is at least 20% below the highest count seen for it, or an accepted `log` or `live` place takes it.
 - R7: Output format, privacy, unread entries and corrupt state.
   Each row holds `kind` (`new`, `rises`, `first_day`, or `over_limit`), `path`, `program` (longest matching row, else `null`), `ends` (or `null`), `files`, `rise`, `mb`, `since` (first day named) and `why`.

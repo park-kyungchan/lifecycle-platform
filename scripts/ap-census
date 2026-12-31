@@ -214,9 +214,6 @@ def survey(old_kind, before, now, unread):
     prev_rises = {r["path"]: r for r in prev if r["kind"] == "rises"}
     prev_peaks = dict(before.get("peaks", {})) if old_kind == "ok" else {}
     first_day = unowned if old_kind == "absent" else [p for p in unowned if p in set(before.get("first_day", []))] if old_kind == "ok" else []
-    if first_day:
-        fd_since = today if old_kind == "absent" else next((r.get("since", today) for r in prev if r["kind"] == "first_day"), today)
-        rows.append(row("first_day", "", None, None, len(first_day), None, None, fd_since, f"{len(first_day)} unowned names on first day"))
     if old_kind != "absent":
         fd_set = set(first_day)
         rows += [row("new", p, *match_owner(p, claims, places), None, None, None, prev_new.get(p, today), "not owned by a program, deploy/ or dpkg")
@@ -231,18 +228,26 @@ def survey(old_kind, before, now, unread):
     rising = {}
     for path, old0, rise, size in risers:
         cp = clean_path(path, priv)
-        rising[cp] = watched[cp] if cp != path else (old0, rise, size)
+        # what was cut counts whole; names that differ only in what is written as ? count together
+        rising[cp] = watched[cp] if cp != printable(path) else tuple(a + b for a, b in zip(rising.get(cp, (0, 0, 0)), (old0, rise, size)))
     peaks = {}
     for cp in sorted(set(rising) | set(prev_rises)):
         if any(below(cp, x) for x in live_set | log_places.keys()): continue
-        if cp not in rising and cp not in watched and any(below(cp, x) for x in unread):  # not seen today: it stays as it was
-            rows.append(prev_rises[cp]); peaks[cp] = prev_peaks.get(cp, prev_rises[cp].get("files") or 0); continue
         old0, rise, size = rising[cp] if cp in rising else watched.get(cp, (0, 0, 0))
         peak = max(prev_peaks.get(cp, prev_rises[cp].get("files") or 0) if cp in prev_rises else 0, old0)
         if cp not in rising and old0 <= 0.8 * peak: continue
         peaks[cp] = peak; prog, ends = match_owner(cp, claims, places)
         why = (f"old files rose by {rise} beside what is named below it" if cp in rising else f"still high ({old0} of peak {peak} old files)") + (f"; end ({ends}) removed too little" if ends else "")
         rows.append(row("rises", cp, prog, ends, old0, rise, round(size / MB, 2), prev_rises[cp].get("since", today) if cp in prev_rises else today, why))
+    if unread and old_kind == "ok":  # a day on which something could not be read takes nothing off: not seen is not gone
+        seen = {(r["kind"], r["path"]) for r in rows}
+        for r in (r for r in prev if r["kind"] != "first_day" and (r["kind"], r["path"]) not in seen):
+            rows.append(r)
+            if r["path"] in prev_peaks and r["kind"] == "rises": peaks[r["path"]] = prev_peaks[r["path"]]
+        first_day = sorted({*first_day, *before["first_day"]})
+    if first_day:
+        fd_since = today if old_kind == "absent" else next((r.get("since", today) for r in prev if r["kind"] == "first_day"), today)
+        rows.insert(0, row("first_day", "", None, None, len(first_day), None, None, fd_since, f"{len(first_day)} unowned names on first day"))
     return {"at": ts_fmt(now, "%Y-%m-%dT%H:%M:%SZ"), "unread": unread, "first_day": first_day, "peaks": peaks, "rows": rows}
 
 

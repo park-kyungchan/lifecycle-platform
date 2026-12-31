@@ -376,6 +376,43 @@ exit 1
         self.assertIn("/opt/unreadable", d["unread"])
         self.assertIn("/opt/ok", d["first_day"])
 
+    # spec: specs/ap/census.md#R6
+    # spec: specs/ap/census.md#R7
+    def test_a_day_with_something_unread_takes_nothing_off(self):
+        self.write_programs([
+            {"name": "host", "directory": "/root/workspace/work/host", "also": [], "intent": "host", "repositories": [], "data": "none", "copy": "open",
+             "places": [{"at": "/var/lib/logs", "ends": "log", "reason": "kept", "limit_mb": 1}]}])
+        make_files(self.root / "var/lib/x/a", 400, self.now - 5 * DAY); make_files(self.root / "var/lib/x/b", 100, self.now - 5 * DAY)
+        make_files(self.root / "var/lib/logs/deep", 2, self.now, size=1024 * 1024)
+        (self.root / "opt/old").mkdir()
+        mod, real = load_census(), os.scandir
+
+        def a_pass(day, *shut):
+            shut = {str(self.root / s) for s in shut}
+            def scandir(path):
+                if os.path.normpath(str(path)) in shut: raise PermissionError(13, "Permission denied", str(path))
+                return real(path)
+            with mock.patch.dict(os.environ, {**self.env, "AP_CENSUS_NOW": str(self.now + day * DAY)}), mock.patch("os.scandir", side_effect=scandir):
+                rc = mod.main(["pass"])
+            d = self.read_census()
+            return rc, {(r["kind"], r["path"]): (r["files"], r["since"]) for r in d["rows"] if r["kind"] != "first_day"}, d["first_day"], d["peaks"]
+        a_pass(0)
+        (self.root / "opt/later").mkdir()
+        rc, rows, first, peaks = a_pass(8)
+        self.assertEqual((rc, sorted(rows)), (0, [("new", "/opt/later"), ("over_limit", "/var/lib/logs"), ("rises", "/var/lib/x/a")]))
+        self.assertIn("/opt/old", first)
+        self.assertEqual(a_pass(9, "var/lib/x/a", "var/lib/logs/deep", "opt"), (1, rows, first, peaks))
+        self.assertEqual(a_pass(10), (0, rows, first, peaks))
+        shutil.rmtree(self.root / "var/lib/x/a")
+        self.assertNotIn(("rises", "/var/lib/x/a"), a_pass(11)[1])
+
+    # spec: specs/ap/census.md#R7
+    def test_a_name_that_is_not_ascii_rises_like_any_other(self):
+        for n in ("한글", "영어"): make_files(self.root / "opt" / n, 350, self.now - 5 * DAY)
+        make_files(self.root / "opt/책장/plain", 350, self.now - 5 * DAY)
+        self.assertEqual(self.run_it("pass").returncode, 0)
+        self.assertEqual({x["path"]: x["files"] for x in self.read_census()["rows"] if x["kind"] == "rises"}, {"/opt/??": 700, "/opt/??/plain": 350})
+
     # Case 12
     # spec: specs/ap/census.md#R7
     def test_case12_corrupt_census_json_is_preserved_and_reported(self):
