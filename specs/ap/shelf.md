@@ -56,7 +56,8 @@ Setting `AP_SHELF_STATE` overrides the state directory (default `/var/lib/agent-
 - R19: At the start of `put --apply` and `pass` (not `get`), under lock: cards in `aside` are renamed back and carded `stayed` (or `both` if the old path is taken);
   cards in `deleting` re-verify the Drive object (`ID`, `Size`, `md5`) before finishing deletion and carding `gone`;
   cards in `sending` or `proved` are carded `abandoned` while keeping any Drive object untouched.
-- R20: `ap-shelf find <words>... [--all] [--json]` returns cards whose `id`, old paths (including directory names), or `first_line` (first user text for Claude/Codex, first `USER_INPUT` text `content` in `<brain dir>/.system_generated/logs/transcript.jsonl` reading at most 200 lines and skipping bad lines for Helium, first heading of `START.md` or `README.md` for directories, max 160 chars; empty for a unit that goes by R25) contain all words, printing each card's state;
+- R20: `ap-shelf find <words>... [--all] [--json]` returns cards whose `id`, old paths (including directory names), or `first_line` (first user text for Claude/Codex, first `USER_INPUT` text `content` in `<brain dir>/.system_generated/logs/transcript.jsonl` reading at most 200 lines and skipping bad lines for Helium, first heading of `START.md` or `README.md` for directories, max 160 chars;
+  empty for a unit that goes by R25) contain all words, printing each card's state;
   cards in state `abandoned` or `stayed` are shown only with `--all`, newest first, at most 20 items plus the count of remaining matches.
 - R21: `ap-shelf get <id> [--into DIR | --back]` takes no lock and does no recovery (only sweeping unlocked stale shm dirs and reading `cards.jsonl` and Drive), works for every card with `object_id`, refuses `--back` with `busy` while the last state is `sending`, `proved`, `aside`, or `deleting`, downloads, decrypts in memory, validates the manifest and every member hash while writing (refusing absolute paths, `..`, or members below any symlink), restores owner (`fchown` before `fchmod` for files so setuid/setgid survive), mode, `mtime_ns`, and symlinks;
   `--into` (default `/root/workspace/restored/<id>`) and `--back` refuse if any destination already exists.
@@ -76,5 +77,6 @@ Setting `AP_SHELF_STATE` overrides the state directory (default `/var/lib/agent-
 ## Why 30 days, and why Claude Code keeps 365
 
 The owner decided on 2026-12-31 that records of talks and papers of runs leave this server after 30 days and that Drive keeps them for good (request `act-rq-f27cf90d`).
-`cleanupPeriodDays` in Claude Code's settings stays 365 all the same: Claude Code deletes old sessions at a start without asking whether a copy exists, so with 30 it would delete what no copy holds yet (a unit held back by a held path, a hold or a failed pass). Only the shelf deletes here, and only after its proof.
+`cleanupPeriodDays` in Claude Code's settings stays 365 all the same: Claude Code deletes old sessions at a start without asking whether a copy exists, so with 30 it would delete what no copy holds yet (a unit held back by a held path, a hold or a failed pass).
+Only the shelf deletes here, and only after its proof.
 Nothing on Drive ends (R23), so these records last as long as the key that opens them: a private key in Google Secret Manager (`DEFAULT_KEY_SECRET` and `DEFAULT_KEY_PROJECT` in `scripts/ap-shelf`).
