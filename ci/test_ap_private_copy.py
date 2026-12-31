@@ -793,7 +793,7 @@ class PrivateCopyTest(unittest.TestCase):
         self.assertEqual(cfg["copy"]["studio-commits"], {"trees": ["/root/workspace/platforms/studio/.git"], "databases": []})
         self.assertEqual(cfg["copy"]["bundles-asks"], {"trees": ["/root/workspace/archive/bundles/asks"], "databases": []})
         self.assertEqual(cfg["copy"]["studio-data"], {"trees": ["/var/lib/studio"], "databases": ["postgres:studio-pg/studio/studio"]})
-        self.assertEqual(set(cfg["copy"]), {"edu-lessons", "small", "bundles-open", "bundles-asks", "studio-data", "studio-commits", "academy-tasks", "academy-papers",
+        self.assertEqual(set(cfg["copy"]), {"edu-lessons", "small", "bundles-open", "bundles-asks", "studio-data", "studio-commits", "academy-tasks", "academy-papers", "academy-records",
                                             "lesson-marble", "lesson-marble-faces", "lesson-marble-looks",
                                             "lesson-real", "lesson-real-rehearsal", "lesson-real-install", "lesson-real-stores", "lesson-real-days"})
         # Every exemption word for word: one more, or one that no longer waits, is a change of this test
