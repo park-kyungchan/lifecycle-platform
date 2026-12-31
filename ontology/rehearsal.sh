@@ -542,6 +542,7 @@ print("v52 ont-sql rehearsal: ok")
 
 # 29. work@53 (ais-rule-uid): `rule` grant and `dispatch` `sql_service_health`.
 assert len(schema["grants"]) == 15, len(schema["grants"])
+assert "orchestration_plan" not in schema["object_types"]
 rule_grant = next(g for g in schema["grants"] if g.get("role") == "rule")
 dispatch_grant = next(g for g in schema["grants"] if g.get("role") == "dispatch")
 assert rule_grant["actions"] == [
@@ -2072,6 +2073,10 @@ for idx, h in enumerate((r64_h1, r64_h2), 1):
     apply("lift_hold", f"r64-lift-{idx}", {"hold": h, "reason": f"Lifted hold {idx}.", "owner_word": lift_ow})
     lf = fields_of(h)
     assert lf["role"] == "lead" and lf["role_from"] == "rule", lf
+    if idx == 1:
+        words_one = fn("sql_owner_words", {"since": "2026-01-01T00:00:00Z", "until": "2027-01-01T00:00:00Z"}, "lead")
+        assert {"count": 1, "key": "with_word", "measure": "holds_lifted"} in words_one, words_one
+        assert {"count": 1, "key": "hold_lift/used", "measure": "words"} in words_one, words_one
 words_64 = fn("sql_owner_words", {"since": "2026-01-01T00:00:00Z", "until": "2027-01-01T00:00:00Z"}, "lead")
 assert [r for r in words_64 if r["measure"] == "holds_lifted_by_class"] == [
     {"count": 2, "key": "needs_word/with_word/rule", "measure": "holds_lifted_by_class"}], words_64
@@ -2280,6 +2285,8 @@ refused(["action", "apply", "--client", "rehearsal"], "submission_criteria", now
               "session": "rehearsal-dispatch", "role": "dispatch",
               "parameters": {"automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
                              "effect_action": "deliver:run", "enabled": False, "cooldown_seconds": 60, "mode": "active"}})
+apply("upsert_automation_rule", "rule-1", {"automation_rule": oid("automation_rule", "rule-v30"), "event_kind": "review_ready",
+                                           "condition": "state == waiting_signal", "effect_action": "resume_session", "enabled": True, "cooldown_seconds": 60}, role="dispatch")
 apply("upsert_automation_rule", "w55-ar-a-ok", {
     "automation_rule": ar55_a, "event_kind": "merge", "condition": "true",
     "effect_action": "deliver:run", "enabled": True, "cooldown_seconds": 60,
