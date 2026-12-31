@@ -4049,6 +4049,9 @@ class TestProgramWall(unittest.TestCase):
         first.write_text(good, encoding="utf-8")
         (lists / "roster-third.json").write_text(json.dumps([{"student_name": STUDIO_NAME}]), encoding="utf-8")  # a list of nobody known stays closed
         self.assertEqual([c for c, _ in self.submit("scratch", STUDIO_NAME, "--academy", env=env)], ["input_personal_data"] * 2)
+        first.write_text(json.dumps([{"student_name": STUDIO_NAME}]), encoding="utf-8")  # a name of both: the academy's own work passes, no other does
+        self.passes(self.submit("scratch", STUDIO_NAME, "--academy", env=env))
+        self.assertEqual([c for c, _ in self.submit("scratch", STUDIO_NAME, env=env)], ["input_personal_data"] * 2)
         self.table.write_text("[]", encoding="utf-8")
         self.assertEqual([c for c, _ in self.submit("scratch")], ["programs_invalid"] * 2)
         alone = self.base / "bin" / "runner"  # installed, and its policy names no clone

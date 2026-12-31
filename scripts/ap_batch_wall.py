@@ -51,7 +51,7 @@ def _terms(path: Path) -> set[str]:
 
 
 class Names:
-    """The closed name lists: all of them, with `academy` those that are not the academy's."""
+    """The closed name lists: all of them, with `academy` those that are not the academy's, without the names that its own lists hold too."""
 
     def __init__(self, academy: bool) -> None:
         folder = Path(os.environ.get("AP_PUPIL_TERMS_DIR", "").strip() or LISTS)
@@ -59,7 +59,8 @@ class Names:
             if not (folder / FIRST_LIST).is_file(): raise ValueError("no first list")
             lists = {p.name: _terms(p) for p in sorted(folder.glob("roster*.json"))}
         except (OSError, ValueError, TypeError, AttributeError): raise WallError("roster_unreadable")
-        closed = {name: terms for name, terms in lists.items() if not (academy and name in ACADEMY_LISTS)}
+        opened = {t for name, terms in lists.items() if academy and name in ACADEMY_LISTS for t in terms}
+        closed = {name: left for name, terms in lists.items() if (left := terms - opened)}
         def pattern(terms: set[str]) -> str: return "|".join(re.escape(t) for t in sorted({*terms, *(unicodedata.normalize("NFC", t) for t in terms)}))
         parts = [pattern(terms) if name == FIRST_LIST else f"(?<![\uac00-\ud7a3])(?:{pattern(terms)})" for name, terms in closed.items()]
         self._re = re.compile("|".join(parts)) if parts else None
