@@ -977,7 +977,7 @@ class LoginAlarmTest(unittest.TestCase):
                 self.assertIn(src, refused)
                 self.assertNotIn(src, counts)
                 self.assertIn("처음 보는 접속 2건(그중 로그인 성공 1건), 평소 기기 0건", counts)
-                kept = self.state_dir / f"refused-{last}.txt"
+                kept = self.state_dir / f"refused-{hashlib.sha256(refused.encode()).hexdigest()[:12]}.txt"
                 self.assertEqual(kept.read_text(encoding="utf-8"), refused)
                 self.assertEqual(stat.S_IMODE(kept.stat().st_mode), 0o600)
                 self.assert_no_secrets(out + err + refused + counts)
@@ -988,6 +988,16 @@ class LoginAlarmTest(unittest.TestCase):
                 self.assertEqual(self.run_alarm(now=now)[0], 0)
                 self.assertEqual(len(self.sent_mails()), 1)
                 self.assertIn("192.0.2.77", self.sent_mails()[0]["text"])
+
+        # A journal that fails keeps `since` where it was: a second refused text does not replace the first.
+        kept_before = set(self.state_dir.glob("refused-*"))
+        self.mcp_state.refuse_text = ("파일 변경",)
+        self.write_journal({"exit": 1})
+        for i, name in enumerate(("/etc/sudoers", "/etc/pam.d/sshd")):
+            (self.files_root / name.lstrip("/")).write_text(f"changed-{i}\n", encoding="utf-8")
+            self.assertEqual(json.loads(self.run_alarm(now=now + 300 * (i + 1))[1])["mail"], "sent")
+        texts = [p.read_text(encoding="utf-8") for p in set(self.state_dir.glob("refused-*")) - kept_before]
+        self.assertEqual(sorted("sudoers" in t for t in texts), [False, True])
 
     def test_units_spec_and_line_budget(self) -> None:
         lines = SCRIPT.read_text(encoding="utf-8").splitlines()
