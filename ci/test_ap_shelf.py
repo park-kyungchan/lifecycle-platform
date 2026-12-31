@@ -179,8 +179,9 @@ class TestApShelfPlan(unittest.TestCase):
         self.old_env = os.environ.copy()
         os.environ["AP_SHELF_ROOT"] = str(self.root)
         os.environ["PATH"] = f"{self.bin_dir}:{self.old_env.get('PATH', '')}"
-        # Advance synthetic clock 30 days past creation so fresh synthetic dirs count as old
-        self.future_now_ns = time.time_ns() + 30 * DAY_NS
+        # Advance synthetic clock 29 days past creation so fresh synthetic dirs count as old, and as younger than `protected_days`
+        # (at 30 the outcome would hang on the few milliseconds by which a file's ctime lags behind the clock)
+        self.future_now_ns = time.time_ns() + 29 * DAY_NS
 
     def tearDown(self):
         os.environ.clear()
@@ -699,15 +700,18 @@ class TestApShelfPlan(unittest.TestCase):
     def test_every_other_reason_still_holds_an_old_unit_with_a_word(self):
         held_file = self.root / "var/lib/agent-platform/archive/held-paths.json"
         wt_file = self.root / "etc/agent-platform/protected-worktrees.json"
-        sid, nocwd, held_slug = (f"{c * 8}-{c * 4}-{c * 4}-{c * 4}-{c * 12}" for c in "abc")
+        sid, nocwd, private, real = (f"{c * 8}-{c * 4}-{c * 4}-{c * 4}-{c * 12}" for c in "abcd")
         self._claude_session(sid, "/root/workspace/work/lessons/a")
+        self._claude_session(private, "/root/workspace/work/safe-proj", project="-root-workspace-private-x")
+        self._claude_session(real, "/root/workspace/work/safe-proj", project="-root-workspace-work-lessons-real-x")
         (self._claude_session(nocwd, "/x", project="-root-workspace-work-lessons-b")).write_text('{"msg":"ok"}\n', encoding="utf-8")
-        self._claude_session(held_slug, "/root/workspace/work/safe-proj", project="-root-workspace-work-edu-held")
         (self._review("lesson-real") / "Try" / "Real").mkdir(parents=True)
         (self._review("lesson-bad") / "b.run.json").write_text("{bad json", encoding="utf-8")
         self._review("lesson-private", cwd="/root/workspace/private/x")
-        self._review("lesson-listed-cwd", cwd="/root/workspace/work/lessons/wt")
+        self._review("lesson-real-cwd", cwd="/root/workspace/work/safe-proj/real/x")
         self._review("lesson-listed-unit", cwd="/root/workspace/work/safe-proj")
+        (self._review("lesson-listed-inside") / "sub").mkdir()
+        self._review("lesson-wt-unit")
         (self._review("lesson-key") / "auth.json").write_text("{}", encoding="utf-8")
         _make_git_repo(self._review("lesson-git") / "repo", bare_parent=self.tmp / "g.bare.git")
         broken = self.root / "root/workspace/work/broken"
@@ -723,12 +727,14 @@ class TestApShelfPlan(unittest.TestCase):
         self._review("lesson-hold")
         self._review("lesson-free")
         held_file.write_text(json.dumps({"schema_version": 1, "held": [
-            "/root/workspace/work/lessons/a", "/root/workspace/work/edu-held", "/var/lib/agent-platform/reviews/lesson-listed-unit"]}), encoding="utf-8")
-        wt_file.write_text(json.dumps({"paths": ["/root/workspace/work/lessons/wt"]}), encoding="utf-8")
+            f"/root/.claude/projects/-root-workspace-work-safe-proj/{sid}.jsonl", "/var/lib/agent-platform/reviews/lesson-listed-unit",
+            "/var/lib/agent-platform/reviews/lesson-listed-inside/sub"]}), encoding="utf-8")
+        wt_file.write_text(json.dumps({"paths": ["/var/lib/agent-platform/reviews/lesson-wt-unit"]}), encoding="utf-8")
         _make_fake_ont(self.bin_dir, holds=[_obj("hold", "h1", {"status": "active", "effect": "keep lesson-hold", "subject": None})])
         now = time.time_ns() + 400 * DAY_NS
-        want = {f"{sid}.jsonl": "protected", f"{nocwd}.jsonl": "protected", f"{held_slug}.jsonl": "protected", "lesson-real": "protected",
-                "lesson-bad": "protected", "lesson-private": "protected", "lesson-listed-cwd": "protected", "lesson-listed-unit": "protected",
+        want = {f"{sid}.jsonl": "protected", f"{nocwd}.jsonl": "protected", f"{private}.jsonl": "protected", f"{real}.jsonl": "protected",
+                "lesson-real": "protected", "lesson-bad": "protected", "lesson-private": "protected", "lesson-real-cwd": "protected",
+                "lesson-listed-unit": "protected", "lesson-listed-inside": "protected", "lesson-wt-unit": "protected",
                 "lesson-broken-repo": "protected", "lesson-key": "keyfile", "lesson-git": "git", "lesson-open": "open",
                 "lesson-named": "named", "lesson-hold": "store", "lesson-free": "ok"}
         res = self._plan(now_ns=now)
@@ -737,14 +743,74 @@ class TestApShelfPlan(unittest.TestCase):
         rows = self.shelf.load_table(str(TABLE))
         text = self.shelf.format_text(*self.shelf.run_plan(rows, now_ns=now)).splitlines()
         summary = [x for x in text if x.startswith("  30 days old or more and staying")]
-        self.assertEqual([x.split(" (")[0] for x in summary], ["  30 days old or more and staying: 0 units", "  30 days old or more and staying: 3 units", "  30 days old or more and staying: 11 units"])
-        self.assertIn(": protected 1, protected by a listed path 2;", summary[1])
-        self.assertIn(": git 1, keyfile 1, named 1, open 1, protected 4, protected by a listed path 2, store 1; going though a protected word stands there: 1 units", summary[2])
+        self.assertEqual([x.split(" (")[0] for x in summary], ["  30 days old or more and staying: 0 units", "  30 days old or more and staying: 4 units", "  30 days old or more and staying: 13 units"])
+        self.assertIn(": protected 3, protected by a listed path 1;", summary[1])
+        self.assertIn(": git 1, keyfile 1, named 1, open 1, protected 5, protected by a listed path 3, store 1; going though a protected word or a listed directory stands there: 1 units", summary[2])
         # Lists that cannot be read, or a held list over its limit, hold every one of them
         for raw in ("{", json.dumps({"schema_version": 1, "held": [f"/root/workspace/work/h{i}" for i in range(201)]})):
             held_file.write_text(raw, encoding="utf-8")
             with mock.patch("sys.stderr", new_callable=io.StringIO):
                 self.assertEqual(self._by_name(self._plan(now_ns=now), "lesson-free")["reason"], "protected")
+
+    # spec: specs/ap/shelf.md#R25
+    # spec: specs/ap/shelf.md#R12
+    def test_a_listed_directory_holds_a_talk_that_worked_there_only_for_thirty_days(self):
+        in_wt, in_held, by_slug, conv = (f"{c * 8}-{c * 4}-{c * 4}-{c * 4}-{c * 12}" for c in "abcd")
+        self._claude_session(in_wt, "/root/workspace/work/plain/wt/a")
+        self._claude_session(in_held, "/root/workspace/work/held-dir/sub")
+        self._claude_session(by_slug, "/root/workspace/work/safe-proj", project="-root-workspace-work-held-dir")
+        _make_agy_db(self.root / f"root/.gemini/antigravity-cli/conversations/{conv}.db", "file:///root/workspace/work/held-dir")
+        self._review("rev-held", cwd="/root/workspace/work/held-dir")
+        unit = self.root / "var/lib/agent-platform/units/u-held"
+        unit.mkdir()
+        (unit / "note.txt").write_text("ok\n", encoding="utf-8")
+        d, _ = self._make_work("some-work")
+        (d / "x.run.json").write_text(json.dumps({"cwd": "/root/workspace/work/held-dir"}), encoding="utf-8")
+        self._make_work("held-dir")
+        (self.root / "var/lib/agent-platform/archive/held-paths.json").write_text(
+            json.dumps({"schema_version": 1, "held": ["/root/workspace/work/held-dir"]}), encoding="utf-8")
+        (self.root / "etc/agent-platform/protected-worktrees.json").write_text(json.dumps({"paths": ["/root/workspace/work/plain/wt"]}), encoding="utf-8")
+        _make_fake_ont(
+            self.bin_dir,
+            intents=[_obj("intent", "i-held", {"status": "met", "directory": "/root/workspace/work/held-dir"})],
+            units=[_obj("unit", "u-held", {"state": "done", "intent": {"object_type": "intent", "native_key": "i-held"}})],
+        )
+        young = self._plan(now_ns=time.time_ns() + 30 * DAY_NS - 3600 * 10**9)
+        old = self._plan(now_ns=time.time_ns() + 30 * DAY_NS)
+        for name in (f"{in_wt}.jsonl", f"{in_held}.jsonl", f"{by_slug}.jsonl", f"{conv}.db", "rev-held", "u-held"):
+            self.assertEqual(self._by_name(young, name)["reason"], "protected", name)
+            item = self._by_name(old, name)
+            self.assertEqual((item["go"], item["reason"], item["word"]), (True, "ok", True), name)
+        # The row `work` keeps both: the listed directory, and the one whose run worked there
+        ever = self._plan(row="work", now_ns=time.time_ns() + 4000 * DAY_NS)
+        for name in ("held-dir", "some-work"):
+            self.assertEqual(self._by_name(ever, name)["reason"], "protected", name)
+
+    # spec: specs/ap/shelf.md#R7
+    # spec: specs/ap/shelf.md#R25
+    def test_a_session_of_real_or_private_stays_without_any_word(self):
+        by_cwd, by_name, free = (f"{c * 8}-{c * 4}-{c * 4}-{c * 4}-{c * 12}" for c in "abc")
+        self._claude_session(by_cwd, "/root/workspace/work/safe-proj/Real")
+        self._claude_session(by_name, "/root/workspace/work/safe-proj", project="-root-workspace-work-safe-proj-real")
+        self._claude_session(free, "/root/workspace/work/safe-proj/really", project="-root-workspace-work-safe-proj-really")
+        (self.root / "root/workspace/work/plain").mkdir()
+        (self.root / "root/workspace/work/safe-proj/real").mkdir(parents=True)
+        os.symlink(str(self.root / "root/workspace/work/safe-proj/real"), str(self.root / "root/workspace/work/plain/link"))
+        self._review("rev-link", cwd=str(self.root / "root/workspace/work/plain/link"))
+        res = self._plan(now_ns=time.time_ns() + 400 * DAY_NS)
+        for name, reason in ((f"{by_cwd}.jsonl", "protected"), (f"{by_name}.jsonl", "protected"), ("rev-link", "protected"), (f"{free}.jsonl", "ok")):
+            self.assertEqual(self._by_name(res, name)["reason"], reason, name)
+
+    # spec: specs/ap/shelf.md#R25
+    def test_a_corpus_release_with_a_word_has_no_thirty_days(self):
+        corpus = self.root / "var/lib/agent-platform/corpus-releases"
+        for name in ("r-cur", "r-word", "r-free"):
+            (corpus / name).mkdir()
+        (corpus / "r-word" / "academy.md").write_text("x\n", encoding="utf-8")
+        (corpus / "current.json").write_text(json.dumps({"release_id": "r-cur"}), encoding="utf-8")
+        res = self._plan(row="runs", now_ns=time.time_ns() + 4000 * DAY_NS)
+        self.assertEqual(self._by_name(res, "r-word")["reason"], "protected")
+        self.assertEqual(self._by_name(res, "r-free")["reason"], "ok")
 
 
 if __name__ == "__main__":

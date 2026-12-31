@@ -61,6 +61,9 @@ DEFAULT_PROC = "/proc"
 
 VALID_KINDS = frozenset({"helium", "claude", "runs", "work", "dumps"})
 PROTECTED_DAYS_KINDS = frozenset({"helium", "claude", "runs"})  # records of talks and papers of runs, never `work`
+# A Claude project directory whose coded name can stand for /root/workspace/private, for a directory `real`, or for one below them.
+# The code writes every other character as "-", so `real-x` reads the same as `real/x` and stays too.
+PRIVATE_PROJECT_RE = re.compile(r"^-root-workspace-private(?:-|$)|(?:^|-)real(?:-|$)", re.IGNORECASE)
 CLOSED_UNIT_STATES = frozenset({"done", "merged", "dropped"})
 DUMP_DAILY_LOCK = ".dump-daily.lock"
 PG_DUMPS_KEEP_NEWEST = 3
@@ -472,7 +475,8 @@ def _single_repo_protected(path, git_env, commons=None, words=True):
 
 
 def _new_cache(words=True):
-    """The memo of one scan. With `words` false every check that takes this memo passes over protected words."""
+    """The memo of one scan. With `words` false every check that takes this memo passes over protected words,
+    and `_unit_protected` also over what the two lists say of a directory that the unit only worked in."""
     return {"words": words, "parents": {}, "cwds": {}, "repos": {}, "cwd_check": {}}
 
 
@@ -551,6 +555,11 @@ def repo_protected(path, cache=None):
     return res
 
 
+def _below_real(path):
+    """True for a directory named `real` (private rows of a program) and all below it, as written or by real path."""
+    return any(c.lower() == "real" for p in (path, os.path.realpath(path)) for c in _logical_path(p).split("/"))
+
+
 # From scripts/ap-archive:3660-3701 (resolves under AP_SHELF_ROOT when set)
 def _cwd_protected(v, cache=None):
     """True when a session/conversation cwd fails N/P."""
@@ -559,7 +568,7 @@ def _cwd_protected(v, cache=None):
     words = _words_count(cache)
     try:
         v.encode("utf-8")
-        if name_protected(v, words):
+        if name_protected(v, words) or _below_real(v):
             return True
         fs_v = _prefixed(v) if _root_prefix() and not v.startswith(_root_prefix() + "/") and v != _root_prefix() else v
         try:
@@ -1832,7 +1841,7 @@ def discover_runs(store):
             except OSError:
                 est = None
             if est is not None and (stat.S_ISDIR(est.st_mode) or stat.S_ISLNK(est.st_mode)):
-                u = {"kind": "runs", "root": corpus, "paths": [e.path]}
+                u = {"kind": "runs", "root": corpus, "paths": [e.path], "release": True}
                 if busy:
                     u["force_open"] = True
                 if not current_ok:
@@ -1936,6 +1945,7 @@ def _inspect_unit(unit, open_inos, by_mtime=False):
         "bytes": 0,
         "files": 0,
         "newest_ns": None,
+        "newest_any_ns": None,
         "path_bad": False,
         "is_open": False,
         "name_word": False,
@@ -1953,12 +1963,10 @@ def _inspect_unit(unit, open_inos, by_mtime=False):
         return info
 
     def note_ts(st):
-        if by_mtime:
-            ts = st.st_mtime_ns
-        else:
-            ts = st.st_mtime_ns if st.st_mtime_ns >= st.st_ctime_ns else st.st_ctime_ns
-        if info["newest_ns"] is None or ts > info["newest_ns"]:
-            info["newest_ns"] = ts
+        newer = max(st.st_mtime_ns, st.st_ctime_ns)
+        for key, ts in (("newest_ns", st.st_mtime_ns if by_mtime else newer), ("newest_any_ns", newer)):
+            if info[key] is None or ts > info[key]:
+                info[key] = ts
 
     def note_name(p):
         if not info["name_word"] and _PROTECTED_RE.search(_logical_path(p)):
@@ -2055,7 +2063,9 @@ def _inspect_unit(unit, open_inos, by_mtime=False):
 
 
 def _unit_protected(unit, info, conv_state, ctx, cache):
-    """Gate rule 5. A `cache` made with `words=False` asks what would still protect the unit without any protected word."""
+    """Gate rule 5. A `cache` made with `words=False` asks what still protects the unit once it is `protected_days` old:
+    no protected word, and no list entry that matches only a directory it worked in (a cwd, an address, its project
+    directory's name, its intent's directory). An entry at, above or below one of the unit's own paths still does."""
     words = _words_count(cache)
     if (
         unit.get("force_protected")
@@ -2073,9 +2083,13 @@ def _unit_protected(unit, info, conv_state, ctx, cache):
             return True
         if _path_matches_worktrees(p, pwts, include_ancestors=True):
             return True
+    if not words:
+        held = pwts = ()
     if unit["kind"] == "claude":
         proj = os.path.basename(os.path.dirname(unit["jsonl_path"]))
         if proj and os.path.dirname(unit["jsonl_path"]).endswith("/projects/" + proj):
+            if PRIVATE_PROJECT_RE.search(proj):
+                return True
             for _, _, slugs in held:
                 if any(proj == slug or proj.startswith(slug + "-") for slug in slugs):
                     return True
@@ -2114,7 +2128,8 @@ def evaluate_unit(row, unit, ctx, now_ns, by_mtime=False):
     )
 
     protected_days = row.get("protected_days")
-    old = protected_days is not None and newest_ns is not None and newest_ns <= now_ns - protected_days * DAY_NS
+    any_ns = info["newest_any_ns"]  # mtime and ctime, whatever --by-mtime says
+    old = protected_days is not None and any_ns is not None and any_ns <= now_ns - protected_days * DAY_NS
 
     conv_state = None
     if unit["kind"] == "helium":
@@ -2171,9 +2186,10 @@ def evaluate_unit(row, unit, ctx, now_ns, by_mtime=False):
     # 4. named
     if is_named(unit["paths"], ctx["named"]):
         return verdict("named")
-    # 5. protected; what only a protected word holds goes once its newest write is `protected_days` old
+    # 5. protected; a talk or a paper of a run (no corpus release) that only a word or a directory it worked in holds
+    # goes once its newest write is `protected_days` old
     if _unit_protected(unit, info, conv_state, ctx, ctx["cache"]):
-        if not old or _unit_protected(unit, info, conv_state, ctx, ctx.setdefault("cache_no_words", _new_cache(words=False))):
+        if not old or unit.get("release") or _unit_protected(unit, info, conv_state, ctx, ctx.setdefault("cache_no_words", _new_cache(words=False))):
             return verdict("protected")
         word_only = True
     # 6. store
@@ -2250,7 +2266,7 @@ def format_text(selected_rows, results):
             lines.append(
                 f"  {row['protected_days']} days old or more and staying: {len(old)} units ({sum(x['bytes'] for x in old)} bytes)"
                 + "".join(f"{', ' if i else ': '}{r} {n}" for i, (r, n) in enumerate(sorted(why.items())))
-                + f"; going though a protected word stands there: {len(word)} units ({sum(x['bytes'] for x in word)} bytes)"
+                + f"; going though a protected word or a listed directory stands there: {len(word)} units ({sum(x['bytes'] for x in word)} bytes)"
             )
         for label, group in (("go", gos), ("stay", stays)):
             top = sorted(group, key=lambda x: (-x["bytes"], x["paths"][0]))[:10]

@@ -1694,6 +1694,32 @@ class ApShelfPutTest(unittest.TestCase):
         self.assertIn('"used"', r.stderr)
         self.assertTrue(u.exists())
 
+    # spec: specs/ap/shelf.md#R15
+    # spec: specs/ap/shelf.md#R25
+    def test_by_mtime_does_not_make_a_unit_with_a_word_older(self):
+        units = []
+        for name in ("lesson-unpacked", "plain-unpacked"):  # written here today with times of 40 days ago
+            u = self.root / "var/lib/agent-platform/reviews" / name
+            u.mkdir(parents=True)
+            (u / "note.txt").write_text("x\n", encoding="utf-8")
+            _set_old(u / "note.txt", age_days=40)
+            _set_old(u, age_days=40)
+            units.append(u)
+        word, plain = units
+        r = self._run_cli("put", str(word), "--by-mtime", "--apply")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('"protected"', r.stderr)
+        self.assertTrue(word.exists())
+        r = self._run_cli("put", str(plain), "--by-mtime", "--apply")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(plain.exists())
+        # Once it has lain here for 30 days it goes
+        p1, p2, p3, p4 = self._fake_clock_patches(datetime.datetime.fromtimestamp(time.time() + 31 * DAY_S, tz=datetime.timezone.utc))
+        with p1, p2, p3, p4:
+            rc, _, err = self._capture_call(self.shelf.main, ["put", str(word), "--by-mtime", "--apply"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(word.exists())
+
     # spec: specs/ap/shelf.md#R22
     def test_group_units_budget_pass_over_and_oversize_alone(self):
         row = {"name": "work", "units": "work", "idle_days": 7}
