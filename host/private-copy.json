@@ -8,6 +8,7 @@
     },
     "small": {
       "trees": [
+        "/var/lib/academy-gated-writes",
         "/var/lib/academy-read/edu-ops/cards",
         "/var/lib/gang-a/runner",
         "/var/lib/gang-a/service",
@@ -182,6 +183,12 @@
     "/root/workspace/archive/edu-lessons-backup-20261128T215119Z.tgz": "not copied: its commits and files are in the set edu-lessons, but for one file of local settings",
     "/root/workspace/archive/edu-lessons-backup-20261128T220532Z.tgz": "not copied: its commits and files are in the set edu-lessons, but for one file of local settings",
     "/root/workspace/archive/bundles": "not copied: a file directly in it; its folders open/ and asks/ are the sets bundles-open and bundles-asks",
+    "/var/lib/ontology-platform/academy": "not copied: ont-backup-academy.service sends this store every hour, encrypted, to vps-academy-backup-enc",
+    "/var/lib/academy-read": "not copied: rendered pages, prints, locks and stores of November; its cards, its cache and the print queue are in the set small",
+    "/var/lib/gang-a": "not copied: install/ (rehearsals and what an installation keeps to go back) and plans/; its runner/ and service/ are in the set small",
+    "/var/lib/phoneagent": "not copied: ap-private-copy refuses this path; the state of the phone's broker lies on this host alone",
+    "/var/lib/phoneworker": "not copied: the home of the worker's account, with the settings, logins and records of its CLIs",
+    "/var/lib/line-gateway": "not copied: outbox/ and older backups; its media/ and queue.sqlite are in the set small",
     "/var/lib/studio/pg": "not copied: the files of the running database, whose dump is in the set studio-data",
     "/var/lib/studio/run": "made again by the container studio-pg: its socket",
     "/root/workspace/tools/line-gateway": "made again by checking out its history (.git in the set small)",

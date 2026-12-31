@@ -599,13 +599,12 @@ exit 1
         self.assertEqual(len(host_rows), 1)
         self.assertIn("places", host_rows[0])
         places = mod.validate_places(host_rows[0]["places"])
-        self.assertEqual(len(places), 11)
+        self.assertEqual(len(places), 10)
         expected = {
             "/var/lib/postgresql": "live",
             "/var/lib/docker": "live",
             "/var/lib/containerd": "live",
             "/var/lib/agent-platform/pg": "live",
-            "/var/lib/studio": "live",
             "/var/lib/agent-platform/reviews": "ap-shelf, 7 days",
             "/root/.config/gcloud/logs": "log",
             "/root/.claude/projects": "ap-shelf, 3 days",
@@ -616,6 +615,35 @@ exit 1
         self.assertEqual({p["at"]: p["ends"] for p in places}, expected)
         gcloud = next(p for p in places if p["at"] == "/root/.config/gcloud/logs")
         self.assertEqual((gcloud["reason"], gcloud["limit_mb"]), ("gcloud keeps its own, 30 days", 200))
+        others = {r["name"]: {p["at"]: p["ends"] for p in mod.validate_places(r["places"])} for r in real_table if r["name"] != "host"}
+        self.assertEqual(others, {
+            "studio": {"/var/lib/studio": "live"},
+            "academy": {"/var/lib/ontology-platform/academy": "owner", "/var/lib/gang-a": "owner", "/var/lib/academy-read": "owner",
+                        "/var/lib/academy-gated-writes": "owner", "/root/workspace/private/academy-records": "owner"},
+            "phone": {"/var/lib/phoneagent": "owner", "/var/lib/phoneworker": "owner", "/var/lib/line-gateway": "owner"},
+            "learning": {"/var/lib/learn-backend-arch": "owner", "/var/lib/learn-tutor": "owner"}})
+
+    # spec: specs/ap/census.md#R5
+    def test_the_real_table_names_nothing_below_a_place_of_pupils(self):
+        self.write_programs(json.loads((REPO / "host/programs.json").read_text(encoding="utf-8")))
+        make_files(self.root / "var/lib/studio/files/new", 400, self.now - 5 * DAY)
+        make_files(self.root / "var/lib/academy-read/prints/new", 400, self.now - 5 * DAY)
+        self.assertEqual(self.run_it("pass").returncode, 0)
+        (self.root / "var/lib/studio/other").mkdir()
+        r = self.run_it("pass", now=self.now + DAY)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("/var/lib/studio", r.stdout + (self.state / "census.json").read_text(encoding="utf-8"))
+        self.assertEqual([(x["path"], x["program"], x["ends"]) for x in self.read_census()["rows"] if x["kind"] == "rises"], [("/var/lib/academy-read", "academy", "owner")])
+
+    # spec: specs/ap/census.md#R5
+    def test_a_place_in_two_rows_is_refused(self):
+        place = {"places": [{"at": "/var/lib/a", "ends": "live"}]}
+        row = {"directory": "/root/workspace/work/x", "also": [], "repositories": [], "data": "none", "copy": "open"}
+        self.write_programs([{**row, **place, "name": "x", "intent": "x"}, {**row, **place, "name": "y", "intent": "y"}])
+        r = self.run_it("pass")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("a place stands in two rows", r.stderr)
+        self.assertFalse((self.state / "census.json").exists())
 
     # spec: specs/ap/census.md#R8
     def test_service_runs_the_census_before_the_pass_and_apart_from_it(self):
