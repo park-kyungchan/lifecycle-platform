@@ -4109,7 +4109,13 @@ struct NamesRead {
     ended: [bool; 2],
     /// A read or a write of a stream failed.
     broken: bool,
+    /// When the worker's side first said that the call waits in its queue (R9).
+    asked: Option<Instant>,
+    /// From then to the next line of output that is no such line.
+    waited: Option<Duration>,
 }
+/// How a line of the worker's side that says the call waits begins (R9), on the PC and the cloud host.
+const QUEUE_HEAD: &[u8] = b"check: pc: waiting ";
 /// The names of the failed tests of the output of one command (R15), read from its streams as they
 /// are relayed: a line of each stream is read when it ends, the names kept in the order the lines
 /// came, each once, at most `FAILED_NAMES`. Nothing here fails the call: a stream not read to its end
@@ -4169,6 +4175,15 @@ impl Collector {
         }
         names
     }
+    /// The seconds the call waited in the worker's queue (R15): 0 when its side said no wait, None when
+    /// it waited and no other line came after.
+    fn queue_wait(&self) -> Option<f64> {
+        let r = self.reading();
+        if r.asked.is_none() {
+            return Some(0.0);
+        }
+        r.waited.map(seconds_of)
+    }
     /// Complete names when both streams ended cleanly, else non-empty partial names if any.
     fn of_or_partial(&self, exit: i32) -> Option<Vec<String>> {
         self.of(exit).or_else(|| {
@@ -4180,6 +4195,11 @@ impl Collector {
 impl NamesRead {
     fn line_ends(&mut self, stream: usize) {
         let line = self.lines[stream].take();
+        if stream == ERR && line.starts_with(QUEUE_HEAD) {
+            self.asked.get_or_insert_with(Instant::now);
+        } else if !line.is_empty() && self.waited.is_none() {
+            self.waited = self.asked.map(|t| t.elapsed());
+        }
         if self.names.len() >= FAILED_NAMES {
             return;
         }
@@ -4293,8 +4313,8 @@ fn relay(io: &dyn Io, mut pipe: impl Read, nonce: &str, names: &Collector) -> Op
     }
 }
 /// What a call run on the PC or cloud gives: its exit status, the lowest memory the host left, the
-/// skipped lines it named, and the failed tests its output named (R15).
-type OnPc = (i32, Option<u64>, Named, Option<Vec<String>>);
+/// skipped lines it named, the failed tests its output named, and its wait in the host's queue (R15).
+type OnPc = (i32, Option<u64>, Named, Option<Vec<String>>, Option<f64>);
 
 /// The command on the PC (R6 to R11): Ok with its exit status, the lowest `MemAvailable` of the
 /// PC's Linux while it ran (None where no command ran) and what the PC's standard output named
@@ -4411,11 +4431,11 @@ fn on_pc(
             } else {
                 names.of(s)
             };
-            Ok((s, low, named, failed))
+            Ok((s, low, named, failed, names.queue_wait()))
         }
         (Some(Trailer::QueueTimeout), _) => Err(PcErr::QueueTimeout),
         // Cut at the deadline's grace: the PC's own bound ends what is left there (terminal 124, no rerun).
-        (None, None) => Ok((124, None, named, names.of_or_partial(124))),
+        (None, None) => Ok((124, None, named, names.of_or_partial(124), None)),
         (None, Some(exit_status)) => {
             let partial = names.partial();
             if !partial.is_empty() {
@@ -4589,7 +4609,8 @@ fn probe_json(p: &Probe) -> Value {
 
 /// The record line (R15); a write that fails is said on standard error and changes no exit status.
 /// A row the door appends for a call the PC ran has `door`: the stage's run record and the head
-/// the stage sent, its `run` and `head_reported`.
+/// the stage sent, its `run` and `head_reported`. `passed` is the PC's and the cloud host's own reason,
+/// each where that host was asked and did not take the call.
 #[allow(
     clippy::too_many_arguments,
     reason = "the record line is one value of each part of the run, named at the call"
@@ -4600,7 +4621,7 @@ fn record(
     seconds: f64,
     host: &str,
     reason: Option<&str>,
-    cloud_reason: Option<&str>,
+    passed: Option<(Option<&str>, Option<&str>)>,
     tree: &Tree,
     call: &Call,
     exit: i32,
@@ -4643,6 +4664,10 @@ fn record(
     }
     if let Some(pf) = non_default_policy_path(policy_file) {
         line["policy_file"] = json!(pf);
+    }
+    let (pc_reason, cloud_reason) = passed.unwrap_or_default();
+    if let Some(pc_reason) = pc_reason.filter(|r| Some(*r) != reason) {
+        line["pc_reason"] = json!(pc_reason);
     }
     if let Some(cloud_reason) = cloud_reason {
         line["cloud_reason"] = json!(cloud_reason);
@@ -5079,7 +5104,7 @@ pub(crate) fn for_door(
         Place::Pc { probe, .. } => {
             let mut end_cloud_reason = None;
             let ended = match ran.unwrap_or(Err(PcErr::Lost)) {
-                Ok((exit, low, named, failed)) => {
+                Ok((exit, low, named, failed, _)) => {
                     if served() {
                         let seconds = (arrival.elapsed().as_millis() as f64) / 1000.0;
                         let (host, reason) = ("pc", (exit == 124).then_some("pc_cmd_timeout"));
@@ -5175,7 +5200,7 @@ pub(crate) fn for_door(
             let cloud_pc = cloud.as_pc();
             ctx.say(&on_host_line("cloud", &probe));
             let ended = match on_pc(ctx, &cloud_pc, call, &tree, &key, head.as_deref(), deadline) {
-                Ok((exit, low, _, failed)) => {
+                Ok((exit, low, _, failed, _)) => {
                     if served() {
                         let seconds = (arrival.elapsed().as_millis() as f64) / 1000.0;
                         record(
@@ -5664,6 +5689,8 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         say_not_run(reason, false);
         ("not_run", Some(reason), 75, None, None)
     };
+    // The PC's own reason, for a row whose `reason` is the cloud host's (R15).
+    let mut pc_passed: Option<&'static str> = None;
     let (probe, pc_probe, low, cloud_reason, (host, reason, exit, lock_wait, failed)) =
         match &configured {
             _ if call.here => (None, None, None, None, local("here_asked")),
@@ -5684,17 +5711,21 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                     place_and_run(&ctx, configured, &placement, &call, &tree);
                 match placed {
                     Place::Here(reason, probe) => {
+                        // Only after `pc_unreachable` is the cloud host's reason the call's (R44).
+                        if cloud_reason == Some(reason) {
+                            pc_passed = Some("pc_unreachable");
+                        }
                         (probe, None, None, cloud_reason, fallback(reason))
                     }
                     Place::Pc { probe, .. } => match ran.unwrap_or(Err(PcErr::Lost)) {
-                        Ok((exit, low, _, failed)) => {
+                        Ok((exit, low, _, failed, wait)) => {
                             let reason = (exit == 124).then_some("pc_cmd_timeout");
                             (
                                 Some(probe),
                                 None,
                                 low,
                                 None,
-                                ("pc", reason, exit, None, failed),
+                                ("pc", reason, exit, wait, failed),
                             )
                         }
                         Err(PcErr::Lost) => {
@@ -5727,6 +5758,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                         head,
                         reason: pc_reason,
                     } => {
+                        pc_passed = (!call.cloud_only).then_some(pc_reason);
                         if let Some(cloud) = &configured.cloud {
                             let cloud_pc = cloud.as_pc();
                             say(&on_host_line("cloud", &probe));
@@ -5739,12 +5771,12 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                                 head.as_deref(),
                                 deadline,
                             ) {
-                                Ok((exit, low, _, failed)) => (
+                                Ok((exit, low, _, failed, wait)) => (
                                     Some(probe),
                                     pc_probe,
                                     low,
                                     None,
-                                    ("cloud", Some(pc_reason), exit, None, failed),
+                                    ("cloud", Some(pc_reason), exit, wait, failed),
                                 ),
                                 Err(PcErr::Lost) => {
                                     (Some(probe), pc_probe, None, None, fallback("cloud_lost"))
@@ -5797,7 +5829,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         seconds,
         host,
         reason,
-        cloud_reason,
+        Some((pc_passed, cloud_reason)),
         &tree,
         &call,
         exit,
@@ -9760,6 +9792,31 @@ exec /usr/bin/git "$@"
         names.end(OUT);
         names.end(ERR);
         assert_eq!(names.of(1), Some(vec![]));
+    }
+
+    // spec: specs/ap/check.md#R15
+    #[test]
+    fn the_queue_wait_is_zero_without_a_waiting_line_and_unknown_without_a_line_after_it() {
+        let names = Collector::default();
+        names.feed(OUT, b"check ran\n");
+        assert_eq!(names.queue_wait(), Some(0.0));
+
+        // The worktree's lock, then the slot, a line split between two chunks: one wait.
+        let names = Collector::default();
+        names.feed(ERR, b"check: pc: wai");
+        names.feed(ERR, b"ting for an earlier check of this worktree\n");
+        std::thread::sleep(Duration::from_millis(30));
+        names.feed(ERR, b"check: pc: waiting up to 9s for a free slot\n");
+        // The end of a stream without a line is no sign that the wait ended.
+        names.end(OUT);
+        assert_eq!(names.queue_wait(), None);
+        names.feed(ERR, b"ran\n");
+        let wait = names.queue_wait().unwrap();
+        assert!(wait >= 0.03, "{wait}");
+        // Later output changes nothing.
+        std::thread::sleep(Duration::from_millis(5));
+        names.feed(ERR, b"more\n");
+        assert_eq!(names.queue_wait(), Some(wait));
     }
 
     #[test]
