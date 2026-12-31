@@ -9,7 +9,7 @@
 	# "<owner>/<repo> <root commit>", one line for each public repository whose
 	# history began anew: pre-push lets only that root commit's history reach it,
 	# and nothing while the value is no full commit id.
-	publicRoot = park-kyungchan/academy-tools PENDING_ROOT
+	publicRoot = park-kyungchan/academy-tools 380b1c3b2b48cefe079a876a1a020f8c4d482ec6
 	# Every repository that github/repositories.json calls public (the hook has no
 	# checkout to read it from; host/scripts/test-git-config.sh compares the two):
 	# a push to one is refused when the roster cannot be read, also behind AP_DOOR.

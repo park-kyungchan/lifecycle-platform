@@ -1017,6 +1017,7 @@ class Files(unittest.TestCase):
             "park-kyungchan/lifecycle-corpus": "public",
             "park-kyungchan/bible-commentary-station": "public",
             "park-kyungchan/academy-platform": "private",
+            "park-kyungchan/academy-tools": "private",
             "park-kyungchan/phone-harness-workspace": "private",
             "park-kyungchan/studio": "public",
             "park-kyungchan/kcpalantir-dashboard": "public",

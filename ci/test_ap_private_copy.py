@@ -799,14 +799,14 @@ class PrivateCopyTest(unittest.TestCase):
                                             "lesson-real", "lesson-real-rehearsal", "lesson-real-install", "lesson-real-stores", "lesson-real-days"})
         # Every exemption word for word: one more, or one that no longer waits, is a change of this test
         work, archive, tools = "/root/workspace/work/", "/root/workspace/archive/", "/root/workspace/tools/"
-        marble, checkout = work + "edu-lesson-marble/", "made again by checking out commit {} of academy-platform, which is on GitHub"
+        marble, checkout = work + "edu-lesson-marble/", "made again by checking out commit {} of academy-platform, on GitHub and in the bundle academy-platform-history"
         expected_left_out = {
             work + ".claude": "made again by Claude Code: only the lock of its scheduled jobs",
             marble + "wt": "not copied: worktrees, 1.2 GB; edits not committed there and commits not pushed are in no copy",
             marble + "interview/kit/.venv": "made again by installing the packages; 55 MB",
             marble + "tools/pc-browser.pack": "made again by tools/pc-browser.sh --pack; 99 MB",
             marble + "tools/private-db/parts": "made again by downloading rclone and pgvector; 58 MB",
-            **{marble + d + "old-tree.pack": f"made again by git archive of commit {c} of academy-platform, which is on GitHub; 54 MB"
+            **{marble + d + "old-tree.pack": f"made again by git archive of commit {c} of academy-platform, on GitHub and in the bundle academy-platform-history; 54 MB"
                for d, c in (("trials-undo/", "5edd79a6"), ("trials-undo/r94/", "08477f70"))},
             **{marble + "trials-undo/r94/tree-" + c: checkout.format(c) for c in ("08477f70", "54b14b32", "ab1a59d6", "d5c9f956", "f1821e97")},
             **{archive + f"edu-lessons-backup-{at}.tgz": "not copied: its commits and files are in the set edu-lessons, but for one file of local settings"

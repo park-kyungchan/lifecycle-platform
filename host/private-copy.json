@@ -88,7 +88,9 @@
     },
     "academy-records": {
       "trees": [
-        "/root/workspace/private/academy-records"
+        "/root/workspace/private/academy-records",
+        "/root/workspace/private/textbook-structure",
+        "/root/workspace/private/lms-page-source"
       ],
       "databases": []
     },
@@ -177,13 +179,13 @@
     "/root/workspace/work/edu-lesson-marble/interview/kit/.venv": "made again by installing the packages; 55 MB",
     "/root/workspace/work/edu-lesson-marble/tools/pc-browser.pack": "made again by tools/pc-browser.sh --pack; 99 MB",
     "/root/workspace/work/edu-lesson-marble/tools/private-db/parts": "made again by downloading rclone and pgvector; 58 MB",
-    "/root/workspace/work/edu-lesson-marble/trials-undo/old-tree.pack": "made again by git archive of commit 5edd79a6 of academy-platform, which is on GitHub; 54 MB",
-    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/old-tree.pack": "made again by git archive of commit 08477f70 of academy-platform, which is on GitHub; 54 MB",
-    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-08477f70": "made again by checking out commit 08477f70 of academy-platform, which is on GitHub",
-    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-54b14b32": "made again by checking out commit 54b14b32 of academy-platform, which is on GitHub",
-    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-ab1a59d6": "made again by checking out commit ab1a59d6 of academy-platform, which is on GitHub",
-    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-d5c9f956": "made again by checking out commit d5c9f956 of academy-platform, which is on GitHub",
-    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-f1821e97": "made again by checking out commit f1821e97 of academy-platform, which is on GitHub",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/old-tree.pack": "made again by git archive of commit 5edd79a6 of academy-platform, on GitHub and in the bundle academy-platform-history; 54 MB",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/old-tree.pack": "made again by git archive of commit 08477f70 of academy-platform, on GitHub and in the bundle academy-platform-history; 54 MB",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-08477f70": "made again by checking out commit 08477f70 of academy-platform, on GitHub and in the bundle academy-platform-history",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-54b14b32": "made again by checking out commit 54b14b32 of academy-platform, on GitHub and in the bundle academy-platform-history",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-ab1a59d6": "made again by checking out commit ab1a59d6 of academy-platform, on GitHub and in the bundle academy-platform-history",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-d5c9f956": "made again by checking out commit d5c9f956 of academy-platform, on GitHub and in the bundle academy-platform-history",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-f1821e97": "made again by checking out commit f1821e97 of academy-platform, on GitHub and in the bundle academy-platform-history",
     "/root/workspace/archive/edu-lessons-backup-20261128T215119Z.tgz": "not copied: its commits and files are in the set edu-lessons, but for one file of local settings",
     "/root/workspace/archive/edu-lessons-backup-20261128T220532Z.tgz": "not copied: its commits and files are in the set edu-lessons, but for one file of local settings",
     "/root/workspace/archive/bundles": "not copied: a file directly in it; its folders open/ and asks/ are the sets bundles-open and bundles-asks",

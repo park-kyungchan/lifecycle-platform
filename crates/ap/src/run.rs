@@ -5821,8 +5821,9 @@ fn attempt(
 }
 /// Repositories whose author runs open a `run` object and carry branch lineage even without an
 /// `intent` (`specs/ap/run-object.md` R1, R7).
-const LINEAGE_REPOS: [&str; 2] = [
+const LINEAGE_REPOS: [&str; 3] = [
     "park-kyungchan/lifecycle-platform",
+    "park-kyungchan/academy-tools",
     "park-kyungchan/academy-platform",
 ];
 static LINEAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5879,7 +5880,7 @@ fn valid_branch_name(branch: &str) -> bool {
         .all(|c| !c.is_empty() && !c.starts_with('.') && !c.ends_with('.') && !c.ends_with(".lock"))
 }
 /// Reads branch lineage before the first launch for `implementer` and `fixer` runs in one of the
-/// two platform repositories (`specs/ap/run-object.md` R1, R7).
+/// tracked platform repositories (`specs/ap/run-object.md` R1, R7).
 fn lineage_start(s: &mut impl System, q: &Request) -> Option<Lineage> {
     if !pc::author(&q.role) {
         return None;

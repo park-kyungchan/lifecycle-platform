@@ -1158,7 +1158,7 @@ pass_if "private repository: AP_DOOR with an unreadable roster is told" out_has 
 # --- 5z. pre-push: the root rule of agents.publicRoot --------------------------
 listed=park-kyungchan/academy-tools
 pass_if "clones file: the listed repository and its value" \
-  bash -c '[[ "$1" =~ ^park-kyungchan/academy-tools\ (PENDING_ROOT|[0-9a-f]{40})$ ]]' _ \
+  bash -c '[[ "$1" == "park-kyungchan/academy-tools 380b1c3b2b48cefe079a876a1a020f8c4d482ec6" ]]' _ \
   "$(git config --file "$repo_root/git/clones.gitconfig" --get-all agents.publicRoot)"
 record_root() { git config --file "$scratch/lib/clones.gitconfig" --replace-all agents.publicRoot "$listed $1"; }
 
