@@ -5801,7 +5801,8 @@ fn r64_whatever_the_store_holds_the_brief_is_short_and_no_hold_is_silent() {
         .insert(desk.at("loom/AGENTS.md"), format!("- Must not: {long}"));
     let row = json!({"kind": "rises", "path": format!("/root/{}", "p".repeat(900)), "program": "loom",
         "files": 900, "rise": 800, "mb": 7});
-    census_file(&mut f, "", json!(["/x"]), json!([row, row, row]));
+    let old = "2026-01-01T00:00:00Z";
+    census_file(&mut f, old, json!(["/x"]), json!([row, row, row]));
     for i in 0..30 {
         let set = format!("2026-11-17T10:{i:02}:00Z");
         let more =
@@ -6245,9 +6246,48 @@ fn r70_a_census_that_is_gone_or_broken_is_said_and_a_machine_without_one_is_sile
         f.files.insert(CENSUS.into(), broken.into());
         said_by_the_desk(&mut f, "census: its file cannot be read");
     }
-    // Nothing named, but not all of it was read; then nothing to say at all.
+    // One member that is not as `ap-census` writes it: never a clean or a fresh census.
     let fresh = "2026-11-17T00:00:00Z";
-    let bare = json!({"at": fresh, "unread": ["/x"], "first_day": {}, "rows": []});
+    let good = json!({"kind": "new", "path": "/a", "program": null, "rise": null, "mb": 1.5});
+    let whole = json!({"at": fresh, "unread": ["/x"], "first_day": [], "rows": [good]});
+    let mut broken: Vec<(&str, Value)> = vec![];
+    for (member, values) in [
+        (
+            "at",
+            json!([null, 7, "", "x", "2026-11-17", "2099-01-01T00:00:00Z"]),
+        ),
+        ("unread", json!([null, {}, "x", 2, [7]])),
+        ("first_day", json!([null, {}, "x", 2, [7]])),
+        ("rows", json!([null, {}, ["x"], [{}]])),
+    ] {
+        broken.extend(
+            values
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| (member, v.clone())),
+        );
+    }
+    for (member, value) in [
+        ("kind", json!("risen")),
+        ("kind", json!(null)),
+        ("path", json!(null)),
+        ("program", json!(7)),
+        ("rise", json!("800")),
+        ("mb", json!("x")),
+    ] {
+        let mut row = good.clone();
+        row[member] = value;
+        broken.push(("rows", json!([row])));
+    }
+    for (member, value) in broken {
+        let mut census = whole.clone();
+        census[member] = value;
+        f.files.insert(CENSUS.into(), census.to_string());
+        said_by_the_desk(&mut f, "census: its file cannot be read");
+    }
+    // Nothing named, but not all of it was read; then nothing to say at all.
+    let bare = json!({"at": fresh, "unread": ["/x"], "first_day": [], "rows": []});
     f.files.insert(CENSUS.into(), bare.to_string());
     said_by_the_desk(&mut f, "census (1 not read): nothing named");
     let bare = json!({"at": fresh, "unread": [], "first_day": [], "rows": []});

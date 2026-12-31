@@ -1,6 +1,6 @@
 //! The brief of a session (`specs/ap/status.md` R63, R64): where it stands, what is half done, what comes next, what
 //! must not happen and the owner's last words here, in at most `BRIEF_BYTES` bytes. It writes nothing.
-use super::{any, cut, eq, one, sort_findings, sort_holds, text, utc};
+use super::{any, cut, epoch, eq, one, sort_findings, sort_holds, text, utc};
 use crate::host::{Failure, Host, System, error};
 use crate::programs::{self, Program, Table, within};
 use crate::store::{self, Found, at};
@@ -382,22 +382,38 @@ fn census(s: &impl System, program: Option<&str>, now: u64) -> Option<String> {
     let census = file.ok();
     let census = census.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     let census = census.unwrap_or_default();
-    let Some(rows) = census["rows"].as_array() else {
+    // Every member that carries a doubt or a count, in the form `ap-census` writes: half a census is none.
+    let list = |member: &str| census[member].as_array().map(Vec::as_slice);
+    let made = census["at"].as_str().and_then(epoch);
+    let made = made.filter(|at| *at <= now + 3600);
+    let (Some(made), Some(unread), Some(first), Some(rows)) =
+        (made, list("unread"), list("first_day"), list("rows"))
+    else {
         return all.then(|| "census: its file cannot be read".to_owned());
     };
+    let amount = |v: &Value| v.is_null() || v.is_number();
+    let whole = |r: &Value| {
+        let kind = r["kind"].as_str().unwrap_or_default();
+        ["rises", "new", "over_limit", "first_day"].contains(&kind)
+            && r["path"].is_string()
+            && (r["program"].is_null() || r["program"].is_string())
+            && amount(&r["rise"])
+            && amount(&r["mb"])
+    };
+    let names = |l: &[Value]| l.iter().all(Value::is_string);
+    if !(names(unread) && names(first) && rows.iter().all(whole)) {
+        return all.then(|| "census: its file cannot be read".to_owned());
+    }
     let mut rows: Vec<&Value> = rows
         .iter()
         .filter(|r| r["kind"] != "first_day" && (all || r["program"].as_str() == program))
         .collect();
-    let first = &census["first_day"];
-    let names = first.as_array().map(Vec::len);
-    let names = names.or_else(|| first.as_object().map(serde_json::Map::len));
     let of = |kind: &str| rows.iter().filter(|r| r["kind"] == kind).count();
     let counts = [
         (of("rises"), "rise"),
         (of("new"), "new"),
         (of("over_limit"), "over limit"),
-        (names.filter(|_| all).unwrap_or(0), "of the first day"),
+        (if all { first.len() } else { 0 }, "of the first day"),
     ];
     let counts: Vec<String> = counts
         .iter()
@@ -405,14 +421,11 @@ fn census(s: &impl System, program: Option<&str>, now: u64) -> Option<String> {
         .map(|(n, what)| format!("{n} {what}"))
         .collect();
     let mut doubts = vec![];
-    let made = census["at"].as_str().unwrap_or_default();
-    if made < utc(now.saturating_sub(CENSUS_HOURS * 3600)).as_str() {
-        let made = clip_line(made, 20);
-        doubts.push(format!("older than {CENSUS_HOURS} h: {made}"));
+    if made < now.saturating_sub(CENSUS_HOURS * 3600) {
+        doubts.push(format!("older than {CENSUS_HOURS} h: {}", utc(made)));
     }
-    let unread = census["unread"].as_array().map_or(0, Vec::len);
-    if unread > 0 {
-        doubts.push(format!("{unread} not read"));
+    if !unread.is_empty() {
+        doubts.push(format!("{} not read", unread.len()));
     }
     if counts.is_empty() && (doubts.is_empty() || !all) {
         return None;
