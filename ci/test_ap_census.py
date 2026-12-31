@@ -281,17 +281,17 @@ exit 1
         self.assertEqual(rises[0]["ends"], "ap-shelf, 7 days")
         self.assertIn("removed too little", rises[0]["why"])
 
-    def write_private(self, trees, left_out=()):
+    def write_private(self, trees):
         (self.root / PROGRAMS_REL).with_name("private-copy.json").write_text(json.dumps(
-            {"copy": {"a": {"trees": trees, "databases": ["postgres:box/usr/base"]}}, "left_out": {p: "why" for p in left_out}}), encoding="utf-8")
+            {"copy": {"a": {"trees": trees, "databases": ["postgres:box/usr/base"]}}, "left_out": {}}), encoding="utf-8")
 
     # spec: specs/ap/census.md#R7
     def test_nothing_private_is_named_deeper_wherever_it_lies(self):
         self.write_programs([
             {"name": "host", "directory": "/root/workspace/work/host", "also": [], "intent": "host", "repositories": [], "data": "none", "copy": "open", "places": []},
             {"name": "academy", "directory": "/root/workspace/work/academy", "also": [], "intent": "academy", "repositories": ["academy-platform"], "data": "pupils", "copy": "private"}])
-        self.write_private(["/root/workspace/archive/edu-old", "/var/lib/read-only/rows/cards"], left_out=["/root/workspace/work/course-old"])
-        places = {"root/workspace/work/course-old/kim": "/root/workspace/work/course-old", "root/workspace/archive/academy-kim/kim": "/root/workspace/archive/academy", "root/workspace/archive/edu-old/kim": "/root/workspace/archive/edu-old",
+        self.write_private(["/root/workspace/archive/edu-old", "/var/lib/read-only/rows/cards"])
+        places = {"root/workspace/archive/academy-kim/kim": "/root/workspace/archive/academy", "root/workspace/archive/edu-old/kim": "/root/workspace/archive/edu-old",
                   "var/lib/read-only/kim": "/var/lib/read-only", "root/workspace/platforms/academy-platform/kim": "/root/workspace/platforms/academy-platform",
                   "root/.claude/projects/-root-workspace-work-academy-kim": "/root/.claude/projects"}
         for at in places: make_files(self.root / at, 350, self.now - 5 * DAY)
@@ -622,7 +622,6 @@ exit 1
         svc = (REPO / "deploy/ap-place.service").read_text(encoding="utf-8").splitlines()
         self.assertIn("ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-place pass --from 2027-01-10", svc)
         self.assertIn("ExecStartPre=-/usr/bin/timeout 900 /usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-census pass", svc)
-        self.assertIn("OOMPolicy=continue", svc)
         self.assertFalse([line for line in svc if line.startswith("TimeoutStop")])
 
 

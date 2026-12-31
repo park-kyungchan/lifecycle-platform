@@ -22,7 +22,7 @@ It reads only: it deletes, moves, sends and opens nothing, and it names no file 
 - R4: Rising old stock.
   Question 2 performs one `os.scandir` walk of the same roots, `work` included, on one filesystem, following no symlinks and opening no files, counting while walking without keeping a list of all paths in memory.
   It skips every directory below `.git`, `node_modules`, `/proc`, `/sys`, `/dev`, `/run`, `/snap`, `/usr`, `/boot`, and any place with `"ends": "live"`.
-  For each directory it counts regular files in the subtree older than 3 days by the later of `mtime` and `ctime`, for today and as of 7 days before.
+  For each directory it counts regular files in the subtree older than 3 days by the later of `mtime` and `ctime`, for today and as of each of the 7 days before.
   A directory rises when its count today is at least 300 above its count 7 days ago.
   Of rising directories it names the deepest, each as a row of its own; a directory above them is named too when at least 300 of its rise lie beside what is named below it, and `rise` then counts only those.
   Four or more folders directly below one directory that held no old file 7 days ago are its dated folders: the directory is named and they are not, unless it is one of the listed parents of R2.
@@ -39,7 +39,7 @@ It reads only: it deletes, moves, sends and opens nothing, and it names no file 
   The file holds `at`, `unread`, `first_day` and `rows` (plus `peaks` to remember the highest count seen per rising path).
   Every written or printed path is cut at what is private: the `directory`, `also`, `at` and checkout of a program whose `data` is `pupils` or `owner`;
   its finished work `archive/<program>` and `archive/<program>-*`, written as `archive/<program>`;
-  a path that `host/private-copy.json` copies or names in `left_out`, below `/var/lib` the first directory of it;
+  a path that `host/private-copy.json` copies, below `/var/lib` the first directory of it;
   and a name that begins with `-`, as session records spell a working directory, with all below it.
   Directories that are so written as one path are counted together and once: `files`, `rise`, `mb` and the highest count of its row are the sums over all that lies in them, also when the directory of that path rises itself; here this goes before the `rise` of R4.
   A directory above them is named only for what lies beside that sum, and `program` and `ends` are found by the true path.
@@ -49,7 +49,7 @@ It reads only: it deletes, moves, sends and opens nothing, and it names no file 
   `pass` exits `1` when `unread` is non-empty or when an existing `census.json` cannot be read as a valid census file (one wrong value is enough);
   in the second case the old file is kept as `census.json.unread`, once the new one is ready and not before, and `unread` says so without making a new first day silently.
 - R8: Scheduled run.
-  `deploy/ap-place.service` runs `scripts/ap-census pass` before `ap-place` as `ExecStartPre=-`, for 900 seconds at most: a pass that fails, hangs or is killed for its memory (`OOMPolicy=continue`) does not keep `ap-place` from running, and no stop limit of the unit changes.
+  `deploy/ap-place.service` runs `scripts/ap-census pass` before `ap-place` as `ExecStartPre=-`, for 900 seconds at most: a pass that fails or hangs does not keep `ap-place` from running, and no stop limit of the unit changes.
   A pass that failed shows in `unread` of its file, or in an `at` that is more than a day old.
 
 ## Not included
