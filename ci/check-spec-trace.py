@@ -152,6 +152,41 @@ def not_wrapped(root):
                    for no, line, hit in _unfenced(lines) if not hit and line not in old and wrap_line(line) != [line]]
     return faults
 
+def wrap_text(text, old):
+    """The text with its long lines wrapped, but those that stand in old (None: every line)."""
+    return "\n".join(line if hit or (old is not None and line in old) else "\n".join(wrap_line(line))
+                     for _, line, hit in _unfenced(text.split("\n")))
+
+def wrap_staged(root):
+    """--wrap-staged, for the installed copy beside the commit hook: wraps the staged specifications of a commit.
+
+    Only the lines that the base lacks, in a repository whose own check has this rule. The working file follows when it
+    is the staged one; Git writes it. Nothing is done, and the push asks (./check quick), where a repair could go wrong:
+    in a merge, for `git commit <path>` (its index is not the one that stays) and for a stage, whose hook the door runs
+    outside the stage. The answer is always 0: this repairs and judges nothing.
+    """
+    if (os.environ.get("GIT_CONFIG_COUNT") or os.path.basename(os.environ.get("GIT_INDEX_FILE", "")).startswith("next-index-")
+            or git_text(root, "rev-parse", "--verify", "--quiet", "MERGE_HEAD") is not None
+            or "def wrap_line" not in (git_text(root, "show", ":ci/check-spec-trace.py") or "")
+            or (base := base_commit(root)) is None):
+        return 0
+    staged = git_text(root, "diff", "--cached", "--no-renames", "--name-only", "--diff-filter=ACM", "-z") or ""
+    for rel in filter(is_any_spec, staged.split("\0")):
+        entry, text = git_text(root, "--literal-pathspecs", "ls-files", "-s", "--", rel), git_text(root, "show", f":{rel}")
+        if not entry or not entry.startswith("100") or text is None or "\ufffd" in text:
+            continue
+        new = wrap_text(text, set((git_text(root, "show", f"{base}:{rel}") or "").split("\n")))
+        if new == text:
+            continue
+        same = git_text(root, "--literal-pathspecs", "diff-files", "--quiet", "--", rel) is not None
+        blob = subprocess.run(["git", "-C", str(root), "hash-object", "-w", "--stdin"], input=new.encode(), capture_output=True)
+        if blob.returncode == 0 and git_text(
+                root, "update-index", "--cacheinfo", f"{entry[:6]},{blob.stdout.decode().strip()},{rel}") is not None:
+            if same:
+                git_text(root, "checkout-index", "-f", "-u", "--", rel)
+            print(f"wrapped@{rel}")
+    return 0
+
 def wrap_files(names):
     ch = None if names else changed_specs(Path.cwd())
     if not names and ch is None:
@@ -164,10 +199,9 @@ def wrap_files(names):
             text = path.read_bytes().decode("utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             return unreadable(f"{name}: {exc}")
-        new = "\n".join(line if hit or (old is not None and line in old) else "\n".join(wrap_line(line))
-                        for _, line, hit in _unfenced(text.split("\n")))
-        if new != text:
+        if (new := wrap_text(text, old)) != text:
             path.write_bytes(new.encode("utf-8"))
+            print(f"wrapped@{name}")
     return 0
 
 
@@ -361,8 +395,10 @@ def main(argv):
     args = argv[1:]
     if args and args[0] == "--wrap":
         return wrap_files(args[1:])
+    if args == ["--wrap-staged"]:
+        return wrap_staged(Path.cwd())
     if len(args) > 1:
-        return unreadable("usage: check-spec-trace.py [<repository root>] | --wrap [<file>...]")
+        return unreadable("usage: check-spec-trace.py [<repository root>] | --wrap [<file>...] | --wrap-staged")
     root = Path(args[0]) if args else Path.cwd()
     if not root.is_dir():
         return unreadable(f"root is not a directory: {root}")

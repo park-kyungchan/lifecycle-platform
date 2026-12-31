@@ -6,7 +6,6 @@ import importlib.machinery
 import importlib.util
 import json
 import os
-import tempfile
 import unittest
 from unittest import mock
 
@@ -31,7 +30,7 @@ set_dir_old = keeps.set_dir_old
 
 class AttackTest(unittest.TestCase):
     def setUp(self):
-        self._td = tempfile.TemporaryDirectory(prefix="ap-attack-")
+        self._td = keeps._safe_tempdir("ap-attack-")
         self.e = ArchiveEnv(self._td.name)
 
     def tearDown(self):
@@ -177,7 +176,7 @@ class AttackTest(unittest.TestCase):
     def test_non_json_constants_kept(self):
         for tok in ("NaN", "Infinity", "-Infinity"):
             with self.subTest(token=tok):
-                td = tempfile.TemporaryDirectory(prefix="ap-attack-nan-")
+                td = keeps._safe_tempdir("ap-attack-nan-")
                 try:
                     e = ArchiveEnv(td.name)
                     c = os.path.join(td.name, "plain")
@@ -570,7 +569,7 @@ class AttackTest(unittest.TestCase):
 
         # When something was already deleted in an earlier session, exit 3 with record kept restorable.
         ap = _load_mod("ap_archive_mod", TOOL)
-        td2 = tempfile.TemporaryDirectory(prefix="ap-attack-mk-")
+        td2 = keeps._safe_tempdir("ap-attack-mk-")
         try:
             e2 = ArchiveEnv(td2.name)
             cwd2 = os.path.join(td2.name, "neutral-cwd")
@@ -609,7 +608,7 @@ class AttackTest(unittest.TestCase):
 
         # When a first session was wholly absent and its empty directories were removed,
         # failing to write the second session's mark exits 3 with record kept restorable.
-        td3 = tempfile.TemporaryDirectory(prefix="ap-attack-rmdir-")
+        td3 = keeps._safe_tempdir("ap-attack-rmdir-")
         try:
             e3 = ArchiveEnv(td3.name)
             cwd3 = os.path.join(td3.name, "neutral-cwd")
