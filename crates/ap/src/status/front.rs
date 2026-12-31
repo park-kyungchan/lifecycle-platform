@@ -21,6 +21,10 @@ const LOOKS: Duration = Duration::from_millis(2_000);
 const GIT_MS: u64 = 1_000;
 const HANDS: usize = 8;
 const NO_NEXT_STEP: &str = "none recorded; write it with ap intent, op note";
+/// What `ap-census` writes once a day, the unit that runs it, and the age from which the brief calls it old.
+const CENSUS: &str = "/var/lib/agent-platform/place/census.json";
+const CENSUS_UNIT: &str = "/etc/systemd/system/ap-place.service";
+const CENSUS_HOURS: u64 = 36;
 
 /// One line of `raw` with control characters replaced by spaces, cut to at most `max` bytes
 /// (ending with `...` when cut and `max >= 3`).
@@ -341,6 +345,92 @@ fn half_done<S: System>(
         true => "half done: nothing seen".to_owned(),
         false => format!("half done: {}", said.join(" | ")),
     }
+}
+/// The line of the daily census (R70): all of it at the desk and in the program `host`, else the rows of `program`.
+/// What makes it doubtful stands first, so that a cut does not take it.
+fn census(s: &impl System, program: Option<&str>, now: u64) -> Option<String> {
+    let all = program.is_none_or(|p| p == "host");
+    let file = s.read(CENSUS);
+    let absent = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    if file.as_ref().is_err_and(absent) {
+        // Only a machine whose unit runs the census misses one.
+        if !all {
+            return None;
+        }
+        let unit = s.read(CENSUS_UNIT).ok()?;
+        let runs = String::from_utf8_lossy(&unit).contains("ap-census");
+        let said = "census: no file, though ap-place.service runs ap-census each day";
+        return runs.then(|| said.to_owned());
+    }
+    let census = file.ok();
+    let census = census.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let census = census.unwrap_or_default();
+    let Some(rows) = census["rows"].as_array() else {
+        return all.then(|| "census: its file cannot be read".to_owned());
+    };
+    let mut rows: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r["kind"] != "first_day" && (all || r["program"].as_str() == program))
+        .collect();
+    let first = &census["first_day"];
+    let names = first.as_array().map(Vec::len);
+    let names = names.or_else(|| first.as_object().map(serde_json::Map::len));
+    let of = |kind: &str| rows.iter().filter(|r| r["kind"] == kind).count();
+    let counts = [
+        (of("rises"), "rise"),
+        (of("new"), "new"),
+        (of("over_limit"), "over limit"),
+        (names.filter(|_| all).unwrap_or(0), "of the first day"),
+    ];
+    let counts: Vec<String> = counts
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+    let mut doubts = vec![];
+    let made = census["at"].as_str().unwrap_or_default();
+    if made < utc(now.saturating_sub(CENSUS_HOURS * 3600)).as_str() {
+        let made = clip_line(made, 20);
+        doubts.push(format!("older than {CENSUS_HOURS} h: {made}"));
+    }
+    let unread = census["unread"].as_array().map_or(0, Vec::len);
+    if unread > 0 {
+        doubts.push(format!("{unread} not read"));
+    }
+    if counts.is_empty() && (doubts.is_empty() || !all) {
+        return None;
+    }
+    let number = |r: &Value, member: &str| r[member].as_f64().unwrap_or(0.0);
+    rows.sort_by(|a, b| {
+        let rise = number(b, "rise").total_cmp(&number(a, "rise"));
+        rise.then_with(|| number(b, "mb").total_cmp(&number(a, "mb")))
+    });
+    let worst: Vec<String> = rows
+        .iter()
+        .take(2)
+        .map(|r| {
+            let path = clip_line(r["path"].as_str().unwrap_or("?"), 70);
+            let rise = number(r, "rise");
+            if rise > 0.0 {
+                format!("{path} (+{rise:.0} files)")
+            } else {
+                format!("{path} ({:.0} MB)", number(r, "mb"))
+            }
+        })
+        .collect();
+    let mut said = "census".to_owned();
+    if !doubts.is_empty() {
+        said.push_str(&format!(" ({})", doubts.join(", ")));
+    }
+    said.push_str(": ");
+    said.push_str(&match counts.is_empty() {
+        true => "nothing named".to_owned(),
+        false => counts.join(", "),
+    });
+    if !worst.is_empty() {
+        said.push_str(&format!("; worst: {}", worst.join(", ")));
+    }
+    Some(clip_line(&said, 330))
 }
 /// The ids of the Claude Code sessions of this host whose process lives (its start time agrees).
 fn living(s: &impl System) -> BTreeSet<String> {
@@ -732,6 +822,9 @@ pub(crate) fn brief(
             );
             add(3, 60, clip_line(&said, 220));
         }
+    }
+    if let Some(said) = census(s, here.as_ref().map(|p| p.name.as_str()), now) {
+        add(4, 60, said);
     }
     for said in [
         "rules: the owner's first rules bind you; read them once: ap status --rules",

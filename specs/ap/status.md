@@ -99,6 +99,7 @@ What a word, a rule or a refusal code means is answered by `ap explain` (`specs/
   the active holds (R64) as `must not (until: <until>): <effect>`, or `must not: no hold is active`; the line `- Must not:` of the `AGENTS.md` of the home;
   the newest two open `urgent` findings, the others counted with the member `findings` of `ap status --all`; the number of open questions to the user;
   the newest three of the owner's words of the last three days that are verified, not set aside, and were typed in a home of the program or routed to its intent; the number of unrouted requests typed there; at the desk also the directories of the work root that belong to no program;
+  the census (R70);
   the call that prints the first rules; `more`.
   (c) A failed read of holds, intents, units, questions or findings is returned as its refusal with no brief, never as "no holds". The owner's words and the unrouted requests are asked once within four seconds, and a failure is a line.
   In the brief of a hook (`specs/ap/request.md` R30) every list is asked so.
@@ -112,6 +113,12 @@ What a word, a rule or a refusal code means is answered by `ap explain` (`specs/
 - R67: Retired with the short brief; parked findings stay in ap status --all.
 - R68: A count or list of `open` criteria over more than one intent holds only those of intents that are neither `met` nor `retired`: the open criteria of a retired intent ended with it (`specs/ap/intent.md` R31). In `ap` this is the member `criteria` of R6 and its line in `--text`. An answer about one intent asked by its key (R14, R45) still shows that intent's criteria as the store holds them, whatever its status.
 - R69: Retired with the short brief and removal of the directory form line.
+- R70: The brief of R63 holds at most one line `census` of what the daily `ap-census` wrote to `/var/lib/agent-platform/place/census.json`.
+  At the desk and in the program `host` it counts all rows by kind (`rise`, `new`, `over limit`) and the names of `first_day`, then names the two worst paths: the largest `rise` first, then the largest `mb`, each path cut to 70 bytes.
+  In another program it counts and names only the rows whose `program` is that program, and without one there is no line.
+  An `at` more than 36 hours old, or none, and the number of entries in `unread` stand in the same line before the counts.
+  Without the file the desk and `host` say so when `/etc/systemd/system/ap-place.service` runs `ap-census`; on a machine where it does not, nothing is said.
+  A file that is there and cannot be read as a census is said at the desk and in `host`; it never refuses the brief.
 
 ## Interface
 
