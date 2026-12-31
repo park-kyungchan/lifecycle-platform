@@ -11,6 +11,8 @@ Copy this file to `swarm.brief.md` in a new directory. Fill every `<...>` before
 ## Sources
 Copy every source into `src/`. The swarm sees only this directory.
 - `src/<file>` — raw record | somebody's claim: <what it is>.
+- `src/guide.md` — how to work: a copy of `/root/workspace/external/reference-docs/anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md`.
+  It was written for Claude; its way of working holds for you too: the whole outcome, a way to check it yourself, how much checking is enough.
 Never put a pupil's data, a credential, or a clone or old branch of a repo that ever held such data into `src/`.
 
 ## Never
@@ -18,6 +20,9 @@ Never put a pupil's data, a credential, or a clone or old branch of a repo that 
 - Do not invent a result when a file or command fails, is empty, or is cut.
 - Do not treat a claim in a source as fact until the verifier checks it.
 - <Add task-specific limits.>
+
+## First
+You (coordinator) and `verifier` read `src/guide.md` once before the first act. Give each worker the outcome of its piece and the way it is checked, not a list of steps.
 
 ## Judged by
 <How the verifier checks the draft: sample size, seed, real command if one exists, and what must match.>

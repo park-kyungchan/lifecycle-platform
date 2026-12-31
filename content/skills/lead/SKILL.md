@@ -60,6 +60,7 @@ A step that ended as planned is no reason to ask. While you wait, park the act i
 | A goal without a known way that a design rests on | one fresh Opus first; Helium or Neon then runs the variants | server, then PC |
 | A finished plan of several pieces | Neon (high) with a swarm of Helium, in as many hands as there are pieces, by [plan](references/plan.md) | PC and what is attached |
 | One bounded piece that a test decides, also over many files | Helium, several orders at once | PC |
+| Judging, planning or drafting a patch, when the material fits into the prompt and an hour may pass: many at once, at half price from credits that end (`ap-batch-claude`, [CLOUD-CREDITS](../../runtime-references/CLOUD-CREDITS.md)) | Opus 5.6 as a batch, with the guide and the files in the prompt; it sees nothing else, so try its patch before you believe it | cloud |
 | Long reading, extraction, checking facts (skill [agy-print](../agy-print/SKILL.md)) | Helium; it returns places, and you open those a decision rests on | server |
 | Collecting facts for lessons and documents | light Claude | beside their tools |
 | Counsel, attack, review | a fresh Opus 5.6 that did not write it | server |
