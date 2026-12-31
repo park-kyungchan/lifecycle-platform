@@ -8432,6 +8432,76 @@ fn transcripts_dismiss_only_mutes_one_record_and_keeps_legacy_dismissed() {
     assert!(!rec1.is_empty());
 }
 
+/// A Google OAuth client secret of the scan's form, built at run time around `Gs6Marker`.
+fn google_secret() -> String {
+    ["GOC", "SPX-", &"Gs6Marker".repeat(3), "_"].concat()
+}
+
+// spec: specs/ap/watch.md#R50
+// spec: specs/ap/watch.md#R54
+#[test]
+fn transcripts_google_client_secret_is_a_hit_and_its_prefix_alone_is_none() {
+    use ap::watch::record_scan::{form, signature};
+    let name = "google client secret";
+    let secret = google_secret();
+    assert_eq!(secret.len(), 35);
+    for line in [
+        secret.clone(),
+        format!("pasted {secret} here"),
+        // After a JSON escape and after a percent escape a letter stands before it.
+        format!("{{\"text\":\"output:\\n{secret}\\n\"}}"),
+        format!("https://x.test/?v%3D{secret}&z"),
+        format!("{secret}more"),
+    ] {
+        assert_eq!(form(line.as_bytes()), Some(name), "{line}");
+    }
+    let short = &secret[..secret.len() - 1];
+    for line in [
+        "the prefix GOCSPX, a hyphen, then 28 characters",
+        "it begins GOCSPX- and goes on",
+        "GOCSPX-",
+        short,
+        "",
+    ] {
+        assert_eq!(form(line.as_bytes()), None, "{line}");
+    }
+    // The earlier forms keep their place.
+    let both = format!("{secret} and {}", github_secret());
+    assert_eq!(form(both.as_bytes()), Some("github_token"));
+
+    // A pass names the record and the line; the triage matches the rclone client secret.
+    let mut f = F::quiet();
+    let rec = put_record(
+        &f,
+        ".claude/projects/-root-work/g.jsonl",
+        &format!("{{\"type\":\"user\"}}\n{{\"content\":\"use\\n{secret}\"}}\n"),
+        f.now() - 60,
+    );
+    f.at(5);
+    let v = f.pass();
+    let kg = k("transcripts", &signature(name, &rec));
+    assert_eq!(v["opened"], json!([kg]), "{v}");
+    assert_eq!(
+        f.finding(&kg)["evidence"],
+        format!("1 hit in 1 record: {rec}:2")
+    );
+    f.files
+        .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
+    let creds = credentials_dir(&f);
+    set_policy(&mut f, json!({"accounts": {}}));
+    let rclone = f.home.join(".config/rclone/rclone.conf");
+    put_file(&rclone, &format!("[drive]\nclient_secret = {secret}\n"));
+    let (tv, exit) = triage(&mut f, &creds);
+    assert_eq!((exit, &tv["matched_credentials"]), (0, &json!(1)), "{tv}");
+    assert_eq!(tv["findings"][0]["form"], name, "{tv}");
+    let label = format!("{}#drive.client_secret", rclone.display());
+    assert_eq!(f.finding(&k("triage", &label))["severity"], "urgent");
+    let all = format!("{v}\n{}", everything(&f, &tv));
+    for leak in [secret.clone(), "Gs6Marker".to_owned(), sha(&secret)] {
+        assert!(!all.contains(&leak), "leaked: {leak}");
+    }
+}
+
 // ---- The detector `storage` (R52).
 
 /// One line of the storage check's record, at `at`, with these Stage 3 triggers.
