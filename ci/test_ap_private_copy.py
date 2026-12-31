@@ -42,8 +42,6 @@ elif cmd == "lsf":
         for n in sorted(os.listdir(d)):
             if os.path.isfile(os.path.join(d, n)):
                 print(n)
-elif cmd == "deletefile":
-    os.remove(path(sys.argv[2]))
 else:
     sys.exit(2)
 """
@@ -567,35 +565,34 @@ class PrivateCopyTest(unittest.TestCase):
         self.assertEqual(ok.returncode, 0, ok.stderr)
 
     # spec: specs/ap/archive.md#R66
-    def test_retention_deletes_only_fifteenth_oldest_and_nothing_on_bad_readback(self) -> None:
+    def test_every_archive_ever_sent_stays_on_the_remote(self) -> None:
         folder = self.remote / "fake" / "vps-private-copy-enc"
         folder.mkdir(parents=True)
-        for day in range(1, 15):
-            (folder / f"edu-lessons-202611{day:02d}T000000Z.tar.zst.gpg").write_bytes(b"old")
-        unrelated = folder / "edu-lessons-manual-keep.tar.zst.gpg"
-        other_set = folder / "small-20261001T000000Z.tar.zst.gpg"
-        unrelated.write_bytes(b"keep")
-        other_set.write_bytes(b"keep")
+        for name in ("edu-lessons", "small"):
+            for day in range(1, 31):
+                (folder / f"{name}-202611{day:02d}T000000Z.tar.zst.gpg").write_bytes(b"old")
+        (folder / "edu-lessons-manual-keep.tar.zst.gpg").write_bytes(b"keep")
+        before = {p.name: p.read_bytes() for p in folder.iterdir()}
 
-        before = set(folder.iterdir())
-        bad = self.run_copy(extra_args=("--set", "edu-lessons"), extra_env={"FAKE_RCLONE_BAD_READBACK": "1"})
-        self.assertNotEqual(bad.returncode, 0)
+        bad = self.run_copy(extra_env={"FAKE_RCLONE_BAD_READBACK": "1"})
+        self.assertEqual(bad.returncode, 3)
         self.assertIn("readback_mismatch", bad.stderr)
-        self.assertTrue((folder / "edu-lessons-20261101T000000Z.tar.zst.gpg").exists())
-        log_text = self.rclone_log.read_text() if self.rclone_log.exists() else ""
-        self.assertNotIn("deletefile", log_text)
-        # Remove the failed upload so the next immutable upload creates a clean 15th copy.
-        failed = set(folder.iterdir()) - before
-        self.assertEqual(len(failed), 1)
-        failed.pop().unlink()
+        for sent in {p.name for p in folder.iterdir()} - set(before): (folder / sent).unlink()  # else a run in the same second meets its name
 
-        ok = self.run_copy(extra_args=("--set", "edu-lessons"))
+        (self.edu / self.secret_fname).unlink()
+        (self.edu / "other.txt").write_text("other", encoding="utf-8")
+        ok = self.run_copy()
         self.assertEqual(ok.returncode, 0, ok.stderr)
-        self.assertFalse((folder / "edu-lessons-20261101T000000Z.tar.zst.gpg").exists())
-        for day in range(2, 15):
-            self.assertTrue((folder / f"edu-lessons-202611{day:02d}T000000Z.tar.zst.gpg").exists())
-        self.assertTrue(unrelated.exists())
-        self.assertTrue(other_set.exists())
+        after = {p.name: p.read_bytes() for p in folder.iterdir()}
+        self.assertEqual({n: after.get(n) for n in before}, before)
+        self.assertEqual(sorted(n.rsplit("-", 1)[0] for n in after.keys() - before.keys()), ["edu-lessons", "small"])
+        # No verb but these two reaches the remote, whatever the set, and an upload never writes over an object
+        calls = [line.split() for line in self.rclone_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual({c[0] for c in calls}, {"copyto", "lsf"})
+        self.assertTrue(all("--immutable" in c for c in calls if c[0] == "copyto" and c[-1].startswith("fake:")))
+        # and no option brings the deletion back
+        refused = self.run_copy(extra_args=("--keep", "14"))
+        self.assertEqual((refused.returncode, "--keep" in refused.stderr), (2, True))
 
     # spec: specs/ap/archive.md#R66
     def test_missing_source_and_forbidden_paths_refused(self) -> None:
@@ -711,7 +708,7 @@ class PrivateCopyTest(unittest.TestCase):
         self.assertEqual(str(cm.exception), "live_copy_import_failed")
 
         # Pipeline launch failure (zstd OSError) kills gp and raises CopyError.
-        ns = mock.Mock(recipient=str(self.pub), dest="fake:vps-private-copy-enc", secret="s", project="p", keep=14, retry_wait=0)
+        ns = mock.Mock(recipient=str(self.pub), dest="fake:vps-private-copy-enc", secret="s", project="p", retry_wait=0)
         fake_env = {"PATH": f"{self.bin_dir}:{os.environ['PATH']}", "FAKE_REMOTE_ROOT": str(self.remote), "FAKE_PRIV_KEY": str(self.priv)}
         real_popen = subprocess.Popen
         real_run = subprocess.run
@@ -850,7 +847,7 @@ class PrivateCopyTest(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         loader.exec_module(mod)
         expected_bytes = (self.edu / self.secret_fname).stat().st_size
-        ns = mock.Mock(recipient=str(self.pub), dest="fake:vps-private-copy-enc", secret="s", project="p", keep=14, retry_wait=0)
+        ns = mock.Mock(recipient=str(self.pub), dest="fake:vps-private-copy-enc", secret="s", project="p", retry_wait=0)
         with mock.patch.object(mod, "MAX_SET_BYTES", 5):
             with self.assertRaises(mod.CopyError) as cm:
                 mod.copy_set("edu-lessons", [str(self.edu)], [], ns)
