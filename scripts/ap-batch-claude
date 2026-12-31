@@ -18,6 +18,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import http.client
+import importlib.util
 import json
 import math
 import os
@@ -228,6 +229,28 @@ def is_academy_or_pii_path(raw_path: str, academy: bool = False) -> bool:
 def policy_path() -> Path:
     env = os.environ.get("AP_POLICY_FILE", "").strip()
     return Path(env) if env else Path("/etc/agent-platform/policy.json")
+
+
+def wall(name: str, *args: Any) -> Any:
+    """One call of scripts/ap_batch_wall.py: beside this file or, for the installed runner, which stands alone, in the clone
+    that the policy names; what it refuses, and that it cannot be read, is a refusal here (rules: R18)."""
+    places = [Path(__file__).resolve().parent]
+    try:
+        clone = json.loads(policy_path().read_text(encoding="utf-8"))["repositories"]["park-kyungchan/lifecycle-platform"]["clone"]
+        places.append(Path(clone) / "scripts")
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        path = next(p / "ap_batch_wall.py" for p in places if (p / "ap_batch_wall.py").is_file())
+        spec = importlib.util.spec_from_file_location("ap_batch_wall", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        fail("wall_unreadable", type(exc).__name__)
+    try:
+        return getattr(module, name)(*args)
+    except module.WallError as exc:
+        fail(exc.code, exc.detail)
 
 
 def ledger_path() -> Path:
@@ -821,6 +844,7 @@ def cmd_submit(args: argparse.Namespace) -> None:
         args.out and is_academy_or_pii_path(args.out, args.academy)
     ):
         fail("academy_path", "refusing Academy/PII path for Anthropic Batch API")
+    wall("check_paths", args.academy, args.requests, *([args.out] if args.out else []))
     api = load_api_policy()
     jobs = api.get("jobs", {})
     if args.job not in jobs:
@@ -835,6 +859,7 @@ def cmd_submit(args: argparse.Namespace) -> None:
     if not req_path.is_file():
         fail("requests_not_found", str(req_path))
 
+    names = wall("Names", args.academy)
     raw_bytes = req_path.read_bytes()
     raw_text = raw_bytes.decode("utf-8")
     requests_list: list[dict[str, Any]] = []
@@ -852,6 +877,8 @@ def cmd_submit(args: argparse.Namespace) -> None:
             hit_line, hit_form = hit
             code = "input_secret" if hit_form in SECRET_FORMS else "input_personal_data"
             fail(code, {"line": hit_line, "form": hit_form})
+        if names.in_object(item):
+            fail("input_personal_data", {"line": idx, "form": "listed_name"})
         if not isinstance(item, dict):
             fail("requests_invalid_shape", f"line {idx}: expected JSON object")
         cid = item.get("custom_id")
@@ -1078,6 +1105,7 @@ def cmd_status(args: argparse.Namespace) -> None:
 def cmd_collect(args: argparse.Namespace) -> None:
     if is_academy_or_pii_path(args.out, args.academy):
         fail("academy_path", "refusing Academy/PII output path")
+    wall("check_paths", args.academy, args.out)
     api = load_api_policy()
     key = read_key_file(str(api.get("key_file", "")))
     while True:

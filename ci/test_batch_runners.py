@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 from importlib import machinery, util
 from pathlib import Path
@@ -20,6 +21,15 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 CLAUDE_BIN = ROOT / "scripts" / "ap-batch-claude"
 VERTEX_BIN = ROOT / "scripts" / "ap-batch-vertex"
+
+# The name lists that each submit reads (rules: R18): invented, and in the environment of every run of this file.
+LISTS = tempfile.TemporaryDirectory()
+unittest.addModuleCleanup(LISTS.cleanup)
+os.environ["AP_PUPIL_TERMS_DIR"] = LISTS.name
+MATH_NAME, LMS_NAME, STUDIO_NAME, STUDIO_NUMBER = "가상일", "나허구", "다지음", "01000000000"
+for list_name, rows in (("roster.json", [{"student_name": MATH_NAME}]), ("roster-lms.json", [{"student_name": LMS_NAME}]),
+                        ("roster-studio.json", [{"student_name": STUDIO_NAME}, {"student_id": STUDIO_NUMBER}])):
+    Path(LISTS.name, list_name).write_text(json.dumps(rows), encoding="utf-8")
 
 
 def load_vertex():
@@ -698,6 +708,7 @@ class TestClaudeGrantPreflight(unittest.TestCase):
             "AP_CLAUDE_BATCH_LEDGER": str(self.ledger),
             "AP_CLAUDE_KEY_FILE": str(self.key_file),
             "AP_BATCH_NOW": self.NOW,
+            "AP_PUPIL_TERMS_DIR": LISTS.name,
         }
 
     def submit(self, *extra: str, path: Path | None = None) -> tuple[int, dict, str]:
@@ -2793,6 +2804,9 @@ class TestVertexBatchRunner(unittest.TestCase):
         installed_bin.parent.mkdir(parents=True)
         installed_bin.write_text(VERTEX_BIN.read_text(encoding="utf-8"), encoding="utf-8")
         installed_bin.chmod(0o755)
+        for part in ("scripts/ap_batch_wall.py", "scripts/ap_programs.py", "host/programs.json"):  # what the installed runner reads there (R18)
+            (clone_dir / part).parent.mkdir(exist_ok=True)
+            (clone_dir / part).write_bytes((ROOT / part).read_bytes())
         self.write_policy(repositories={"park-kyungchan/lifecycle-platform": {"clone": str(clone_dir)}})
         rc, out = run_cmd(
             [str(installed_bin), "submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run"],
@@ -3567,6 +3581,7 @@ class TestBatchInputScan(unittest.TestCase):
             "AP_CLAUDE_BATCH_LEDGER": str(self.claude_ledger),
             "AP_CLAUDE_KEY_FILE": str(self.key_file),
             "AP_BATCH_NOW": self.NOW,
+            "AP_PUPIL_TERMS_DIR": LISTS.name,
         }
 
     @staticmethod
@@ -3926,6 +3941,122 @@ class TestBatchInputScan(unittest.TestCase):
             "scripts/ap-batch-claude",
         ):
             self.assertIn(phrase, h3)
+
+
+class TestProgramWall(unittest.TestCase):
+    """R18 on both runners: the table of programs and the name lists, with invented homes and names."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        row = {"also": [], "repositories": [], "copy": "private"}
+        table = [{**row, "name": n, "intent": n, "directory": str(self.base / "work" / n), "data": d,
+                  "places": [{"at": str(self.base / "var" / n), "ends": "live"}]}
+                 for n, d in (("studio", "pupils"), ("academy", "pupils"), ("learning", "owner"), ("host", "none"))]
+        self.table = self.base / "programs.json"
+        self.table.write_text(json.dumps(table), encoding="utf-8")
+        self.policy = self.base / "policy.json"
+        self.policy.write_text(json.dumps({
+            "api": {"key_file": "/nonexistent", "jobs": {"evals": {"models": ["claude-haiku-5-5"]}}},
+            "batch": {"vertex": {"models": ["gemini-helium"], "day_cap_usd": 5}},
+        }), encoding="utf-8")
+        self.env = {"PATH": "/nonexistent", "AP_POLICY_FILE": str(self.policy), "AP_PROGRAMS_FILE": str(self.table), "AP_PUPIL_TERMS_DIR": LISTS.name,
+                    "AP_CLAUDE_BATCH_LEDGER": str(self.base / "c.jsonl"), "AP_VERTEX_BATCH_LEDGER": str(self.base / "v.jsonl"),
+                    "AP_CLOUD_COST_WATCH_LOG": str(self.base / "none.log"), "AP_VERTEX_PRICES": str(ROOT / "evals" / "prices.tsv")}
+
+    def submit(self, directory: str, text: str = "Hi", *extra: str, env: dict | None = None, raw: str | None = None) -> list[tuple[str, object]]:
+        """(code, detail) of a dry run of each runner; the text of an answer never holds a listed term."""
+        path = self.base / directory / "req.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        claude = {"custom_id": "c1", "params": {"model": "claude-haiku-5-5", "max_tokens": 10, "messages": [{"role": "user", "content": text}]}}
+        vertex = {"request": {"contents": [{"role": "user", "parts": [{"text": text}]}]}}
+        found = []
+        for body, cmd in ((claude, [str(CLAUDE_BIN), "submit", "--job", "evals"]), (vertex, [str(VERTEX_BIN), "submit", "--model", "gemini-helium"])):
+            path.write_text((json.dumps(body, ensure_ascii=False) if raw is None else raw) + "\n", encoding="utf-8")
+            proc = subprocess.run([sys.executable, "-I", "-B", *cmd, "--requests", str(path), "--dry-run", *extra],
+                                  capture_output=True, text=True, env={**self.env, **(env or {})}, check=False)
+            for term in (MATH_NAME, LMS_NAME, STUDIO_NAME, STUDIO_NUMBER):
+                self.assertNotIn(term, proc.stdout + proc.stderr)
+                self.assertNotIn(json.dumps(term)[1:-1], proc.stdout + proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertEqual((proc.returncode, out["status"]), (2, "refused"), proc.stderr)
+            found.append((out["code"], out.get("detail")))
+        return found
+
+    def passes(self, found: list[tuple[str, object]]) -> None:
+        # Past R18 a run ends at the first thing that this bed does not have: the credit row, and the watch log.
+        self.assertEqual([code for code, _ in found], ["grant_unknown", "balance_unknown"])
+
+    # spec: specs/ap/batch-runners.md#R18
+    def test_a_path_of_a_program_whose_data_stays_is_refused(self) -> None:
+        for name in ("studio", "learning", "academy"):
+            for directory in (f"work/{name}/real", f"var/{name}/x"):
+                with self.subTest(directory=directory):
+                    refused = [("program_path", {"program": name})] * 2
+                    self.assertEqual(self.submit(directory), refused)
+                    if name == "academy":
+                        self.passes(self.submit(directory, "Hi", "--academy"))
+                    else:
+                        self.assertEqual(self.submit(directory, "Hi", "--academy"), refused)
+        for directory in ("work/host/try", "scratch", "work/studios"):
+            with self.subTest(directory=directory):
+                self.passes(self.submit(directory))
+        # Through a link into a home, from a link that lies in one, and by a relative way back.
+        (self.base / "way").symlink_to(self.base / "var" / "studio")
+        (self.base / "work" / "studio" / "out").symlink_to(self.base / "scratch")
+        for directory in ("way/x", "work/studio/out", "scratch/../work/studio/real"):
+            with self.subTest(directory=directory):
+                self.assertEqual(self.submit(directory, "Hi", "--academy"), [("program_path", {"program": "studio"})] * 2)
+
+    # spec: specs/ap/batch-runners.md#R18
+    def test_the_output_path_of_the_claude_runner_is_held_too(self) -> None:
+        out = str(self.base / "work" / "studio" / "out")
+        for cmd in (["submit", "--job", "evals", "--requests", str(self.base / "x"), "--out", out], ["collect", "--batch-id", "b", "--out", out]):
+            for extra in ([], ["--academy"]):
+                rc, answer = run_cmd([str(CLAUDE_BIN), *cmd, *extra], env=self.env)
+                self.assertEqual((rc, answer["code"], answer["detail"]), (2, "program_path", {"program": "studio"}))
+
+    # spec: specs/ap/batch-runners.md#R18
+    def test_a_listed_name_in_a_scratch_file_is_refused(self) -> None:
+        refused = [("input_personal_data", {"line": 1, "form": "listed_name"})] * 2
+        nested = json.dumps({"who": STUDIO_NAME})  # the name as six-character escapes inside a string
+        for text in (STUDIO_NAME, f"이름: {STUDIO_NAME}이", unicodedata.normalize("NFD", STUDIO_NAME), nested, f"x {STUDIO_NUMBER[:3]}{STUDIO_NUMBER[3:]}"):
+            for extra in ([], ["--academy"]):
+                if text.startswith("x ") and not extra: continue  # without the flag the phone form of R11 refuses it before
+                with self.subTest(extra=extra): self.assertEqual(self.submit("scratch", text, *extra), refused)
+        for text in (MATH_NAME, f"학생{MATH_NAME}", LMS_NAME):
+            self.assertEqual(self.submit("scratch", text), refused)
+            self.passes(self.submit("scratch", text, "--academy"))
+        self.assertEqual(self.submit("scratch", raw=json.dumps({STUDIO_NAME: 1})), refused)
+        for text in (f"가{STUDIO_NAME}", f"가{LMS_NAME}", "다 지음"):  # inside a longer word, as in ap-pupil-terms, and no name at all
+            self.passes(self.submit("scratch", text))
+
+    # spec: specs/ap/batch-runners.md#R18
+    def test_what_cannot_be_read_refuses(self) -> None:
+        lists = self.base / "lists"
+        lists.mkdir()
+        env = {"AP_PUPIL_TERMS_DIR": str(lists)}
+        first = lists / "roster.json"
+        good = json.dumps([{"student_name": MATH_NAME}])
+        for rows in ({}, {"roster-studio.json": good}, {"roster.json": "["}, {"roster.json": "[]"}, {"roster.json": good, "roster-studio.json": "{}"},
+                     {"roster.json": good, "roster-other.json": "[1]"}):
+            for old in lists.iterdir(): old.unlink()
+            for name, text in rows.items(): (lists / name).write_text(text, encoding="utf-8")
+            with self.subTest(rows=sorted(rows)):
+                self.assertEqual([c for c, _ in self.submit("scratch", "Hi", "--academy", env=env)], ["roster_unreadable"] * 2)
+        for old in lists.iterdir(): old.unlink()
+        first.write_text(good, encoding="utf-8")
+        (lists / "roster-third.json").write_text(json.dumps([{"student_name": STUDIO_NAME}]), encoding="utf-8")  # a list of nobody known stays closed
+        self.assertEqual([c for c, _ in self.submit("scratch", STUDIO_NAME, "--academy", env=env)], ["input_personal_data"] * 2)
+        self.table.write_text("[]", encoding="utf-8")
+        self.assertEqual([c for c, _ in self.submit("scratch")], ["programs_invalid"] * 2)
+        alone = self.base / "bin" / "runner"  # installed, and its policy names no clone
+        alone.parent.mkdir()
+        for source, cmd in ((CLAUDE_BIN, ["--job", "evals"]), (VERTEX_BIN, ["--model", "gemini-helium"])):
+            alone.write_bytes(source.read_bytes())
+            rc, answer = run_cmd([str(alone), "submit", *cmd, "--requests", str(self.base / "x"), "--dry-run"], env=self.env)
+            self.assertEqual((rc, answer["code"]), (2, "wall_unreadable"))
 
 
 class TestVertexTranscribeAndRule61(unittest.TestCase):
