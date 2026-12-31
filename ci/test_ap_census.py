@@ -187,6 +187,47 @@ exit 1
         calls = self.dpkg_log.read_text(encoding="utf-8").splitlines()
         self.assertLessEqual(len(calls), 2)
 
+    # spec: specs/ap/census.md#R2
+    # spec: specs/ap/census.md#R4
+    def test_archive_program_outcomes_are_owned_and_still_checked_for_rising_stock(self):
+        self.write_programs([
+            {"name": "host", "directory": "/root/workspace/work/host", "also": [],
+             "intent": "host", "repositories": [], "data": "none", "copy": "open", "places": []},
+            {"name": "academy", "directory": "/root/workspace/work/academy", "also": [],
+             "intent": "academy", "repositories": [], "data": "pupils", "copy": "private"},
+            {"name": "learning", "directory": "/root/workspace/work/learning", "also": [],
+             "intent": "learning", "repositories": [], "data": "owner", "copy": "private"},
+        ])
+        archive = self.root / "root/workspace/archive"
+        for rel in ("host-x", "academy-y", "learning", "hostile-thing", "foo-bar"):
+            (archive / rel).mkdir(parents=True)
+        (archive / "moves.tsv").write_text("", encoding="utf-8")
+        (self.root / "opt/host-x").mkdir(parents=True)
+        make_files(archive / "host-x", 400, self.now - 5 * DAY)
+        r1 = self.run_it("pass", now=self.now)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        d1 = self.read_census()
+        owned = ["/root/workspace/archive/host-x", "/root/workspace/archive/academy-y", "/root/workspace/archive/academy", "/root/workspace/archive/learning"]
+        unowned = ["/root/workspace/archive/hostile-thing", "/root/workspace/archive/foo-bar", "/root/workspace/archive/moves.tsv", "/opt/host-x"]
+        for p in owned:
+            self.assertNotIn(p, d1["first_day"])
+        for p in unowned:
+            self.assertIn(p, d1["first_day"])
+        self.assertEqual([x["path"] for x in d1["rows"] if x["kind"] == "rises"], ["/root/workspace/archive/host-x"])
+
+        # Same check on a later pass: owned outcomes stay out of `new`, unowned ones added later become `new`.
+        for rel in ("host-z", "academy-w", "learning-u", "hostile-other", "foo-baz"):
+            (archive / rel).mkdir()
+        (self.root / "opt/host-z").mkdir()
+        r2 = self.run_it("pass", now=self.now + DAY)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        d2 = self.read_census()
+        new_paths = [x["path"] for x in d2["rows"] if x["kind"] == "new"]
+        self.assertEqual(new_paths, ["/opt/host-z", "/root/workspace/archive/foo-baz", "/root/workspace/archive/hostile-other"])
+        for p in ("/root/workspace/archive/host-z", "/root/workspace/archive/academy-w", "/root/workspace/archive/academy", "/root/workspace/archive/learning-u"):
+            self.assertNotIn(p, d2["first_day"])
+        self.assertEqual([x["path"] for x in d2["rows"] if x["kind"] == "rises"], ["/root/workspace/archive/host-x"])
+
     # Case 5
     # spec: specs/ap/census.md#R4
     def test_case5_dated_folders_name_parent_only(self):
@@ -466,7 +507,8 @@ exit 1
             self.assertNotIn("kim-letters", json.dumps(d))
             self.assertEqual({(x["path"], x["files"], x["since"]) for x in d["rows"] if x["kind"] == "rises"}, {("/root/workspace/archive/kim", 300, since)})
             self.assertEqual([x for x in d["rows"] if x["kind"] == "new"], [])
-            self.assertIn("/root/workspace/archive/kim", d["first_day"])
+            # kim is now a program row, so archive/kim-letters is owned (R2(d)) and leaves first_day (R3).
+            self.assertNotIn("/root/workspace/archive/kim", d["first_day"])
 
     # spec: specs/ap/census.md#R7
     def test_an_earlier_file_with_one_wrong_value_is_kept_and_replaced(self):
