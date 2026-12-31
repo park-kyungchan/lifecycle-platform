@@ -3,8 +3,8 @@
 
 Reads sets from host/private-copy.json (copy, left_out) and adds one for each program with copy "private"
 (host/programs.json), leaves out every directory named real but those that `real` names with the owner's word, verifies each upload by fetching,
-decrypting and comparing every file hash inside a mode-0700 /dev/shm directory, prunes only
-older archives matching its own name pattern after verification, holds an exclusive lock file
+decrypting and comparing every file hash inside a mode-0700 /dev/shm directory, deletes nothing on
+the remote (every archive of every set stays there for good, by the owner's word), holds an exclusive lock file
 (exiting 4 when another run holds it), and exits 1 after copying if a directory directly below
 work or archive that holds a file (outside .git, node_modules, target, .venv, wt) or cannot be read, or one
 below tools where such a file changed in the last 14 days, has no owner rule; also while such a file changed in what
@@ -20,7 +20,7 @@ DEFAULT_CONFIG = HERE.parent / "host" / "private-copy.json"
 DEFAULT_BACKUP_CONFIG = "/etc/agent-platform/backup.json"
 DEFAULT_DEST = "gdrive-lifecycle:vps-private-copy-enc"
 DEFAULT_LOCK = "/run/lock/ap-private-copy.lock"
-DEFAULT_SECRET, DEFAULT_PROJECT, DEFAULT_KEEP = "vps-store-backup-key-2026-12", "project-7a7ef156-6ea9-43dd-a46", 14
+DEFAULT_SECRET, DEFAULT_PROJECT = "vps-store-backup-key-2026-12", "project-7a7ef156-6ea9-43dd-a46"
 DEFAULT_WORK_ROOT, DEFAULT_ARCHIVE_ROOT, DEFAULT_TOOLS_ROOT = "/root/workspace/work", "/root/workspace/archive", "/root/workspace/tools"
 MAX_SET_BYTES = 500 * 1024 * 1024
 GAP_LIVE_SECONDS = 14 * 86400
@@ -355,16 +355,10 @@ def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespa
         got, _, got_bad = _listing(back_dir, back_dir, real=frozenset(back_dir + r for r in real))
         if got_bad or got != want: raise CopyError(f"{name}: restored files differ: {len(want)} wanted, {len(got)} read")
 
-        pat = re.compile(rf"^{re.escape(name)}-[0-9]{{8}}T[0-9]{{6}}Z\.tar\.zst\.gpg$")
         try: ls = subprocess.run(["rclone", "lsf", "--files-only", opts.dest], stdin=subprocess.DEVNULL, capture_output=True, check=False)
         except OSError: raise CopyError(f"{name}: remote_list_failed")
         if ls.returncode != 0: raise CopyError(f"{name}: remote_list_failed")
-        matched = sorted(line for line in ls.stdout.decode("utf-8", "replace").splitlines() if "/" not in line and ".." not in line and pat.fullmatch(line))
-        if out_name not in matched: raise CopyError(f"{name}: uploaded_object_missing_in_listing")
-        stay = set(([n for n in matched if n != out_name] + [out_name])[-opts.keep:]) | {out_name}
-        for old in matched:
-            if old not in stay and _run_quiet(["rclone", "deletefile", f"{opts.dest.rstrip('/')}/{old}"]) != 0:
-                raise CopyError(f"{name}: remote_prune_failed")
+        if out_name not in ls.stdout.decode("utf-8", "replace").splitlines(): raise CopyError(f"{name}: uploaded_object_missing_in_listing")
         return f"{name}: sent {out_name}, {enc_size} bytes, sha256 {enc_sha[:16]}; fetched, decrypted, {len(got)} of {len(want)} files equal; {left} credential-like files left out"
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -526,11 +520,10 @@ def main(argv: list[str] | None = None) -> int:
                           ("--programs", str(HERE.parent / "host" / "programs.json")),
                           ("--lock-file", DEFAULT_LOCK)):
         ap.add_argument(flag, default=default)
-    ap.add_argument("--keep", type=int, default=DEFAULT_KEEP)
     ap.add_argument("--retry-wait", type=float, default=20.0)
     ap.add_argument("--set", dest="sets", action="append", default=[])
     opts = ap.parse_args(argv)
-    if not (1 <= opts.keep <= 365) or opts.retry_wait < 0:
+    if opts.retry_wait < 0:
         print("private-copy: invalid_args", file=sys.stderr); return 2
     try:
         copy_sets, left_out, real = load_config(opts.config)
