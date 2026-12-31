@@ -185,20 +185,43 @@ def parse_utc_time(text: str) -> dt.datetime | None:
     return parsed.astimezone(dt.timezone.utc)
 
 
+def policy_path() -> Path:
+    env = os.environ.get("AP_POLICY_FILE", "").strip()
+    return Path(env) if env else Path(DEFAULT_POLICY_PATH)
+
+
+INSTALLED = Path("/usr/local/bin")
+HOST_POLICY = Path("/etc/agent-platform/policy.json")
+
+
+def is_installed() -> bool:
+    return Path(__file__).resolve().parent == INSTALLED
+
+
+def checks_clone() -> Path:
+    """The clone that the policy names, for a runner that stands alone: it holds the forms and the wall. The installed runner
+    asks the host's own policy, so AP_POLICY_FILE cannot choose milder ones (rules: R11, R18)."""
+    policy = HOST_POLICY if is_installed() else policy_path()
+    return Path(json.loads(policy.read_text(encoding="utf-8"))["repositories"]["park-kyungchan/lifecycle-platform"]["clone"])
+
+
 def _load_forms() -> Any:
-    """The shared forms, of this checkout; an installed runner takes the clone that the policy names, as for the prices."""
+    """The shared forms, of this checkout, else of checks_clone()."""
     rel = "host/git/hooks/private_forms.py"
     path = Path(__file__).resolve().parent.parent / rel
     if not path.is_file():
-        policy = Path(os.environ.get("AP_POLICY_FILE", "").strip() or "/etc/agent-platform/policy.json")
-        clone = json.loads(policy.read_text(encoding="utf-8"))["repositories"]["park-kyungchan/lifecycle-platform"]["clone"]
-        path = Path(clone) / rel
+        path = checks_clone() / rel
     module = types.ModuleType("private_forms")
     exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)  # so no bytecode lands beside the hooks
     return module
 
 
-_forms = _load_forms()
+try:
+    _forms = _load_forms()
+except Exception as exc:
+    if __name__ != "__main__":
+        raise
+    fail("forms_unreadable", type(exc).__name__)
 SECRET_FORMS = _forms.SECRET_FORMS
 _EMAIL_RE = _forms.EMAIL_RE
 _scan_string = _forms.scan_string
@@ -263,22 +286,15 @@ def check_no_project_or_bucket_override(args: argparse.Namespace) -> None:
         fail("project_not_credited", "VERTEX_BATCH_BUCKET override is not permitted")
 
 
-def policy_path() -> Path:
-    env = os.environ.get("AP_POLICY_FILE", "").strip()
-    return Path(env) if env else Path(DEFAULT_POLICY_PATH)
-
-
 def wall(name: str, *args: Any) -> Any:
-    """One call of scripts/ap_batch_wall.py: beside this file or, for the installed runner, which stands alone, in the clone
-    that the policy names; what it refuses, and that it cannot be read, is a refusal here (rules: R18)."""
-    places = [Path(__file__).resolve().parent]
+    """One call of scripts/ap_batch_wall.py: beside this file or, for the installed runner, which stands alone, in
+    checks_clone(); what it refuses, and that it cannot be read, is a refusal here (rules: R18)."""
+    if is_installed():  # for tests of a checkout alone: a caller chooses no other table and no other lists
+        for key in ("AP_PROGRAMS_FILE", "AP_PUPIL_TERMS_DIR"):
+            os.environ.pop(key, None)
     try:
-        clone = json.loads(policy_path().read_text(encoding="utf-8"))["repositories"]["park-kyungchan/lifecycle-platform"]["clone"]
-        places.append(Path(clone) / "scripts")
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    try:
-        path = next(p / "ap_batch_wall.py" for p in places if (p / "ap_batch_wall.py").is_file())
+        path = Path(__file__).resolve().parent / "ap_batch_wall.py"
+        path = path if path.is_file() else checks_clone() / "scripts" / path.name
         spec = importlib.util.spec_from_file_location("ap_batch_wall", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -1344,6 +1360,8 @@ def cmd_submit(args: argparse.Namespace) -> None:
     if is_academy_or_pii_path(args.requests, args.academy):
         fail("academy_path", "refusing Academy/PII path for Vertex batch")
     wall("check_paths", args.academy, args.requests)
+    if args.display_name and wall("Names", args.academy).in_text(args.display_name):
+        fail("input_personal_data", {"field": "display_name", "form": "listed_name"})
     check_no_project_or_bucket_override(args)
     policy_data, vertex_cfg = load_vertex_policy()
     model_res = resolve_model_resource(args.model, vertex_cfg["models"])
@@ -1360,8 +1378,6 @@ def cmd_submit(args: argparse.Namespace) -> None:
         fail("unpriced_model", f"no price row for {short_model}@{location}")
 
     req_path = Path(args.requests)
-    if args.display_name and wall("Names", args.academy).in_text(args.display_name):
-        fail("input_personal_data", {"field": "display_name", "form": "listed_name"})
     count, upload_bytes, sum_in, sum_out, worst_case_micros = prepare_requests(
         req_path, embedding, price_row, args.academy
     )

@@ -43,7 +43,7 @@ def check_paths(academy: bool, *raw_paths: str) -> None:
 
 
 def _terms(path: Path) -> set[str]:
-    """The terms of one list, by the rules of the hooks in host/git/hooks."""
+    """The terms of one list, by the rules of the hooks in host/git/hooks: each entry yields one, or the list is unreadable."""
     data = json.loads(path.read_bytes().decode("utf-8"), parse_int=str, parse_float=str)
     found = [{part for key in ("student_name", "student_id") if isinstance(row.get(key), str)
               for part in re.split(r"[\n\x00]", row[key]) if len(part) >= 2} for row in data]

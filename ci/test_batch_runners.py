@@ -4075,7 +4075,35 @@ class TestProgramWall(unittest.TestCase):
         for source, cmd in ((CLAUDE_BIN, ["--job", "evals"]), (VERTEX_BIN, ["--model", "gemini-helium"])):
             alone.write_bytes(source.read_bytes())
             rc, answer = run_cmd([str(alone), "submit", *cmd, "--requests", str(self.base / "x"), "--dry-run"], env=self.env)
+            self.assertEqual((rc, answer["code"]), (2, "forms_unreadable"))
+        clone = self.base / "clone"  # it names one that holds the forms and no wall
+        (clone / "host/git/hooks").mkdir(parents=True)
+        shutil.copyfile(ROOT / "host/git/hooks/private_forms.py", clone / "host/git/hooks/private_forms.py")
+        self.policy.write_text(json.dumps({"repositories": {"park-kyungchan/lifecycle-platform": {"clone": str(clone)}}}), encoding="utf-8")
+        for source, cmd in ((CLAUDE_BIN, ["--job", "evals"]), (VERTEX_BIN, ["--model", "gemini-helium"])):
+            alone.write_bytes(source.read_bytes())
+            rc, answer = run_cmd([str(alone), "submit", *cmd, "--requests", str(self.base / "x"), "--dry-run"], env=self.env)
             self.assertEqual((rc, answer["code"]), (2, "wall_unreadable"))
+
+    # spec: specs/ap/batch-runners.md#R11
+    # spec: specs/ap/batch-runners.md#R18
+    def test_the_installed_runner_lets_no_caller_choose_its_forms_or_lists(self) -> None:
+        def policy(name: str) -> Path:
+            path = self.base / f"{name}.json"
+            path.write_text(json.dumps({"repositories": {"park-kyungchan/lifecycle-platform": {"clone": str(self.base / name)}}}), encoding="utf-8")
+            return path
+        host, chosen = policy("host-clone"), policy("chosen")
+        for source in (CLAUDE_BIN, VERTEX_BIN):
+            loader = machinery.SourceFileLoader("runner_as_installed", str(source))
+            runner = util.module_from_spec(util.spec_from_loader(loader.name, loader))
+            loader.exec_module(runner)
+            env = {"AP_POLICY_FILE": str(chosen), "AP_PUPIL_TERMS_DIR": str(self.base), "AP_PROGRAMS_FILE": str(self.table)}
+            with mock.patch.dict(os.environ, env), mock.patch.object(runner, "HOST_POLICY", host):
+                self.assertEqual(runner.checks_clone(), self.base / "chosen")  # a copy elsewhere, as in these tests
+                with mock.patch.object(runner, "INSTALLED", source.parent):
+                    self.assertEqual(runner.checks_clone(), self.base / "host-clone")
+                    runner.wall("check_paths", False)
+                    self.assertFalse({"AP_PUPIL_TERMS_DIR", "AP_PROGRAMS_FILE"} & os.environ.keys())
 
 
 class TestVertexTranscribeAndRule61(unittest.TestCase):
