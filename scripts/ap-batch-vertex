@@ -184,7 +184,7 @@ def parse_utc_time(text: str) -> dt.datetime | None:
 
 
 SECRET_FORMS = frozenset(
-    {"private_key", "github_token", "model_key", "tailnet_key", "assigned_value"}
+    {"private_key", "github_token", "model_key", "tailnet_key", "assigned_value", "google_client_secret"}
 )
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY")
 _GITHUB_TOKEN_RE = re.compile(
@@ -193,6 +193,7 @@ _GITHUB_TOKEN_RE = re.compile(
 _MODEL_KEY_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{32,}|AIza[A-Za-z0-9_-]{35,})"
 )
+_GOOGLE_SECRET_RE = re.compile(r"GOCSPX-[A-Za-z0-9_-]{28,}")
 _TAILNET_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])tskey-[A-Za-z0-9-]{20,}")
 _ASSIGNED_NAMES = (
     "token",
@@ -268,6 +269,8 @@ def _scan_string(text: str) -> str | None:
         return "tailnet_key"
     if _has_assigned_value(text):
         return "assigned_value"
+    if _GOOGLE_SECRET_RE.search(text):
+        return "google_client_secret"
     if _RRN_RE.search(text):
         return "rrn"
     if _KR_MOBILE_RE.search(text):

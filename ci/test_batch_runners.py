@@ -3582,6 +3582,7 @@ class TestBatchInputScan(unittest.TestCase):
             ("input_secret", "tailnet_key", "ts" + "key-" + "e5" * 10),
             ("input_secret", "assigned_value", "api" + "_key=" + "f6" * 16),
             ("input_secret", "assigned_value", "tok" + "en:=" + "g7" * 15 + "x"),
+            ("input_secret", "google_client_secret", "GOC" + "SPX-" + "h8" * 14),
             ("input_personal_data", "rrn", "900101-" + "1234567"),
             ("input_personal_data", "kr_mobile", "010-" + "1234-5678"),
             ("input_personal_data", "kr_mobile", "016 " + "234 5678"),
@@ -3695,6 +3696,7 @@ class TestBatchInputScan(unittest.TestCase):
         mk = "s" + "k-" + "b2" * 16
         tk = "ts" + "key-" + "c3" * 10
         av = "pass" + "wd: '" + "d4" * 16 + "'"
+        gs = "GOC" + "SPX-" + "h_" * 14
         rrn = "920304-" + "2345678"
         mob = "010-" + "9876-5432"
         mail = "user@" + "notexample.com"
@@ -3707,6 +3709,7 @@ class TestBatchInputScan(unittest.TestCase):
                 ("model_key", mk),
                 ("tailnet_key", tk),
                 ("assigned_value", av),
+                ("google_client_secret", gs),
                 ("rrn", rrn),
                 ("kr_mobile", mob),
                 ("email", mail),
@@ -3738,6 +3741,9 @@ class TestBatchInputScan(unittest.TestCase):
                 "sec" + "ret=" + "1" * 32,  # no letter
                 "sec" + "ret=" + "a1" * 15 + "a",  # 31 < 32
                 "tok" + "en=\n" + "a1" * 16,  # newline breaks blank run
+                "the prefix GOC" + "SPX- alone, in prose",
+                "GOC" + "SPX-" + "h" * 27,  # 27 < 28
+                "goc" + "spx-" + "h8" * 14,  # case-sensitive
                 "1900101-" + "1234567",  # leading digit
                 "900101-" + "12345678",  # trailing digit
                 "900101-" + "5234567",  # gender digit outside 1-4

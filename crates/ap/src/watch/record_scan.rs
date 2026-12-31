@@ -1,7 +1,7 @@
 //! The detector `transcripts` of `ap watch` (`specs/ap/watch.md` R50): the session records of this
 //! host's Claude Code and Antigravity sessions under the four record roots of
 //! `specs/ap/request.md` R25, judged line by line by the five forms of `scan` that pass `keep` and by
-//! two forms of pasted sign-in output. Only the bytes a record added since the last pass are read,
+//! two forms of pasted sign-in output and a Google OAuth client secret. Only the bytes a record added since the last pass are read,
 //! at most `BOUND` bytes per pass. Record bytes are held in memory only: of a hit only its path,
 //! its line and its form are kept.
 use super::{EVIDENCE, Read, Reading, SUMMARY, Severity, Signal, cut, key, refusal};
@@ -39,8 +39,10 @@ const NAMED: usize = 10;
 /// The two forms of pasted sign-in output.
 pub const OAUTH_CODE: &str = "oauth code";
 pub const ENCODED_TOKEN: &str = "encoded token";
+/// The form of a Google OAuth client secret.
+pub const GOOGLE_SECRET: &str = "google client secret";
 /// Every form, in the order a line is judged and signals are yielded.
-pub const FORMS: [&str; 7] = [
+pub const FORMS: [&str; 8] = [
     "private_key",
     "github_token",
     "model_key",
@@ -48,6 +50,7 @@ pub const FORMS: [&str; 7] = [
     "assigned_value",
     OAUTH_CODE,
     ENCODED_TOKEN,
+    GOOGLE_SECRET,
 ];
 const FORMS_VERSION: u64 = 2;
 /// An assigned value with one of these endings is the name of a file.
@@ -206,6 +209,17 @@ pub(crate) fn encoded_token_end(line: &[u8], i: usize) -> Option<usize> {
 fn encoded_token(line: &[u8]) -> bool {
     (0..line.len()).any(|i| encoded_token_end(line, i).is_some())
 }
+/// The exclusive end offset of a Google OAuth client secret at `i`: `GOCSPX-` and the whole run of
+/// at least 28 bytes of A-Z a-z 0-9 _ - after it, so the prefix alone is none. The byte before is
+/// not asked: in a record it is often the letter of a JSON escape (`\n`).
+pub(crate) fn google_secret_end(line: &[u8], i: usize) -> Option<usize> {
+    let body = line[i..].strip_prefix(b"GOCSPX-")?;
+    let n = body.iter().take_while(|b| name_byte(**b)).count();
+    (n >= 28).then_some(i + 7 + n)
+}
+fn google_secret(line: &[u8]) -> bool {
+    (0..line.len()).any(|i| google_secret_end(line, i).is_some())
+}
 /// Whether a line holds `f` by the forms as they were before `keep`: the triage compares a hit
 /// that stands from them too.
 fn wide(line: &[u8], f: &str) -> bool {
@@ -216,7 +230,7 @@ fn wide(line: &[u8], f: &str) -> bool {
         == Some(f)
 }
 /// The form a line of a record holds: the first of `scan`'s whose span passes `keep`, else
-/// `oauth code`, else `encoded token`; a line yields at most one hit.
+/// `oauth code`, else `encoded token`, else `google client secret`; a line yields at most one hit.
 pub fn form(line: &[u8]) -> Option<&'static str> {
     if scan::form(line).is_some() {
         let all = scan::spans(line);
@@ -229,6 +243,7 @@ pub fn form(line: &[u8]) -> Option<&'static str> {
     oauth_code(line)
         .then_some(OAUTH_CODE)
         .or_else(|| encoded_token(line).then_some(ENCODED_TOKEN))
+        .or_else(|| google_secret(line).then_some(GOOGLE_SECRET))
 }
 
 /// A record of the window: its path, modification time and size at the listing.
@@ -998,6 +1013,10 @@ fn spans(line: &[u8]) -> Vec<Secret> {
         }
     }
     for i in 0..line.len() {
+        if let Some(end) = google_secret_end(line, i) {
+            out.push(Secret(line[i..end].to_vec()));
+            continue;
+        }
         if let Some(end) = oauth_code_end(line, i, 20) {
             out.push(Secret(line[i..end].to_vec()));
             continue;
