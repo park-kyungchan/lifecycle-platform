@@ -94,6 +94,15 @@
       ],
       "databases": []
     },
+    "academy-real": {
+      "trees": [
+        "/root/workspace/work/academy/real",
+        "/root/workspace/archive/academy-edu-counsel-app-link/real",
+        "/root/workspace/archive/academy-edu-item-cache-pgvector/real",
+        "/root/workspace/private/academy-records/from-work/lifecycle-doubt-loop/real"
+      ],
+      "databases": []
+    },
     "lesson-marble": {
       "trees": [
         "/root/workspace/work/edu-lesson-marble"
@@ -158,7 +167,11 @@
     }
   },
   "real": {
-    "/root/workspace/work/edu-lesson-marble/real": "act-rq-de6a2580774d6c1230be2687096096fe"
+    "/root/workspace/work/edu-lesson-marble/real": "act-rq-de6a2580774d6c1230be2687096096fe",
+    "/root/workspace/work/academy/real": "act-rq-de6a2580774d6c1230be2687096096fe",
+    "/root/workspace/archive/academy-edu-counsel-app-link/real": "act-rq-de6a2580774d6c1230be2687096096fe",
+    "/root/workspace/archive/academy-edu-item-cache-pgvector/real": "act-rq-de6a2580774d6c1230be2687096096fe",
+    "/root/workspace/private/academy-records/from-work/lifecycle-doubt-loop/real": "act-rq-de6a2580774d6c1230be2687096096fe"
   },
   "left_out": {
     "/root/workspace/work/.claude": "made again by Claude Code: only the lock of its scheduled jobs",

@@ -764,8 +764,11 @@ class PrivateCopyTest(unittest.TestCase):
     def test_config_and_systemd_units(self) -> None:
         cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
         self.assertEqual(set(cfg.keys()), {"copy", "left_out", "real"})
-        # The one directory named real that leaves this host, with the request that holds his word: one more is a change of this test
-        self.assertEqual(cfg["real"], {"/root/workspace/work/edu-lesson-marble/real": "act-rq-de6a2580774d6c1230be2687096096fe"})
+        # The directories named real that leave this host, each with the request that holds his word: one more is a change of this test
+        four = ["/root/workspace/work/academy/real", "/root/workspace/archive/academy-edu-counsel-app-link/real",
+                "/root/workspace/archive/academy-edu-item-cache-pgvector/real", "/root/workspace/private/academy-records/from-work/lifecycle-doubt-loop/real"]
+        self.assertEqual(cfg["copy"]["academy-real"], {"trees": four, "databases": []})
+        self.assertEqual(cfg["real"], dict.fromkeys(["/root/workspace/work/edu-lesson-marble/real", *four], "act-rq-de6a2580774d6c1230be2687096096fe"))
         self.assertEqual(cfg["copy"]["edu-lessons"], {"trees": ["/root/workspace/work/edu-lessons"], "databases": []})
         self.assertEqual(
             cfg["copy"]["small"],
@@ -791,7 +794,7 @@ class PrivateCopyTest(unittest.TestCase):
         self.assertEqual(cfg["copy"]["studio-commits"], {"trees": ["/root/workspace/platforms/studio/.git"], "databases": []})
         self.assertEqual(cfg["copy"]["bundles-asks"], {"trees": ["/root/workspace/archive/bundles/asks"], "databases": []})
         self.assertEqual(cfg["copy"]["studio-data"], {"trees": ["/var/lib/studio"], "databases": ["postgres:studio-pg/studio/studio"]})
-        self.assertEqual(set(cfg["copy"]), {"edu-lessons", "small", "bundles-open", "bundles-asks", "studio-data", "studio-commits", "academy-tasks", "academy-papers", "academy-records",
+        self.assertEqual(set(cfg["copy"]), {"edu-lessons", "small", "bundles-open", "bundles-asks", "studio-data", "studio-commits", "academy-tasks", "academy-papers", "academy-records", "academy-real",
                                             "lesson-marble", "lesson-marble-faces", "lesson-marble-looks",
                                             "lesson-real", "lesson-real-rehearsal", "lesson-real-install", "lesson-real-stores", "lesson-real-days"})
         # Every exemption word for word: one more, or one that no longer waits, is a change of this test

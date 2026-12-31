@@ -860,7 +860,9 @@ def main() -> None:
     if args.check_store:
         sys.exit(check_store_cli(Path(args.academy_db)))
     recipient, target = load_config(args.config, args.folder, args.keep)
-    try: programs, closed = table.load(args.programs), table.private_paths(args.private_config, (args.work, args.archive))
+    try:
+        programs = table.load(args.programs)
+        closed = table.private_paths(args.private_config, (args.work, args.archive), programs)
     except table.ProgramsError as exc: fail(str(exc), 2)
     extra_repos = parse_extra_repos(args.extra_repo)
     archive = Path(args.archive).resolve()
