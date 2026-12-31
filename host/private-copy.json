@@ -97,11 +97,56 @@
         "/root/workspace/work/edu-lesson-marble/research/look"
       ],
       "databases": []
+    },
+    "lesson-real": {
+      "trees": [
+        "/root/workspace/work/edu-lesson-marble/real"
+      ],
+      "databases": []
+    },
+    "lesson-real-rehearsal": {
+      "trees": [
+        "/root/workspace/work/edu-lesson-marble/real/rehearsal"
+      ],
+      "databases": []
+    },
+    "lesson-real-install": {
+      "trees": [
+        "/root/workspace/work/edu-lesson-marble/real/edu-install"
+      ],
+      "databases": []
+    },
+    "lesson-real-stores": {
+      "trees": [
+        "/root/workspace/work/edu-lesson-marble/real/store",
+        "/root/workspace/work/edu-lesson-marble/real/store-2",
+        "/root/workspace/work/edu-lesson-marble/real/store-3",
+        "/root/workspace/work/edu-lesson-marble/real/store-4",
+        "/root/workspace/work/edu-lesson-marble/real/store-5",
+        "/root/workspace/work/edu-lesson-marble/real/store-6",
+        "/root/workspace/work/edu-lesson-marble/real/store-7",
+        "/root/workspace/work/edu-lesson-marble/real/store-10",
+        "/root/workspace/work/edu-lesson-marble/real/store-19",
+        "/root/workspace/work/edu-lesson-marble/real/store-20"
+      ],
+      "databases": []
+    },
+    "lesson-real-days": {
+      "trees": [
+        "/root/workspace/work/edu-lesson-marble/real/house-back",
+        "/root/workspace/work/edu-lesson-marble/real/pgback-days",
+        "/root/workspace/work/edu-lesson-marble/real/pgback-store-19",
+        "/root/workspace/work/edu-lesson-marble/real/scratch-20261225",
+        "/root/workspace/work/edu-lesson-marble/real/whose"
+      ],
+      "databases": []
     }
+  },
+  "real": {
+    "/root/workspace/work/edu-lesson-marble/real": "act-rq-de6a2580774d6c1230be2687096096fe"
   },
   "left_out": {
     "/root/workspace/work/.claude": "made again by Claude Code: only the lock of its scheduled jobs",
-    "/root/workspace/work/edu-lesson-marble/real": "not copied: no directory named real leaves this host (specs/ap/archive.md R66); 2.0 GB, rehearsal stores and the readings of real use, which exist only here",
     "/root/workspace/work/edu-lesson-marble/wt": "not copied: worktrees, 1.2 GB; edits not committed there and commits not pushed are in no copy",
     "/root/workspace/work/edu-lesson-marble/interview/kit/.venv": "made again by installing the packages; 55 MB",
     "/root/workspace/work/edu-lesson-marble/tools/pc-browser.pack": "made again by tools/pc-browser.sh --pack; 99 MB",
