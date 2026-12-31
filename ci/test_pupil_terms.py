@@ -1429,9 +1429,9 @@ mod.main()
             with self.subTest(case=label):
                 r = self.run_script(lms_cache=path, second_names=second)
                 self.assertEqual(r.returncode, 1)
-                self.assertIn(f"pupil-terms: {code}\n", r.stderr)
+                self.assertEqual(r.stderr, f"pupil-terms: {code}\npupil-terms: terms_dropped\n")  # the bed's first pupils are gone too
                 summary = json.loads(r.stdout)
-                self.assertIn(code, summary["faults"])
+                self.assertEqual(summary["faults"], [code, "terms_dropped"])
                 self.assertEqual(roster.read_bytes(), kept)
                 self.assertIn(pupil, roster_terms(self.target))
                 self.assertIn(f"Qexel Vorn{count}", roster_terms(roster.with_name("roster-studio.json")))
@@ -1476,6 +1476,16 @@ mod.main()
         r = self.run_script(second_names=second, lms_cache=self.make_lms([{"student_name": "가상다섯"}]))
         self.assertEqual((r.returncode, json.loads(r.stdout)["faults"]), (1, ["second_names_unreadable"]))
         self.assertIn("가상다섯", self.lms_roster())
+
+        # A list that cannot be read is told once, though it is tried again for the scan; two such lists are told twice.
+        second.write_text(json.dumps(["Qexel Vorn"]), encoding="utf-8")
+        for broken in ((two,), (self.target,), (self.target, two)):
+            kept = [path.read_bytes() for path in broken]
+            for path in broken: path.write_text("{", encoding="utf-8")
+            r = self.run_script(second_names=second, lms_cache=lms)
+            self.assertEqual((r.returncode, json.loads(r.stdout)["faults"]), (1, ["target_unreadable"] * len(broken)))
+            self.assertEqual(r.stderr, "pupil-terms: target_unreadable\n" * len(broken))
+            for path, old in zip(broken, kept): path.write_bytes(old)
 
         # Without any first list the others are still searched, and that is a fault.
         self.target.unlink()

@@ -1030,14 +1030,18 @@ def main() -> None:
     target = Path(args.target)
 
     faults: list[str] = []
+    told: set[tuple[str, Path]] = set()
 
-    def attempt(step, *step_args):
-        """The step's answer; None after a fault, which is reported while the other lists go on."""
+    def attempt(step, *step_args, about: Path | None = None):
+        """The step's answer; None after a fault, which is reported, once for each list, while the other lists go on."""
         try:
             return step(*step_args)
         except Fault as exc:
-            faults.append(str(exc))
-            print(f"pupil-terms: {exc}", file=sys.stderr)
+            if about is None or (str(exc), about) not in told:
+                faults.append(str(exc))
+                print(f"pupil-terms: {exc}", file=sys.stderr)
+            if about is not None:
+                told.add((str(exc), about))
             return None
 
     def first_source():
@@ -1064,7 +1068,7 @@ def main() -> None:
         ensure_private_dirs(target)
         lock_fd = open_lock(target.parent / ".lock")
         try:
-            done = attempt(write_first, first[0], first[2]) if first else None
+            done = attempt(write_first, first[0], first[2], about=target) if first else None
             written = bool(done and done[0])
             if done and done[2]:
                 # Kept, and told: a pupil does not leave the store's history.
@@ -1075,9 +1079,9 @@ def main() -> None:
                 (target.parent / SECOND_ROSTER_NAME, second, frozenset()),
                 (target.parent / LMS_ROSTER_NAME, lms, LMS_NOT_PUPILS),
             ):
-                added = attempt(add_to_roster, path, records, leave_out) if records else None
+                added = attempt(add_to_roster, path, records, leave_out, about=path) if records else None
                 if added is None:
-                    kept = attempt(read_existing_target, path)
+                    kept = attempt(read_existing_target, path, about=path)
                     added = (False, extract_roster_terms(kept[2]) if kept else set(), False)
                 terms.append(added[1])
 
