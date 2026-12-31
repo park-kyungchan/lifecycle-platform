@@ -18,6 +18,7 @@ It reads only: it deletes, moves, sends and opens nothing, and it never prints t
   On the first valid pass every unowned name is recorded in `first_day` (path only) and counted in one `first_day` row instead of listed individually.
   On later passes an unowned name that is not in `first_day` becomes a `new` row preserving the day it was first seen (`since`), until it is owned or gone.
   A name in `first_day` that vanishes or becomes owned leaves `first_day`, and if it comes back later it is reported as `new`.
+  When `dpkg` does not answer, nothing becomes new: what was known stays, and without a file yet none is written.
 - R4: Rising old stock.
   Question 2 performs one `os.scandir` walk of the same roots, `work` included, on one filesystem, following no symlinks and opening no files, counting while walking without keeping a list of all paths in memory.
   It skips every directory below `.git`, `node_modules`, `/proc`, `/sys`, `/dev`, `/run`, `/snap`, `/usr`, `/boot`, and any place with `"ends": "live"`.
@@ -31,16 +32,22 @@ It reads only: it deletes, moves, sends and opens nothing, and it never prints t
   A `log` place is excluded from rising counts and is named only as `over_limit` when its size exceeds `limit_mb` (1048576 bytes per MB), with `why` saying so.
   A place with another `ends` is still named when it rises, with `why` stating that this end removed too little.
 - R6: Retention of rising rows.
+  What could not be read on a day keeps its row as it was.
   A `rises` row once named stays, even when its rise stops, until its count of old files is at least 20% below the highest count seen for it, or an accepted `log` or `live` place takes it.
 - R7: Output format, privacy, unread entries and corrupt state.
   Each row holds `kind` (`new`, `rises`, `first_day`, or `over_limit`), `path`, `program` (longest matching row, else `null`), `ends` (or `null`), `files`, `rise`, `mb`, `since` (first day named) and `why`.
   The file holds `at`, `unread`, `first_day` and `rows` (plus `peaks` to remember the highest count seen per rising path).
-  Below a program whose `data` is `pupils` or `owner`, every written or printed path is cut to the owning `directory`, `also` or `at`.
+  Every written or printed path is cut at what is private: the `directory`, `also`, `at` and checkout of a program whose `data` is `pupils` or `owner`;
+  its finished work `archive/<program>` and `archive/<program>-*`, written as `archive/<program>`;
+  a path that `host/private-copy.json` copies, below `/var/lib` the first directory of it;
+  and a name that begins with `-`, as session records spell a working directory, with all below it.
+  When either table cannot be read nothing is written.
   Any character outside printable ASCII is replaced with `?`.
   A directory that cannot be listed goes to `unread` (after the same cut and replacement) without ending the walk; a directory that vanishes during the walk is no fault.
   `pass` exits `1` when `unread` is non-empty or when an existing `census.json` cannot be read as a valid census file; in the second case the old file is kept as `census.json.unread` and `unread` says so without making a new first day silently.
 - R8: Scheduled run.
-  `deploy/ap-place.service` runs `scripts/ap-census pass` after `ap-place` via `ExecStopPost=` with `TimeoutStopSec=3600`, so a failure of either does not keep the other from running or hide its failure, while preserving the `ExecStart=` line checked by `ci/test_ap_place.py`.
+  `deploy/ap-place.service` runs `scripts/ap-census pass` before `ap-place` as `ExecStartPre=-`: how it ends keeps `ap-place` neither from running nor from being stopped in the usual time.
+  A pass that failed shows in `unread` of its file, or in an `at` that is more than a day old.
 
 ## Not included
 

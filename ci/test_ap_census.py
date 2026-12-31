@@ -17,9 +17,6 @@ SCRIPT = REPO / "scripts" / "ap-census"
 PROGRAMS_REL = f"{REPO}/host/programs.json".lstrip("/")
 DEPLOY_REL = f"{REPO}/deploy".lstrip("/")
 DAY = 86400
-# Fixed synthetic "now" far enough in the future that real ctime on freshly created test files is older than 10 days?
-# Wait: ctime is wall-clock now; we set AP_CENSUS_NOW = real_now + N * DAY so max(mtime, ctime) is strictly before the border.
-BASE_NOW = int(os.path.getmtime(REPO / "README.md")) + 60 * DAY
 
 
 def load_census():
@@ -57,15 +54,13 @@ class CensusTest(unittest.TestCase):
             {"name": "academy", "directory": "/root/workspace/work/academy", "also": [],
              "intent": "academy", "repositories": [], "data": "pupils", "copy": "private"},
         ])
+        self.write_private([])
         (self.root / "root/workspace/work/host").mkdir(parents=True, exist_ok=True)
         (self.root / "root/workspace/work/academy").mkdir(parents=True, exist_ok=True)
         # Default fake dpkg owns nothing and records calls so we can verify batching.
         self.dpkg_log = self.tmp / "dpkg.log"
         self.set_dpkg([])
-        # Pick synthetic "now" well past real wall-clock ctime so os.utime-aged files stay older than ctime checks
-        # Wait: because max(mtime, ctime) uses wall-clock ctime, we shift "now" forward by 100 days in tests:
-        #   a file created right now has ctime = wall_now, so at fake_now = wall_now + 100*DAY,
-        #   we can set mtime = fake_now - age*DAY... wait, for age < 100, mtime > ctime so max(mtime, ctime) == mtime!
+        # A file made now has a ctime of now. With "now" 100 days ahead, the mtime that a test sets is the later of the two.
         import time
         self.now = time.time() + 100 * DAY
         self.env = {
@@ -286,6 +281,44 @@ exit 1
         self.assertEqual(rises[0]["ends"], "ap-shelf, 7 days")
         self.assertIn("removed too little", rises[0]["why"])
 
+    def write_private(self, trees):
+        (self.root / PROGRAMS_REL).with_name("private-copy.json").write_text(json.dumps(
+            {"copy": {"a": {"trees": trees, "databases": ["postgres:box/usr/base"]}}, "left_out": {}}), encoding="utf-8")
+
+    # spec: specs/ap/census.md#R7
+    def test_nothing_private_is_named_deeper_wherever_it_lies(self):
+        self.write_programs([
+            {"name": "host", "directory": "/root/workspace/work/host", "also": [], "intent": "host", "repositories": [], "data": "none", "copy": "open", "places": []},
+            {"name": "academy", "directory": "/root/workspace/work/academy", "also": [], "intent": "academy", "repositories": ["academy-platform"], "data": "pupils", "copy": "private"}])
+        self.write_private(["/root/workspace/archive/edu-old", "/var/lib/read-only/rows/cards"])
+        places = {"root/workspace/archive/academy-kim/kim": "/root/workspace/archive/academy", "root/workspace/archive/edu-old/kim": "/root/workspace/archive/edu-old",
+                  "var/lib/read-only/kim": "/var/lib/read-only", "root/workspace/platforms/academy-platform/kim": "/root/workspace/platforms/academy-platform",
+                  "root/.claude/projects/-root-workspace-work-academy-kim": "/root/.claude/projects"}
+        for at in places: make_files(self.root / at, 350, self.now - 5 * DAY)
+        r = self.run_it("pass")
+        self.assertEqual({x["path"] for x in self.read_census()["rows"] if x["kind"] == "rises"}, set(places.values()), r.stderr)
+        self.assertNotIn("kim", r.stdout + r.stderr + (self.state / "census.json").read_text(encoding="utf-8"))
+        (self.root / PROGRAMS_REL).with_name("private-copy.json").unlink()  # without the list of what is private nothing is written
+        before = (self.state / "census.json").read_bytes()
+        self.assertNotEqual(self.run_it("pass").returncode, 0)
+        self.assertEqual((self.state / "census.json").read_bytes(), before)
+
+    # spec: specs/ap/census.md#R3
+    def test_without_dpkg_nothing_becomes_new_and_no_first_day_is_made(self):
+        (self.root / "opt/known").mkdir()
+        dpkg, ok = self.bin / "dpkg", None
+        ok = dpkg.read_text(encoding="utf-8")
+        dpkg.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+        self.assertNotEqual(self.run_it("pass").returncode, 0)
+        self.assertFalse((self.state / "census.json").exists())
+        dpkg.write_text(ok, encoding="utf-8")
+        self.run_it("pass"); first = self.read_census()["first_day"]
+        dpkg.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+        (self.root / "opt/other").mkdir()
+        self.assertEqual(self.run_it("pass").returncode, 1)
+        now = self.read_census()
+        self.assertEqual((now["first_day"], [x for x in now["rows"] if x["kind"] == "new"], now["unread"]), (first, [], ["dpkg"]))
+
     # Case 10
     # spec: specs/ap/census.md#R7
     def test_case10_pupils_program_cuts_deeper_path_and_sanitizes_non_ascii(self):
@@ -400,7 +433,7 @@ exit 1
         self.assertEqual(len(host_rows), 1)
         self.assertIn("places", host_rows[0])
         places = mod.validate_places(host_rows[0]["places"])
-        self.assertEqual(len(places), 12)
+        self.assertEqual(len(places), 11)
         expected = {
             "/var/lib/postgresql": "live",
             "/var/lib/docker": "live",
@@ -408,23 +441,22 @@ exit 1
             "/var/lib/agent-platform/pg": "live",
             "/var/lib/studio": "live",
             "/var/lib/agent-platform/reviews": "ap-shelf, 7 days",
-            "/var/lib/agent-platform/runs": "ap-shelf, 7 days",
-            "/var/backups/agent-platform-content": "install-content.sh, 20 days",
             "/root/.config/gcloud/logs": "log",
-            "/root/.claude/projects": "ap-shelf, 14 days",
-            "/root/.gemini": "ap-shelf, 14 days",
-            "/root/.agy-accounts": "ap-shelf, 14 days",
+            "/root/.claude/projects": "ap-shelf, 3 days",
+            "/root/.gemini/antigravity-cli": "ap-shelf, 1 days",
+            "/root/.agy-accounts/a/.gemini/antigravity-cli": "ap-shelf, 1 days",
+            "/root/.agy-accounts/b/.gemini/antigravity-cli": "ap-shelf, 1 days",
         }
         self.assertEqual({p["at"]: p["ends"] for p in places}, expected)
         gcloud = next(p for p in places if p["at"] == "/root/.config/gcloud/logs")
         self.assertEqual((gcloud["reason"], gcloud["limit_mb"]), ("gcloud keeps its own, 30 days", 200))
 
     # spec: specs/ap/census.md#R8
-    def test_service_runs_census_independently_after_place(self):
+    def test_service_runs_the_census_before_the_pass_and_apart_from_it(self):
         svc = (REPO / "deploy/ap-place.service").read_text(encoding="utf-8").splitlines()
         self.assertIn("ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-place pass --from 2027-01-10", svc)
-        self.assertIn("ExecStopPost=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-census pass", svc)
-        self.assertIn("TimeoutStopSec=3600", svc)
+        self.assertIn("ExecStartPre=-/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-census pass", svc)
+        self.assertFalse([line for line in svc if line.startswith("TimeoutStop")])
 
 
 if __name__ == "__main__":

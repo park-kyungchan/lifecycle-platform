@@ -10,11 +10,10 @@
     {"at":"/var/lib/agent-platform/pg","ends":"live"},
     {"at":"/var/lib/studio","ends":"live"},
     {"at":"/var/lib/agent-platform/reviews","ends":"ap-shelf, 7 days"},
-    {"at":"/var/lib/agent-platform/runs","ends":"ap-shelf, 7 days"},
-    {"at":"/var/backups/agent-platform-content","ends":"install-content.sh, 20 days"},
     {"at":"/root/.config/gcloud/logs","ends":"log","reason":"gcloud keeps its own, 30 days","limit_mb":200},
-    {"at":"/root/.claude/projects","ends":"ap-shelf, 14 days"},
-    {"at":"/root/.gemini","ends":"ap-shelf, 14 days"},
-    {"at":"/root/.agy-accounts","ends":"ap-shelf, 14 days"}
+    {"at":"/root/.claude/projects","ends":"ap-shelf, 3 days"},
+    {"at":"/root/.gemini/antigravity-cli","ends":"ap-shelf, 1 days"},
+    {"at":"/root/.agy-accounts/a/.gemini/antigravity-cli","ends":"ap-shelf, 1 days"},
+    {"at":"/root/.agy-accounts/b/.gemini/antigravity-cli","ends":"ap-shelf, 1 days"}
   ]}
 ]
