@@ -348,9 +348,21 @@ class PrivateCopyTest(unittest.TestCase):
         self.assertEqual(said, "private-copy: in no copy, 5 named: " + ", ".join((
             str(self.work / "academy"), f"{self.edu} (below real/)", f"{self.work / 'learning'} (below real/)", "<academy directory>", str(self.archive / "edu-named"))))
 
-        shutil.rmtree(self.work / "learning")
-        gone = self.run_copy(extra_args=("--set", "learning"))
-        self.assertIn("learning: missing_source (tree)", gone.stderr)
+        shutil.rmtree(self.work / "learning")  # its finished outcome is still there
+        self.assertIn("learning: missing_source (tree)", self.run_copy(extra_args=("--set", "learning")).stderr)
+        shutil.rmtree(self.archive / "learning-unit")
+        self.assertIn("learning: missing_source (tree)", self.run_copy(extra_args=("--set", "learning")).stderr)
+        # A home that is not there yet: the set takes the others, without their worktrees, and the run names it
+        rows = json.loads(self.programs.read_text(encoding="utf-8")); rows[1]["also"] = [str(self.work / "older")]
+        self.programs.write_text(json.dumps(rows), encoding="utf-8")
+        for rel in ("a.md", "wt/one/a.rs"):
+            path = self.work / "older" / rel
+            path.parent.mkdir(parents=True, exist_ok=True); path.write_text(rel, encoding="utf-8")
+        one = self.run_copy(extra_args=("--set", "learning"))
+        self.assertRegex(one.stdout, r"learning: sent .* 1 of 1 files equal")
+        self.assertIn(f"{self.work / 'learning'} (home missing)", one.stdout)
+        self.assertIn(f", {self.work / 'older' / 'wt'}", one.stdout)  # in no copy, so named
+        self.assertNotIn("home missing", one.stderr)
         self.write_cfg(copy_sets={"learning": {"trees": [str(self.small)], "databases": []}})
         self.assertIn("program_set_named_twice", self.run_copy().stderr)
         self.write_cfg(copy_sets={"x": {"trees": [str(self.edu / "real")], "databases": []}})
@@ -359,6 +371,20 @@ class PrivateCopyTest(unittest.TestCase):
         self.write_cfg()
         bad = self.run_copy()
         self.assertEqual((bad.returncode, "programs_invalid" in bad.stderr), (2, True), bad.stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_a_real_below_a_copied_worktree_or_outside_work_is_named(self) -> None:
+        task, state = self.work / "edu-task", self.root / "state"
+        self.write_cfg(copy_sets={"tasks": {"trees": [str(task), str(state)], "databases": []}}, left_out={str(task / "real"): "not copied: asked"})
+        for path in (task / "a.md", task / "real" / "rows.json", state / "a.md"):
+            path.parent.mkdir(parents=True, exist_ok=True); path.write_text("x", encoding="utf-8")
+        said = lambda: next(line for line in self.run_copy(extra_args=("--set", "tasks")).stdout.splitlines() if line.startswith("private-copy: in no copy"))
+        self.assertIn(str(task / "real"), said())
+        self.assertNotIn("(below real/)", said())
+        for path in (task / "wt" / "x" / "real" / "rows.json", state / "Real" / "rows.json"):
+            path.parent.mkdir(parents=True, exist_ok=True); path.write_text("x", encoding="utf-8")
+        self.assertIn(f"{task} (below real/)", said())
+        self.assertIn(f"{state} (below real/)", said())
 
     # spec: specs/ap/archive.md#R66
     def test_what_waits_for_a_word_stays_a_gap_while_it_is_worked_on(self) -> None:
@@ -403,7 +429,7 @@ class PrivateCopyTest(unittest.TestCase):
     def test_a_path_inside_an_entry_of_work_or_the_archive_is_refused(self) -> None:
         inside = self.work / "host" / "try" / "data"
         inside.mkdir(parents=True); (inside / "rows.csv").write_text("x", encoding="utf-8")
-        for path in (inside, self.edu / "x", self.archive / "ws-old" / "x", self.work, self.root):
+        for path in (inside, self.archive / "ws-old" / "x", self.work, self.root):
             for why in ("waits for the owner: asked", "not copied: his word"):
                 with self.subTest(path=path, why=why):
                     self.write_cfg(left_out={str(path): why})
@@ -411,6 +437,22 @@ class PrivateCopyTest(unittest.TestCase):
                     self.assertEqual((res.returncode, res.stdout, res.stderr), (2, "", "private-copy: private_path_not_direct\n"))
         self.write_cfg(copy_sets={"x": {"trees": [str(inside)], "databases": []}})
         self.assertIn("private_path_not_direct", self.run_copy().stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_a_tree_is_copied_without_what_is_named_inside_it(self) -> None:
+        for rel in ("built/a.bin", "packed.pack", "asked/a.md", "pictures/a.png", "notes/built/a.md"):
+            path = self.edu / rel
+            path.parent.mkdir(parents=True, exist_ok=True); path.write_text(rel, encoding="utf-8")
+        sets = {"edu-lessons": {"trees": [str(self.edu)], "databases": []}, "pictures": {"trees": [str(self.edu / "pictures")], "databases": []}}
+        inside = {str(self.edu / "built"): "made again by a script", str(self.edu / "packed.pack"): "not copied: too big"}
+        self.write_cfg(sets, {**inside, str(self.edu / "asked"): "waits for the owner: asked"})
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("gap 1 uncovered: ", res.stderr)
+        self.assertIn(f"private-copy: in no copy, 2 named: {self.edu / 'packed.pack'}, {self.edu / 'asked'}\n", res.stdout)
+        got = {name: {Path(m).relative_to(str(self.edu)[1:]).as_posix() for m in self.decrypt_member_names(next((self.remote / "fake" / "vps-private-copy-enc").glob(name + "-2*")))}
+               for name in sets}
+        self.assertEqual(got, {"edu-lessons": {self.secret_fname, "notes/built/a.md"}, "pictures": {"pictures/a.png"}})
 
     # spec: specs/ap/archive.md#R66
     def test_a_file_of_the_archive_that_is_left_out_is_named(self) -> None:
@@ -665,6 +707,8 @@ class PrivateCopyTest(unittest.TestCase):
                     "/var/lib/gang-a/service",
                     "/var/lib/line-gateway/media",
                     "/root/workspace/tools/line-gateway/.git",
+                    "/var/lib/learn-backend-arch",
+                    "/var/lib/learn-tutor",
                 ],
                 "databases": [
                     "/var/lib/academy-read/edu-ops/edu-ops-cache.sqlite",
@@ -675,25 +719,24 @@ class PrivateCopyTest(unittest.TestCase):
         )
         self.assertEqual(cfg["copy"]["bundles-open"], {"trees": ["/root/workspace/archive/bundles/open"], "databases": []})
         self.assertEqual(cfg["copy"]["studio-commits"], {"trees": ["/root/workspace/platforms/studio/.git"], "databases": []})
-        self.assertEqual(set(cfg["copy"]), {"edu-lessons", "small", "bundles-open", "studio-commits"})
+        self.assertEqual(set(cfg["copy"]), {"edu-lessons", "small", "bundles-open", "studio-commits", "academy-tasks", "academy-papers",
+                                            "lesson-marble", "lesson-marble-faces", "lesson-marble-looks"})
         # Every exemption word for word: one more, or one that no longer waits, is a change of this test
         work, archive, tools, asked = "/root/workspace/work/", "/root/workspace/archive/", "/root/workspace/tools/", "; the owner has not been asked"
-        home = "waits for the owner: home of the program, its finished outcomes in the archive wait with it" + asked
+        marble, checkout = work + "edu-lesson-marble/", "made again by checking out commit {} of academy-platform, which is on GitHub"
         expected_left_out = {
-            work + "academy": home, work + "phone": home,
-            work + "edu-lesson-marble": "not copied: code in worktrees of academy-platform, orders and measured runs of a build (3 GB)" + asked,
-            **{work + n: "not copied: task notes" + asked for n in (
-                "edu-item-cache-pgvector", "edu-lesson-prompts", "edu-lessons-loop", "edu-ops-findings-20261216", "edu-skill-pattern-refit",
-                "edu-student-db-arch", "edu-counsel-app-link", "ws-edu-host-ontology", "ws-edu-math-theory-corpus", "phone-backend-arch")},
-            **{work + n: "waits for the owner: task notes" + asked for n in (
-                "edu-ops-item-audit", "edu-print-queues", "edu-skills-eval", "edu-studyreport-create", "ws-edu-decision-evidence")},
+            work + ".claude": "made again by Claude Code: only the lock of its scheduled jobs",
+            marble + "real": "not copied: no directory named real leaves this host (specs/ap/archive.md R66); 2.0 GB, rehearsal stores and the readings of real use, which exist only here",
+            marble + "wt": "not copied: worktrees, 1.2 GB; edits not committed there and commits not pushed are in no copy",
+            marble + "interview/kit/.venv": "made again by installing the packages; 55 MB",
+            marble + "tools/pc-browser.pack": "made again by tools/pc-browser.sh --pack; 99 MB",
+            marble + "tools/private-db/parts": "made again by downloading rclone and pgvector; 58 MB",
+            **{marble + d + "old-tree.pack": f"made again by git archive of commit {c} of academy-platform, which is on GitHub; 54 MB"
+               for d, c in (("trials-undo/", "5edd79a6"), ("trials-undo/r94/", "08477f70"))},
+            **{marble + "trials-undo/r94/tree-" + c: checkout.format(c) for c in ("08477f70", "54b14b32", "ab1a59d6", "d5c9f956", "f1821e97")},
             work + "edu-python-course": "waits for its move to learning/sources, which the set learning copies",
-            **{archive + n: "not copied: finished Academy papers" + asked for n in (
-                "acad-reliability-review", "acad-wrongnote-review", "edu-dailyrecord-g3", "edu-grade-authority", "edu-item-text", "edu-lesson-run",
-                "edu-lessons-backup-20261128T215119Z.tgz", "edu-lessons-backup-20261128T220532Z.tgz", "edu-ops-alimtalk-plan", "edu-ops-isolated-worker",
-                "edu-ops-reliability", "edu-ops-wrongnote", "edu-paper-identity", "edu-print", "edu-retire-legacy-mcp", "edu-skill-field-lessons",
-                "edu-skill-refresh", "edu-skill-refresh-2", "edu-skill-written-grading", "edu-skills-prevlesson", "edu-skills-prevtarget",
-                "edu-student-history", "edu-studyreport-save")},
+            **{archive + f"edu-lessons-backup-{at}.tgz": "not copied: its commits and files are in the set edu-lessons, but for one file of local settings"
+               for at in ("20261128T215119Z", "20261128T220532Z")},
             archive + "bundles": "not copied: open/ is the set bundles-open; asks/ holds commits of private repositories" + asked,
             tools + "line-gateway": "made again by checking out its history (.git in the set small)",
             tools + "rea": "made again by downloading the tools",

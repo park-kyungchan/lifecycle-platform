@@ -12,7 +12,9 @@
         "/var/lib/gang-a/runner",
         "/var/lib/gang-a/service",
         "/var/lib/line-gateway/media",
-        "/root/workspace/tools/line-gateway/.git"
+        "/root/workspace/tools/line-gateway/.git",
+        "/var/lib/learn-backend-arch",
+        "/var/lib/learn-tutor"
       ],
       "databases": [
         "/var/lib/academy-read/edu-ops/edu-ops-cache.sqlite",
@@ -31,51 +33,89 @@
         "/root/workspace/platforms/studio/.git"
       ],
       "databases": []
+    },
+    "academy-tasks": {
+      "trees": [
+        "/root/workspace/work/edu-counsel-app-link",
+        "/root/workspace/work/edu-item-cache-pgvector",
+        "/root/workspace/work/edu-ops-item-audit",
+        "/root/workspace/work/edu-print-queues",
+        "/root/workspace/work/edu-skills-eval",
+        "/root/workspace/work/edu-studyreport-create",
+        "/root/workspace/work/ws-edu-decision-evidence",
+        "/root/workspace/work/ws-edu-host-ontology",
+        "/root/workspace/work/ws-edu-math-theory-corpus"
+      ],
+      "databases": []
+    },
+    "academy-papers": {
+      "trees": [
+        "/root/workspace/archive/acad-reliability-review",
+        "/root/workspace/archive/acad-wrongnote-review",
+        "/root/workspace/archive/edu-dailyrecord-g3",
+        "/root/workspace/archive/edu-grade-authority",
+        "/root/workspace/archive/edu-item-text",
+        "/root/workspace/archive/edu-lesson-prompts",
+        "/root/workspace/archive/edu-lesson-run",
+        "/root/workspace/archive/edu-lessons-loop",
+        "/root/workspace/archive/edu-ops-alimtalk-plan",
+        "/root/workspace/archive/edu-ops-findings-20261216",
+        "/root/workspace/archive/edu-ops-isolated-worker",
+        "/root/workspace/archive/edu-ops-reliability",
+        "/root/workspace/archive/edu-ops-wrongnote",
+        "/root/workspace/archive/edu-paper-identity",
+        "/root/workspace/archive/edu-print",
+        "/root/workspace/archive/edu-retire-legacy-mcp",
+        "/root/workspace/archive/edu-skill-field-lessons",
+        "/root/workspace/archive/edu-skill-pattern-refit",
+        "/root/workspace/archive/edu-skill-refresh",
+        "/root/workspace/archive/edu-skill-refresh-2",
+        "/root/workspace/archive/edu-skill-written-grading",
+        "/root/workspace/archive/edu-skills-prevlesson",
+        "/root/workspace/archive/edu-skills-prevtarget",
+        "/root/workspace/archive/edu-student-db-arch",
+        "/root/workspace/archive/edu-student-history",
+        "/root/workspace/archive/edu-studyreport-save"
+      ],
+      "databases": []
+    },
+    "lesson-marble": {
+      "trees": [
+        "/root/workspace/work/edu-lesson-marble"
+      ],
+      "databases": []
+    },
+    "lesson-marble-faces": {
+      "trees": [
+        "/root/workspace/work/edu-lesson-marble/research/faces"
+      ],
+      "databases": []
+    },
+    "lesson-marble-looks": {
+      "trees": [
+        "/root/workspace/work/edu-lesson-marble/research/eval",
+        "/root/workspace/work/edu-lesson-marble/research/look"
+      ],
+      "databases": []
     }
   },
   "left_out": {
-    "/root/workspace/work/academy": "waits for the owner: home of the program, its finished outcomes in the archive wait with it; the owner has not been asked",
-    "/root/workspace/work/phone": "waits for the owner: home of the program, its finished outcomes in the archive wait with it; the owner has not been asked",
-    "/root/workspace/work/edu-lesson-marble": "not copied: code in worktrees of academy-platform, orders and measured runs of a build (3 GB); the owner has not been asked",
-    "/root/workspace/work/edu-item-cache-pgvector": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/work/edu-lesson-prompts": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/work/edu-lessons-loop": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/work/edu-ops-findings-20261216": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/work/edu-skill-pattern-refit": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/work/edu-student-db-arch": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/work/edu-counsel-app-link": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/work/ws-edu-host-ontology": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/work/ws-edu-math-theory-corpus": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/work/phone-backend-arch": "not copied: task notes; the owner has not been asked",
-    "/root/workspace/work/edu-ops-item-audit": "waits for the owner: task notes; the owner has not been asked",
-    "/root/workspace/work/edu-print-queues": "waits for the owner: task notes; the owner has not been asked",
-    "/root/workspace/work/edu-skills-eval": "waits for the owner: task notes; the owner has not been asked",
-    "/root/workspace/work/edu-studyreport-create": "waits for the owner: task notes; the owner has not been asked",
-    "/root/workspace/work/ws-edu-decision-evidence": "waits for the owner: task notes; the owner has not been asked",
+    "/root/workspace/work/.claude": "made again by Claude Code: only the lock of its scheduled jobs",
+    "/root/workspace/work/edu-lesson-marble/real": "not copied: no directory named real leaves this host (specs/ap/archive.md R66); 2.0 GB, rehearsal stores and the readings of real use, which exist only here",
+    "/root/workspace/work/edu-lesson-marble/wt": "not copied: worktrees, 1.2 GB; edits not committed there and commits not pushed are in no copy",
+    "/root/workspace/work/edu-lesson-marble/interview/kit/.venv": "made again by installing the packages; 55 MB",
+    "/root/workspace/work/edu-lesson-marble/tools/pc-browser.pack": "made again by tools/pc-browser.sh --pack; 99 MB",
+    "/root/workspace/work/edu-lesson-marble/tools/private-db/parts": "made again by downloading rclone and pgvector; 58 MB",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/old-tree.pack": "made again by git archive of commit 5edd79a6 of academy-platform, which is on GitHub; 54 MB",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/old-tree.pack": "made again by git archive of commit 08477f70 of academy-platform, which is on GitHub; 54 MB",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-08477f70": "made again by checking out commit 08477f70 of academy-platform, which is on GitHub",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-54b14b32": "made again by checking out commit 54b14b32 of academy-platform, which is on GitHub",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-ab1a59d6": "made again by checking out commit ab1a59d6 of academy-platform, which is on GitHub",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-d5c9f956": "made again by checking out commit d5c9f956 of academy-platform, which is on GitHub",
+    "/root/workspace/work/edu-lesson-marble/trials-undo/r94/tree-f1821e97": "made again by checking out commit f1821e97 of academy-platform, which is on GitHub",
     "/root/workspace/work/edu-python-course": "waits for its move to learning/sources, which the set learning copies",
-    "/root/workspace/archive/acad-reliability-review": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/acad-wrongnote-review": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-dailyrecord-g3": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-grade-authority": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-item-text": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-lesson-run": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-lessons-backup-20261128T215119Z.tgz": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-lessons-backup-20261128T220532Z.tgz": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-ops-alimtalk-plan": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-ops-isolated-worker": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-ops-reliability": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-ops-wrongnote": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-paper-identity": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-print": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-retire-legacy-mcp": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-skill-field-lessons": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-skill-refresh": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-skill-refresh-2": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-skill-written-grading": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-skills-prevlesson": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-skills-prevtarget": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-student-history": "not copied: finished Academy papers; the owner has not been asked",
-    "/root/workspace/archive/edu-studyreport-save": "not copied: finished Academy papers; the owner has not been asked",
+    "/root/workspace/archive/edu-lessons-backup-20261128T215119Z.tgz": "not copied: its commits and files are in the set edu-lessons, but for one file of local settings",
+    "/root/workspace/archive/edu-lessons-backup-20261128T220532Z.tgz": "not copied: its commits and files are in the set edu-lessons, but for one file of local settings",
     "/root/workspace/archive/bundles": "not copied: open/ is the set bundles-open; asks/ holds commits of private repositories; the owner has not been asked",
     "/root/workspace/tools/line-gateway": "made again by checking out its history (.git in the set small)",
     "/root/workspace/tools/rea": "made again by downloading the tools",

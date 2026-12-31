@@ -60,11 +60,12 @@ def _load_live_copy():
     return mod
 
 
-def _walk(root: str, on_err):
-    """os.walk without any directory named real: private rows that never leave this host (host/programs.json)."""
+def _walk(root: str, on_err, skip: frozenset[str] = frozenset()):
+    """os.walk without any directory named real, private rows that never leave this host (host/programs.json), and without
+    the paths of `skip`: what left_out names inside a tree, and what another tree copies."""
     for d, ds, fs in os.walk(root, followlinks=False, onerror=on_err):
-        ds[:] = [x for x in ds if x.lower() != "real" or os.path.islink(os.path.join(d, x))]
-        yield d, ds, fs
+        ds[:] = [x for x in ds if os.path.join(d, x) not in skip and (x.lower() != "real" or os.path.islink(os.path.join(d, x)))]
+        yield d, ds, [x for x in fs if os.path.join(d, x) not in skip]
 
 
 def _overlaps_forbidden(path: str) -> bool:
@@ -92,12 +93,12 @@ def _is_cred(p: str, name: str, parent: str, is_reg: bool) -> bool:
     return False
 
 
-def _tree_bytes(root: str) -> tuple[int, bool]:
+def _tree_bytes(root: str, skip: frozenset[str] = frozenset()) -> tuple[int, bool]:
     total, failed = 0, False
     def on_err(_exc: OSError) -> None:
         nonlocal failed
         failed = True
-    for d, _ds, fs in _walk(root, on_err):
+    for d, _ds, fs in _walk(root, on_err, skip):
         for n in fs:
             p = os.path.join(d, n)
             try:
@@ -109,12 +110,12 @@ def _tree_bytes(root: str) -> tuple[int, bool]:
     return total, failed
 
 
-def _listing(root: str, base: str = "/") -> tuple[dict[str, str], int, bool]:
+def _listing(root: str, base: str = "/", skip: frozenset[str] = frozenset()) -> tuple[dict[str, str], int, bool]:
     out, left, failed = {}, 0, False
     def on_err(_exc: OSError) -> None:
         nonlocal failed
         failed = True
-    for d, ds, fs in _walk(root, on_err):
+    for d, ds, fs in _walk(root, on_err, skip):
         for n in sorted(fs) + sorted(x for x in ds if os.path.islink(os.path.join(d, x))):
             p = os.path.join(d, n)
             try:
@@ -166,17 +167,20 @@ def load_config(path: str) -> tuple[dict[str, tuple[list[str], list[str]]], dict
 
 def add_program_sets(copy_sets: dict[str, tuple[list[str], list[str]]], left_out: dict[str, str], programs: tuple, archive_root: str) -> None:
     """Add a set for each program with copy "private": its homes that no set copies and left_out does not name, and,
-    unless its first home is left out, its finished outcomes in the archive."""
+    unless its first home is left out, its finished outcomes in the archive, each without its own wt/. A home that is not
+    there is passed over while another one is."""
     named = {p for trees, _ in copy_sets.values() for p in trees} | set(left_out)
     for row in programs:
         if row.copy != "private": continue
-        trees = [_validate_path(h) for h in row.homes if h not in named]
+        homes = [_validate_path(h) for h in row.homes if h not in named]
+        trees = [h for h in homes if os.path.lexists(h)] or homes
         if row.directory not in left_out and os.path.isdir(archive_root):
             trees += sorted(e.path for e in os.scandir(archive_root)
                             if e.is_dir(follow_symlinks=False) and e.path not in named and (e.name == row.name or e.name.startswith(row.name + "-")))
         if not trees: continue
         if row.name in copy_sets: raise CopyError("program_set_named_twice")
         copy_sets[row.name] = (trees, [])
+        left_out.update({f"{t}/wt": "not copied: worktrees; edits not committed there and commits not pushed are in no copy" for t in trees})
 
 
 def _load_recipient(path: str) -> str:
@@ -231,7 +235,7 @@ def _fetch_key(secret: str, project: str) -> bytes:
     return res.stdout
 
 
-def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespace) -> str:
+def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespace, skip: frozenset[str] = frozenset()) -> str:
     if any(os.path.islink(r) or not os.path.isdir(r) for r in trees): raise CopyError(f"{name}: missing_source (tree)")
     if any(os.path.islink(p) or not os.path.isfile(p) for p in dbs): raise CopyError(f"{name}: missing_source (database)")
     if not os.path.isfile(opts.recipient) or os.path.getsize(opts.recipient) == 0: raise CopyError(f"{name}: recipient_missing")
@@ -241,7 +245,7 @@ def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespa
         try: total_bytes += os.path.getsize(p)
         except OSError: raise CopyError(f"{name}: missing_source (database)")
     for r in trees:
-        part_bytes, part_bad = _tree_bytes(r)
+        part_bytes, part_bad = _tree_bytes(r, skip)
         if part_bad: raise CopyError(f"{name}: nothing sent: tar ended -1, the sources unreadable")
         total_bytes += part_bytes
     if total_bytes > MAX_SET_BYTES:
@@ -262,14 +266,14 @@ def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespa
         for attempt in range(4):
             before, left, bad_a = {}, 0, False
             for r in trees:
-                part, pl, pb = _listing(r, "/"); before.update(part); left += pl; bad_a = bad_a or pb
+                part, pl, pb = _listing(r, "/", skip); before.update(part); left += pl; bad_a = bad_a or pb
             with open(names_path, "wb") as fh:
                 fh.write(b"\0".join(os.fsencode(x) for x in sorted(before)))
             cmd = ["tar", "--no-recursion", "-cf", tar_path] + (["-C", tmp] + sorted(want) if want else []) + ["-C", "/", "--null", "-T", names_path]
             rc = _run_quiet(cmd) if not bad_a else -1
             after, bad_b = {}, False
             for r in trees:
-                part, _, pb = _listing(r, "/"); after.update(part); bad_b = bad_b or pb
+                part, _, pb = _listing(r, "/", skip); after.update(part); bad_b = bad_b or pb
             bad = bad_a or bad_b
             if not bad and rc == 0 and before == after: break
             if os.path.exists(tar_path): os.unlink(tar_path)
@@ -385,10 +389,11 @@ def _refused_inside(home: str, live_copy, cutoff: float) -> list[str]:
     return out
 
 
-def _holds_real(root: str) -> bool:
-    """Whether a directory named real below `root` holds a file."""
+def _holds_real(root: str, skip: frozenset[str] | None = None) -> bool:
+    """Whether a directory named real below `root` holds a file. With `skip` the tree is one that _walk copies: every directory
+    is looked at, also below wt/, but what left_out names itself."""
     for d, ds, _ in os.walk(root, followlinks=False):
-        ds[:] = [n for n in ds if n not in GAP_SKIP_DIRS]
+        ds[:] = [n for n in ds if (n not in GAP_SKIP_DIRS if skip is None else os.path.join(d, n) not in skip)]
         if any(n.lower() == "real" and any(fs for _, _, fs in os.walk(os.path.join(d, n))) for n in ds): return True
     return False
 
@@ -427,6 +432,7 @@ def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[s
     covered_dbs = {p for _, dbs in copy_sets.values() for p in dbs}
     cutoff = time.time() - GAP_LIVE_SECONDS
     gaps = [f"{h} (home missing)" for p in programs if p.copy == "open" for h in p.homes if not os.path.isdir(h)]
+    quiet.extend(f"{h} (home missing)" for p in programs if p.copy == "private" for h in p.homes if h not in left_out and not os.path.lexists(h))
 
     def reason(full: str) -> str | None:
         """Why left_out leaves `full` out: by its path, by its name in work, or with the home of the private program it belongs to."""
@@ -459,8 +465,13 @@ def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[s
             if not copied and why is not None:
                 if not why.startswith("made again by "): quiet.append(shown(full))
                 if not (why.startswith("waits for ") and _dir_is_live(full, cutoff)): continue
-            elif own and not loose and _holds_real(full): quiet.append(f"{shown(full)} (below real/)")
-            if copied: continue
+            elif own and not loose and _holds_real(full, frozenset(left_out) if copied else None): quiet.append(f"{shown(full)} (below real/)")
+            if copied:
+                for inner, said in left_out.items():
+                    if not inner.startswith(full + "/") or said.startswith("made again by ") or not os.path.lexists(inner): continue
+                    quiet.append(inner)
+                    if said.startswith("waits for ") and _dir_is_live(inner, cutoff): gaps.append(shown(full))
+                continue
             if why is None and own and not loose and live_copy.takes(full, work, programs, closed):
                 row = live_copy.table.home_of(programs, full)
                 if row is None or live_copy.allowed_work_root(entry.name): continue
@@ -470,6 +481,7 @@ def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[s
                 continue
             if why is not None or loose or _dir_is_live(full, 0.0 if own else cutoff):
                 gaps.append("<academy directory>" if live_copy.DOMAIN_RE.search(entry.name.lower()) else full)
+    quiet.extend(f"{t} (below real/)" for t in trees if not any(r and t.startswith(r + "/") for r in (work, archive)) and _holds_real(t, frozenset(left_out)))
     return gaps
 
 
@@ -506,9 +518,9 @@ def main(argv: list[str] | None = None) -> int:
     if lock_fd is None:
         print("private-copy: busy", file=sys.stderr); return 4
     try:
-        failed = False
+        failed, skip = False, frozenset([*left_out, *(t for trees, _ in copy_sets.values() for t in trees)])
         for name in chosen:
-            try: print(copy_set(name, *copy_sets[name], opts))
+            try: print(copy_set(name, *copy_sets[name], opts, skip))
             except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); failed = True
         quiet: list[str] = []
         try: gaps = find_gaps(opts.work_root, opts.tools_root, copy_sets, left_out, opts.archive_root, programs, quiet)
