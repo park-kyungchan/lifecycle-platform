@@ -22,15 +22,16 @@ managed: it is never compared and never written. A live ruleset that no file nam
 
 The file names four repositories. Two are the repositories of the host, by the names of the regroup:
 `park-kyungchan/lifecycle-platform` (formerly `agent-platform`: `ap`, the shared instructions, the engine in
-`engine/`, the host's configuration in `host/`) and `park-kyungchan/academy-platform` (formerly
-`education-platform`); GitHub renamed both and redirects the old names. The third, `park-kyungchan/lifecycle-corpus`,
-is the repository of the corpus of design sources, whose clone is under /root/workspace/external. The fourth,
-`park-kyungchan/studio`, is the music and art school's program and its van-list page.
+`engine/`, the host's configuration in `host/`) and `park-kyungchan/academy-tools` (the public successor of
+`park-kyungchan/academy-platform`, which is private, holds the history before it and takes no new work). The third,
+`park-kyungchan/lifecycle-corpus`, is the repository of the corpus of design sources, whose clone is under
+/root/workspace/external. The fourth, `park-kyungchan/studio`, is the music and art school's program and its
+van-list page.
 
 The top-level `visibility` map declares the expected visibility of eight repositories:
-`park-kyungchan/lifecycle-platform`, `park-kyungchan/lifecycle-corpus`,
+`park-kyungchan/lifecycle-platform`, `park-kyungchan/academy-tools`, `park-kyungchan/lifecycle-corpus`,
 `park-kyungchan/bible-commentary-station`, `park-kyungchan/studio` and
-`park-kyungchan/kcpalantir-dashboard` are `public`; `park-kyungchan/academy-platform`, `park-kyungchan/academy-tools` (until it is published) and
+`park-kyungchan/kcpalantir-dashboard` are `public`; `park-kyungchan/academy-platform` and
 `park-kyungchan/phone-harness-workspace` are `private`. `park-kyungchan/studio` and
 `park-kyungchan/kcpalantir-dashboard` became `public` on 2026-12-27 (`act-rq-66ec7260790cd820f4d3199ca35f105e`),
 and secret scanning and push protection were switched on for both (read back live via `GET repos/<r>`
@@ -39,11 +40,10 @@ and secret scanning and push protection were switched on for both (read back liv
 for their `visibility` comparison and never written. Each of the first three entries under `repositories` wants the
 same: the four merge settings; the Actions policy
 `selected` with the actions GitHub owns, no other verified creator, SHA pinning, and the patterns its
-workflows use (lifecycle-platform `Swatinem/rust-cache@*`; academy-platform `Swatinem/rust-cache@*` and
+workflows use (lifecycle-platform `Swatinem/rust-cache@*`; academy-tools `Swatinem/rust-cache@*` and
 `oven-sh/setup-bun@*`; lifecycle-corpus none); Dependabot alerts and Dependabot security pull requests on;
-secret scanning and its push protection `enabled` for the two public repositories (whose GitHub
-`security_and_analysis` answer holds them; `academy-platform` is private, GitHub answers `null` for it,
-so its entry holds neither); and no Actions secret (`actions_secrets` empty), since no workflow of the three reads one.
+secret scanning and its push protection `enabled` for all three public repositories; and no Actions secret
+(`actions_secrets` empty), since no workflow of the three reads one.
 `park-kyungchan/studio` wants the same three rulesets and the Actions policy `selected` with GitHub-owned
 actions, no other verified creator, SHA pinning, and no extra patterns (its workflows on `main` and open pull
 requests use only SHA-pinned `actions/*`), secret scanning with its push protection as they are, and no Actions
@@ -146,7 +146,7 @@ of them (`actions_secrets` is empty for each), and no deploy key is named here.
 | Credential | Held by | Permissions | Expiry | Used for |
 | --- | --- | --- | --- | --- |
 | The Lead's App `kc-ap-lead`, id 5863852 | Its private key, in the file `units.github.lead_app.key` names; `ap` passes the path to `openssl` and never opens it | `Commit statuses: read and write`, nothing else | The key has none and is replaced from the App's page; each installation token it signs lasts one hour and reaches one repository | Posting the status `lead-review` only, on a repository where the App is installed |
-| A stage token, one fine-grained personal access token per repository (lifecycle-platform, academy-platform, lifecycle-corpus) | The file `units.github.stage_tokens` names for that repository, read anew before each author stage; `GH_TOKEN` of that repository's implementer and fixer | `Repository access` that repository alone; `Contents: read and write`, `Pull requests: read and write`, `Workflows: read and write`, `Actions: read-only`, `Commit statuses: read-only` (and `Metadata: read-only`, added by GitHub) | The expiry set at its creation, shown on the token's page; the user writes a new token to the file before it | An author's push and its writes to its own pull request |
+| A stage token, one fine-grained personal access token per repository (lifecycle-platform, academy-tools, academy-platform, lifecycle-corpus) | The file `units.github.stage_tokens` names for that repository, read anew before each author stage; `GH_TOKEN` of that repository's implementer and fixer | `Repository access` that repository alone; `Contents: read and write`, `Pull requests: read and write`, `Workflows: read and write`, `Actions: read-only`, `Commit statuses: read-only` (and `Metadata: read-only`, added by GitHub) | The expiry set at its creation, shown on the token's page; the user writes a new token to the file before it | An author's push and its writes to its own pull request |
 | The host's login (`gh` of the host, with the OAuth scope `workflow`) | The host's `gh` configuration; never given to a stage | The account's | None; the user revokes it from the account's settings | The Lead's and the user's hand work (`github/apply`, an archive, the removal of a classic protection, the pushes of (vii) below), the run's merge and update push, and the run again of a required check whose job never started (`check_not_started`) |
 
 A stage token cannot read the check runs of a private repository (`statusCheckRollup`, `commits/<sha>/check-runs`:
@@ -216,10 +216,13 @@ show each author's credential, `token` or `host`.
    there), no pull request there merges until that apply's undo script runs.
 
 Until step 6 the watch's `settings <repository> ruleset:...` (`specs/ap/watch.md` R25) is expected for
-each listed repository, and is not acted on before step 5. `park-kyungchan/academy-platform`, which
+each listed repository, and is not acted on before step 5. `park-kyungchan/academy-tools`, which
 `repositories.json` also lists, is not applied in step 6: only once the App is installed on it under the
 Academy's own task. Until then its finding stays, expected, and an apply there would block every pull
-request of it.
+request of it. `park-kyungchan/academy-platform` stays in `visibility` alone. Everything else
+of it is compared no more: the three rulesets, the Actions secrets, the Actions policy, the merge settings, the
+Dependabot alerts and security updates. A change of any of them there opens no finding. It takes no new work, and the
+Lead archives it once nothing is open there.
 
 (vi) What a stage token still reaches: every branch and pull request of its repository, another unit's
 too (a push, a close, a branch deleted, a tag created). None of that reaches `main`, which takes only a

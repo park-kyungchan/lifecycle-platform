@@ -8869,7 +8869,7 @@ fn r64_deliver_json_and_pc_pull_script_present() {
         request["checkouts"],
         json!([
             "/root/workspace/platforms/lifecycle-platform",
-            "/root/workspace/platforms/academy-platform",
+            "/root/workspace/platforms/academy-tools",
             "/root/workspace/external/reference-docs"
         ])
     );
