@@ -26,6 +26,7 @@ fn skipped(var: &str, id: &str) {
 fn ap(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(args)
+        .env("AP_CALLS_LOG", "")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap()
@@ -168,22 +169,6 @@ fn verbs_r4_an_argument_list_that_reaches_no_verb_is_refused_usage() {
 
 // spec: specs/ap/verbs.md#R4
 #[test]
-fn verbs_r4_horizon_function_is_retired_with_exit_2() {
-    let answer = Command::new(env!("CARGO_BIN_EXE_ap"))
-        .env("ONT_FN_NAME", "horizon")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(answer.status.code(), Some(2));
-    assert!(answer.stdout.is_empty());
-    assert_eq!(
-        answer.stderr,
-        b"{\"error\":{\"code\":\"function_retired\",\"field\":\"horizon\",\"detail\":null}}\n"
-    );
-}
-
-// spec: specs/ap/verbs.md#R4
-#[test]
 fn verbs_r4_unit_is_retired_and_not_listed_in_help() {
     let refusal =
         b"{\"error\":{\"code\":\"usage\",\"field\":\"args\",\"hint\":\"Usage: ap <verb> [< request.json]\"}}\n";
@@ -236,6 +221,7 @@ fn r1_ap_help_and_ap_request_help_match_dash_dash_help() {
     let status_help = Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(["status", "help"])
         .env("PATH", "/nonexistent")
+        .env("AP_CALLS_LOG", "")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -278,6 +264,7 @@ fn verbs_r5_an_answer_that_cannot_be_written_exits_4() {
     ] {
         let answer = Command::new(env!("CARGO_BIN_EXE_ap"))
             .args(args)
+            .env("AP_CALLS_LOG", "")
             .stdin(std::process::Stdio::null())
             .stdout(full.try_clone().unwrap())
             .output()
@@ -349,16 +336,26 @@ fn merge_r16_gate_help_omits_merge() {
 // spec: specs/ap/status.md#R63
 // spec: specs/ap/status.md#R64
 #[test]
-fn r63_r64_status_help_and_readme_name_first_rules_and_bounds() {
+fn r63_r64_status_help_and_readme_name_the_brief_its_bound_and_the_rules() {
     let help = String::from_utf8(ap(&["status", "--help"]).stdout).unwrap();
     assert!(
-        help.contains("3,072") && help.contains("2,048") && help.contains("00."),
-        "ap status --help must describe the 00. first-rules 3,072-byte block and 2,048-byte brief:\n{help}"
+        help.contains("1,500 bytes") && help.contains("ap status --rules"),
+        "ap status --help must name the bound of the brief and the call for the first rules:\n{help}"
     );
-    assert!(
-        !help.contains("in at most 2 KB"),
-        "ap status --help must not claim the whole brief fits in at most 2 KB:\n{help}"
-    );
+    for stale in [
+        "in at most 2 KB",
+        "2,048",
+        "3,072",
+        "5,120",
+        "sql_front_door",
+        "sql_builder_outcomes",
+        "left out",
+    ] {
+        assert!(
+            !help.contains(stale),
+            "ap status --help must not claim stale brief text `{stale}`:\n{help}"
+        );
+    }
     let readme = include_str!("../README.md");
     let section = readme
         .split("## The status\n")
@@ -368,11 +365,21 @@ fn r63_r64_status_help_and_readme_name_first_rules_and_bounds() {
         .next()
         .unwrap();
     assert!(
-        section.contains("3,072") && section.contains("2,048") && section.contains("00."),
-        "crates/ap/README.md ## The status must describe the 00. first-rules 3,072-byte block and 2,048-byte brief:\n{section}"
+        section.contains("1,500 bytes") && section.contains("ap status --rules"),
+        "crates/ap/README.md ## The status must name the bound of the brief and the call for the first rules:\n{section}"
     );
-    assert!(
-        !section.contains("prints in at most 2 KB"),
-        "crates/ap/README.md ## The status must not claim the whole brief fits in at most 2 KB:\n{section}"
-    );
+    for stale in [
+        "prints in at most 2 KB",
+        "2,048",
+        "3,072",
+        "5,120",
+        "sql_front_door",
+        "sql_builder_outcomes",
+        "left out:",
+    ] {
+        assert!(
+            !section.contains(stale),
+            "crates/ap/README.md ## The status must not claim stale brief text `{stale}`:\n{section}"
+        );
+    }
 }

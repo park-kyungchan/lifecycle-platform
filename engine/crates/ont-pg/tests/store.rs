@@ -233,7 +233,10 @@ fn serve(mut s: TcpStream, rule: &Rule, log: &Mutex<Vec<Seen>>) {
                 let reply = if text == "SET search_path = ''" {
                     Reply::Done("SET")
                 } else {
-                    rule(&text, &[])
+                    match rule(&text, &[]) {
+                        Reply::Done("OK") if text == "COMMIT" => Reply::Done("COMMIT"),
+                        other => other,
+                    }
                 };
                 answer(&mut s, &reply, 0);
                 send(&mut s, b'Z', b"I");
@@ -503,6 +506,13 @@ fn serves_corpus_only_and_snapshots_its_pin() {
         );
         assert_eq!(
             store.write_domain(domain, |_| Ok(())).unwrap_err().code,
+            "unknown_domain"
+        );
+        assert_eq!(
+            store
+                .log_fn_calls(domain, &[], false, || Ok(()))
+                .unwrap_err()
+                .code,
             "unknown_domain"
         );
         assert_eq!(
@@ -873,7 +883,7 @@ fn writes_appends_and_logs_in_one_transaction() {
         [
             "BEGIN ISOLATION LEVEL READ COMMITTED",
             "SET LOCAL lock_timeout = 10000",
-            "LOCK TABLE \"corpus\".schema_installs IN EXCLUSIVE MODE",
+            "LOCK TABLE \"corpus\".schema_installs IN SHARE ROW EXCLUSIVE MODE",
             "SELECT version, sha256, NULL FROM \"corpus\".schema_installs ORDER BY version DESC LIMIT 1",
         ]
     );
@@ -1885,7 +1895,7 @@ fn second_domain_writes_and_reads() {
         [
             "BEGIN ISOLATION LEVEL READ COMMITTED",
             "SET LOCAL lock_timeout = 10000",
-            "LOCK TABLE \"work\".schema_installs IN EXCLUSIVE MODE",
+            "LOCK TABLE \"work\".schema_installs IN SHARE ROW EXCLUSIVE MODE",
             "SELECT version, sha256, NULL FROM \"work\".schema_installs ORDER BY version DESC LIMIT 1",
         ]
     );
@@ -1911,11 +1921,49 @@ fn second_domain_writes_and_reads() {
     // trial and write_domain take work too; corpus still answers as before.
     mock.clear();
     assert_eq!(store.trial("work", |w| w.append(&host())).unwrap(), 7);
+    assert!(
+        mock.sqls()
+            .iter()
+            .any(|s| s == "SET LOCAL lock_timeout = 10000"),
+        "{:?}",
+        mock.sqls()
+    );
+    assert!(
+        mock.sqls()
+            .iter()
+            .any(|s| s == "LOCK TABLE \"work\".schema_installs IN SHARE ROW EXCLUSIVE MODE"),
+        "{:?}",
+        mock.sqls()
+    );
+    assert!(mock.sqls().iter().any(|s| s.contains("\"work\".history")));
+    mock.clear();
     store.write_domain("work", |w| w.append(&host())).unwrap();
+    assert!(
+        mock.sqls()
+            .iter()
+            .any(|s| s == "SET LOCAL lock_timeout = 250"),
+        "{:?}",
+        mock.sqls()
+    );
+    assert!(
+        mock.sqls()
+            .iter()
+            .any(|s| s == "LOCK TABLE \"work\".schema_installs IN SHARE ROW EXCLUSIVE MODE"),
+        "{:?}",
+        mock.sqls()
+    );
+    assert!(mock.sqls().iter().any(|s| s.contains("\"work\".history")));
+    mock.clear();
     store
         .write(DOMAIN, |w| w.append(&publication(Change::Initial)))
         .unwrap();
-    assert!(mock.sqls().iter().any(|s| s.contains("\"work\".history")));
+    assert!(
+        mock.sqls()
+            .iter()
+            .any(|s| s == "SET LOCAL lock_timeout = 10000"),
+        "{:?}",
+        mock.sqls()
+    );
     assert!(mock.sqls().iter().any(|s| s.contains("\"corpus\".history")));
 
     // A snapshot of work reads work's tables and decodes work's scopes.
@@ -2751,13 +2799,20 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
         let snap = store.snapshot("work").unwrap();
         mock.clear();
         let pd = ont_sql::CandidatePushdown {
-            property: "intent".into(),
-            form: PushdownForm::Ref,
-            values: vec!["int-1".into(), "int-2".into()],
             now_unix: 1000,
-            used: vec![
-                ("intent".into(), JsonType::Object),
-                ("status".into(), JsonType::String),
+            terms: vec![
+                ont_sql::PushdownTerm {
+                    property: "intent".into(),
+                    json_type: JsonType::Object,
+                    form: PushdownForm::Ref,
+                    values: vec!["int-1".into(), "int-2".into()],
+                },
+                ont_sql::PushdownTerm {
+                    property: "status".into(),
+                    json_type: JsonType::String,
+                    form: PushdownForm::Text,
+                    values: vec!["current".into()],
+                },
             ],
         };
         let out = snap
@@ -2796,11 +2851,29 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
                 .replace("(fields", "(hd.fields")
         };
         let expected_nk = indexed_expr("idx_ont_request_intent_nk");
+        let expected_status = indexed_expr("idx_ont_request_status");
+        let type_expr = |property: &str| {
+            if is_hot {
+                format!(
+                    "pg_catalog.jsonb_typeof((CASE WHEN (hd.hot_fields IS NULL OR pg_catalog.jsonb_exists(hd.hot_fields, 'a') OR pg_catalog.jsonb_exists(hd.hot_fields OPERATOR(pg_catalog.->) 'x', '{property}')) THEN (hd.fields OPERATOR(pg_catalog.#>) ARRAY['{property}', 'value']) ELSE (hd.hot_fields OPERATOR(pg_catalog.#>) ARRAY['v', '{property}']) END))"
+                )
+            } else {
+                format!("pg_catalog.jsonb_typeof((hd.fields #> '{{{property},value}}'))")
+            }
+        };
         assert!(
             q.sql.contains(&format!(
-                "= 'object' THEN ({expected_nk}) = ANY($4::text[]) END)"
+                "= 'object' THEN ({expected_nk}) = ANY($5::text[]) END)"
             )),
             "expected exact DDL _nk expr ({is_hot}):\n  want: {expected_nk}\n  got:  {}",
+            q.sql
+        );
+        let status_ty = type_expr("status");
+        assert!(
+            q.sql.contains(&format!(
+                " AND ({status_ty} IS DISTINCT FROM 'string' OR CASE WHEN {status_ty} = 'string' THEN ({expected_status}) = ANY($6::text[]) END)))"
+            )),
+            "expected second conjunction term ({is_hot}): {}",
             q.sql
         );
         assert!(
@@ -2810,22 +2883,13 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
         );
         assert!(
             q.sql
-                .contains("AND (hi.coverage <> 'complete' OR hi.fresh_until <= $5 OR ")
+                .contains("AND (hi.coverage <> 'complete' OR hi.fresh_until <= $4 OR (")
         );
         // The schema version a head was written under admits nothing.
         assert!(!q.sql.contains("hi.schema_version <>"), "{}", q.sql);
-        let has_type_arm = |sql: &str, property: &str, json_type: &str| {
-            let value = if is_hot {
-                format!("OPERATOR(pg_catalog.#>) ARRAY['v', '{property}']) END))")
-            } else {
-                format!("pg_catalog.jsonb_typeof((hd.fields #> '{{{property},value}}'))")
-            };
-            sql.contains(&format!("{value} IS DISTINCT FROM '{json_type}'"))
-        };
-        assert!(has_type_arm(&q.sql, "intent", "object"), "{}", q.sql);
-        assert!(has_type_arm(&q.sql, "status", "string"), "{}", q.sql);
-        assert_eq!(q.params[3].as_deref(), Some(r#"{"int-1","int-2"}"#));
-        assert_eq!(q.params[4].as_deref(), Some("1000"));
+        assert_eq!(q.params[3].as_deref(), Some("1000"));
+        assert_eq!(q.params[4].as_deref(), Some(r#"{"int-1","int-2"}"#));
+        assert_eq!(q.params[5].as_deref(), Some(r#"{"current"}"#));
 
         // A scalar condition compares the expression of the property's own index.
         for (property, form, json_type, values, cast) in [
@@ -2846,11 +2910,13 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
         ] {
             mock.clear();
             let scalar = ont_sql::CandidatePushdown {
-                property: property.into(),
-                form,
-                values,
                 now_unix: 1000,
-                used: vec![(property.into(), json_type)],
+                terms: vec![ont_sql::PushdownTerm {
+                    property: property.into(),
+                    json_type,
+                    form,
+                    values,
+                }],
             };
             snap.object_view_projected_page("request", None, 50, &[property], Some(&scalar))
                 .unwrap()
@@ -2858,47 +2924,41 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
             let q = mock.find("(hd.fields -> $2)::text");
             let expr = indexed_expr(&format!("idx_ont_request_{property}"));
             // The comparison casts only a value of the declared JSON type.
+            let prop_ty = type_expr(property);
             assert!(
-                q.sql.contains(" OR CASE WHEN pg_catalog.jsonb_typeof(")
-                    && q.sql.contains(&format!(
-                        "= '{}' THEN ({expr}) = ANY($3::text[]{cast}) END)",
-                        json_type.as_str()
-                    )),
+                q.sql.contains(&format!(
+                    "OR (({prop_ty} IS DISTINCT FROM '{}' OR CASE WHEN {prop_ty} = '{}' THEN ({expr}) = ANY($4::text[]{cast}) END)))",
+                    json_type.as_str(),
+                    json_type.as_str(),
+                )),
                 "expected the index expression ({is_hot}): {expr}\n  got: {}",
-                q.sql
-            );
-            assert!(
-                has_type_arm(&q.sql, property, json_type.as_str()),
-                "{}",
                 q.sql
             );
         }
 
-        // An invalid property name, more than 4 used properties, or used
-        // properties without the compared one fail closed.
-        let string = |names: &[&str]| -> Vec<(String, JsonType)> {
-            names
-                .iter()
-                .map(|n| (n.to_string(), JsonType::String))
-                .collect()
+        // An invalid property name, empty terms, or more than 4 terms fail closed.
+        let term = |name: &str| ont_sql::PushdownTerm {
+            property: name.into(),
+            json_type: JsonType::String,
+            form: PushdownForm::Text,
+            values: vec!["x".into()],
         };
         for refused in [
             ont_sql::CandidatePushdown {
-                property: "bad;prop".into(),
-                used: string(&["bad;prop"]),
-                ..pd.clone()
+                now_unix: 1000,
+                terms: vec![term("bad;prop")],
             },
             ont_sql::CandidatePushdown {
-                used: string(&["intent", "bad;prop"]),
-                ..pd.clone()
+                now_unix: 1000,
+                terms: vec![term("intent"), term("bad;prop")],
             },
             ont_sql::CandidatePushdown {
-                used: string(&["intent", "a", "b", "c", "d"]),
-                ..pd.clone()
+                now_unix: 1000,
+                terms: vec![term("a"), term("b"), term("c"), term("d"), term("e")],
             },
             ont_sql::CandidatePushdown {
-                used: string(&["status"]),
-                ..pd.clone()
+                now_unix: 1000,
+                terms: vec![],
             },
         ] {
             assert_eq!(
@@ -2908,6 +2968,37 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
                 "store_failure"
             );
         }
+        // Two leaves on the same property are allowed in CandidatePushdown.
+        mock.clear();
+        let dup_prop = ont_sql::CandidatePushdown {
+            now_unix: 1000,
+            terms: vec![
+                ont_sql::PushdownTerm {
+                    property: "status".into(),
+                    json_type: JsonType::String,
+                    form: PushdownForm::Text,
+                    values: vec!["open".into()],
+                },
+                ont_sql::PushdownTerm {
+                    property: "status".into(),
+                    json_type: JsonType::String,
+                    form: PushdownForm::Text,
+                    values: vec!["closed".into()],
+                },
+            ],
+        };
+        snap.object_view_projected_page("request", None, 50, &["status"], Some(&dup_prop))
+            .unwrap()
+            .unwrap();
+        let q = mock.find("(hd.fields -> $2)::text");
+        assert!(
+            q.sql
+                .contains(&format!("({expected_status}) = ANY($4::text[])"))
+                && q.sql
+                    .contains(&format!("({expected_status}) = ANY($5::text[])")),
+            "expected two status terms ({is_hot}): {}",
+            q.sql
+        );
     }
 }
 
@@ -3029,4 +3120,86 @@ fn action_log_and_refused_queries_push_action_type_outcome_and_param_intent_key(
     assert_eq!(seen_ref.params[0].as_deref(), Some("add_criterion"));
     assert_eq!(seen_ref.params[1].as_deref(), Some("int-3"));
     assert_eq!(seen_ref.params[2].as_deref(), Some("25"));
+}
+
+// spec: specs/ont/store-pg.md#R23
+// spec: specs/ont/store-pg.md#R27
+#[test]
+fn log_fn_calls_takes_row_share_and_checks_before_insert() {
+    let mock = write_mock();
+    let store = PgStore::open(mock.config()).unwrap();
+    let call = FnCall {
+        function: "served_releases".into(),
+        kind: "sql".into(),
+        text_sha256: "1".repeat(64),
+        actor: json!({"principal": "agent"}),
+        called_at: 2,
+        parameters_sha256: "2".repeat(64),
+        answer: Ok(json!(1)),
+        elapsed_ms: 1,
+        action_seq: None,
+    };
+
+    mock.clear();
+    store.log_fn_calls(DOMAIN, &[], false, || Ok(())).unwrap();
+    assert!(mock.sqls().is_empty(), "{:?}", mock.sqls());
+
+    mock.clear();
+    store
+        .log_fn_calls(DOMAIN, std::slice::from_ref(&call), false, || Ok(()))
+        .unwrap();
+    let sqls = mock.sqls();
+    assert_eq!(sqls[0], "BEGIN ISOLATION LEVEL READ COMMITTED");
+    assert_eq!(sqls[1], "SET LOCAL lock_timeout = 10000");
+    assert_eq!(
+        sqls[2],
+        "LOCK TABLE \"corpus\".schema_installs IN ROW SHARE MODE"
+    );
+    assert_eq!(
+        sqls.iter().filter(|s| s.contains("LOCK TABLE")).count(),
+        1,
+        "{sqls:?}"
+    );
+    assert!(
+        sqls.iter()
+            .any(|s| s.contains("INSERT INTO \"corpus\".fn_calls"))
+    );
+    assert_eq!(sqls.last().unwrap(), "COMMIT");
+
+    mock.clear();
+    let err = store
+        .log_fn_calls(DOMAIN, std::slice::from_ref(&call), false, || {
+            Err(ont_sql::Refusal {
+                code: "store_frozen",
+                violations: Vec::new(),
+            })
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "store_frozen");
+    let refused = mock.sqls();
+    assert!(
+        refused.iter().all(|s| !s.contains("INSERT INTO")),
+        "{refused:?}"
+    );
+    assert_eq!(refused.last().unwrap(), "ROLLBACK");
+
+    mock.clear();
+    store
+        .log_fn_calls(DOMAIN, &[call.clone(), call], true, || Ok(()))
+        .unwrap();
+    let batched = mock.sqls();
+    assert_eq!(
+        batched.iter().filter(|s| s.contains("LOCK TABLE")).count(),
+        1,
+        "{batched:?}"
+    );
+    assert_eq!(
+        batched
+            .iter()
+            .filter(|s| s.as_str() == "SAVEPOINT ont_step")
+            .count(),
+        2,
+        "{batched:?}"
+    );
+    assert_eq!(batched.last().unwrap(), "COMMIT");
 }

@@ -15,7 +15,7 @@ pub use plan::{MAX_PLAN_KEYS, Plan, PlanChange, PlanHead, PlanHeads, PlanPin, Pl
 pub use read::{
     ActionLogQuery, AppliedAction, CandidatePushdown, DomainRead, HEADS_BY_KEYS_MAX, Head,
     HeadAccess, HeadWithRow, HistoryRow, InstallProvenance, LoggedAction, ObjectViewRow,
-    PushdownForm, RefusedAction, RefusedActionsQuery, Snapshot, fold,
+    PushdownForm, PushdownTerm, RefusedAction, RefusedActionsQuery, Snapshot, fold,
 };
 pub use select::{
     MAX_SELECT_ROWS, MAX_SELECT_STEPS, SQL_FUNCTIONS, SelectRefusal, SelectRows, SqlCell,
@@ -36,6 +36,7 @@ pub const USER_VERSION: i64 = 2;
 /// The format a file may still hold at open, upgraded there (R32).
 const UPGRADABLE_VERSION: i64 = 1;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+const LOG_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// A refusal: `violations` is empty unless `code` is `schema_violation`.
@@ -132,6 +133,22 @@ pub trait StoreBackend {
         domain: &str,
         f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal>;
+    /// Append `calls` to `fn_calls` of `domain` (`fn.md` R32, R42;
+    /// `store-pg.md` R27; `store-sql.md` R41): on PostgreSQL with
+    /// `LOCK TABLE <schema>.schema_installs IN ROW SHARE MODE` (same lock
+    /// order as an install, without blocking `SHARE ROW EXCLUSIVE` writers;
+    /// only a running install blocks it, up to `LOCK_TIMEOUT_MS`); on SQLite
+    /// with `BUSY_TIMEOUT` (10 s). `before` runs inside the transaction after
+    /// the lock is held, before any insert. When `each_in_step` is true, each
+    /// row runs in its own savepoint so a refused row leaves the others intact
+    /// (`read-sql.md` R48).
+    fn log_fn_calls(
+        &self,
+        domain: &str,
+        calls: &[FnCall],
+        each_in_step: bool,
+        before: impl FnOnce() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal>;
     /// One write transaction on `domain` rolled back whatever `f` returns (R39).
     fn trial<T>(
         &mut self,
@@ -276,12 +293,53 @@ impl Store {
         domain: &str,
         f: impl FnOnce(&mut Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
+        self.write_domain_with_timeout(domain, LOG_BUSY_TIMEOUT, f)
+    }
+
+    /// Append `calls` to `fn_calls` of `domain` with the 10 s `BUSY_TIMEOUT`
+    /// (`specs/ont/store-sql.md` R41, `specs/ont/fn.md` R32), running `before`
+    /// inside the `IMMEDIATE` transaction before any insert.
+    pub fn log_fn_calls(
+        &self,
+        domain: &str,
+        calls: &[FnCall],
+        each_in_step: bool,
+        before: impl FnOnce() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        if !self.files.contains_key(domain) {
+            return Err(Refusal::new("unknown_domain"));
+        }
+        if calls.is_empty() {
+            return Ok(());
+        }
+        self.write_domain_with_timeout(domain, BUSY_TIMEOUT, |w| {
+            before()?;
+            for call in calls {
+                if each_in_step {
+                    if w.begin_step().is_ok() {
+                        let ok = w.log_fn_call(call).is_ok();
+                        let _ = w.end_step(ok);
+                    }
+                } else {
+                    w.log_fn_call(call)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn write_domain_with_timeout<T>(
+        &self,
+        domain: &str,
+        timeout: Duration,
+        f: impl FnOnce(&mut Write<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Refusal> {
         if !self.files.contains_key(domain) {
             return Err(Refusal::new("unknown_domain"));
         }
         let path = self.domain_path(domain);
         check_file(&path)?;
-        let mut connection = open_existing(&path)?;
+        let mut connection = open_existing_with_timeout(&path, timeout)?;
         ensure_engine_indexes(&connection);
         let tx = db(connection.transaction_with_behavior(TransactionBehavior::Immediate))?;
         let refreshed = refresh(&tx, domain, &self.set)?;
@@ -457,6 +515,15 @@ impl StoreBackend for Store {
         f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
         Store::write_domain(self, domain, f)
+    }
+    fn log_fn_calls(
+        &self,
+        domain: &str,
+        calls: &[FnCall],
+        each_in_step: bool,
+        before: impl FnOnce() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        Store::log_fn_calls(self, domain, calls, each_in_step, before)
     }
     fn trial<T>(
         &mut self,
@@ -798,8 +865,12 @@ fn set_wal(connection: &Connection) -> Result<(), Refusal> {
 /// Open an existing domain file: identity and journal mode are read before
 /// any pragma that writes; a file of version 1 is then upgraded (R32).
 fn open_existing(path: &Path) -> Result<Connection, Refusal> {
+    open_existing_with_timeout(path, BUSY_TIMEOUT)
+}
+
+fn open_existing_with_timeout(path: &Path, timeout: Duration) -> Result<Connection, Refusal> {
     let mut connection = db(Connection::open_with_flags(path, open_flags()))?;
-    db(connection.busy_timeout(BUSY_TIMEOUT))?;
+    db(connection.busy_timeout(timeout))?;
     let app: i64 = db(connection.query_row("PRAGMA application_id", [], |r| r.get(0)))?;
     let version: i64 = db(connection.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
     if app != APPLICATION_ID || (version != USER_VERSION && version != UPGRADABLE_VERSION) {
@@ -1006,7 +1077,7 @@ fn load_set(installs: &BTreeMap<String, LatestInstall>) -> Result<SchemaSet, Ref
         verify_pin(c.pin(), domain, install)?;
         checked.push(c);
     }
-    SchemaSet::new(checked).map_err(Refusal::schema)
+    SchemaSet::installed(checked).map_err(Refusal::schema)
 }
 
 /// The object type names of every domain of `set` but `domain`.

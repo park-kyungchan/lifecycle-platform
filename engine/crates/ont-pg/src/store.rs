@@ -45,6 +45,9 @@ pub const DEFAULT_READER_ROLE: &str = "corpus_reader";
 pub const DEFAULT_SELECT_TIMEOUT_MS: u64 = 5000;
 /// The `lock_timeout` of a write transaction or an install.
 pub const LOCK_TIMEOUT_MS: u64 = 10_000;
+/// The `lock_timeout` of `write_domain` (read-side `busy.jsonl` imports and
+/// refused-row writes).
+pub const LOG_LOCK_TIMEOUT_MS: u64 = 250;
 const SELECT_SAVEPOINT: &str = "ont_select";
 const STEP_SAVEPOINT: &str = "ont_step";
 const MAX_MESSAGE_BYTES: usize = 200;
@@ -500,7 +503,7 @@ fn other_types(set: &SchemaSet, domain: &str) -> BTreeSet<String> {
 fn load_set(installs: &[(&str, Latest)]) -> Result<SchemaSet, Refusal> {
     if let [(domain, latest)] = installs {
         let checked = checked_install(latest, domain, &BTreeSet::new())?;
-        return SchemaSet::new(vec![checked]).map_err(schema_refusal);
+        return SchemaSet::installed(vec![checked]).map_err(schema_refusal);
     }
     let types: Vec<BTreeSet<String>> = installs
         .iter()
@@ -520,7 +523,7 @@ fn load_set(installs: &[(&str, Latest)]) -> Result<SchemaSet, Refusal> {
             .collect();
         checked.push(checked_install(latest, domain, &others)?);
     }
-    SchemaSet::new(checked).map_err(schema_refusal)
+    SchemaSet::installed(checked).map_err(schema_refusal)
 }
 
 /// Whether the latest row is `pin`.
@@ -642,6 +645,8 @@ impl PgStore {
         domain: &PgDomain,
         set: &SchemaSet,
         keep: bool,
+        lock_ms: u64,
+        lock_mode: Option<&str>,
         f: impl FnOnce(&mut PgWrite<'_>) -> Result<T, Refusal>,
     ) -> Result<(T, Option<SchemaSet>), Refusal> {
         self.ready()?;
@@ -656,12 +661,14 @@ impl PgStore {
             c.assert_schema_allowed(&domain.pg_schema).map_err(pg)?;
             c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
                 .map_err(pg)?;
-            c.batch_execute(&format!("SET LOCAL lock_timeout = {LOCK_TIMEOUT_MS}"))
+            c.batch_execute(&format!("SET LOCAL lock_timeout = {lock_ms}"))
                 .map_err(pg)?;
-            c.batch_execute(&format!(
-                "LOCK TABLE {schema_q}.schema_installs IN EXCLUSIVE MODE"
-            ))
-            .map_err(pg)?;
+            if let Some(mode) = lock_mode {
+                c.batch_execute(&format!(
+                    "LOCK TABLE {schema_q}.schema_installs IN {mode} MODE"
+                ))
+                .map_err(pg)?;
+            }
             refresh(&mut c, &schema_q, &domain.name, &domain.pg_schema, set)
         })();
         let refreshed = match begun {
@@ -1202,7 +1209,14 @@ impl StoreBackend for PgStore {
         f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
         let d = self.check_domain(domain)?;
-        let (out, fresh) = self.tx(&d, &self.set, true, f)?;
+        let (out, fresh) = self.tx(
+            &d,
+            &self.set,
+            true,
+            LOCK_TIMEOUT_MS,
+            Some("SHARE ROW EXCLUSIVE"),
+            f,
+        )?;
         if let Some(fresh) = fresh {
             self.set = fresh;
         }
@@ -1214,7 +1228,61 @@ impl StoreBackend for PgStore {
         f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
         let d = self.check_domain(domain)?;
-        self.tx(&d, &self.set, true, f).map(|(out, _)| out)
+        self.tx(
+            &d,
+            &self.set,
+            true,
+            LOG_LOCK_TIMEOUT_MS,
+            Some("SHARE ROW EXCLUSIVE"),
+            f,
+        )
+        .map(|(out, _)| out)
+    }
+    fn log_fn_calls(
+        &self,
+        domain: &str,
+        calls: &[FnCall],
+        each_in_step: bool,
+        before: impl FnOnce() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        let d = self.check_domain(domain)?;
+        if calls.is_empty() {
+            return Ok(());
+        }
+        // Take ROW SHARE on `schema_installs` before inserting into `fn_calls`
+        // to match the install lock order (EXCLUSIVE on `schema_installs`,
+        // then SHARE on `fn_calls` for CREATE INDEX IF NOT EXISTS). ROW SHARE
+        // does not conflict with SHARE ROW EXCLUSIVE writers; only a running
+        // install holding EXCLUSIVE blocks it (up to 10 s).
+        self.tx(
+            &d,
+            &self.set,
+            true,
+            LOCK_TIMEOUT_MS,
+            Some("ROW SHARE"),
+            |w| {
+                before()?;
+                for call in calls {
+                    if each_in_step {
+                        w.begin_step()?;
+                        if let Err(e) = w.log_fn_call(call) {
+                            let _ = w.end_step(false);
+                            if e.code == "store_busy"
+                                || w.conn.try_borrow().is_ok_and(|c| c.is_broken())
+                            {
+                                return Err(e);
+                            }
+                        } else {
+                            w.end_step(true)?;
+                        }
+                    } else {
+                        w.log_fn_call(call)?;
+                    }
+                }
+                Ok(())
+            },
+        )
+        .map(|(out, _)| out)
     }
     fn trial<T>(
         &mut self,
@@ -1222,7 +1290,15 @@ impl StoreBackend for PgStore {
         f: impl FnOnce(&mut Self::Write<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
         let d = self.check_domain(domain)?;
-        self.tx(&d, &self.set, false, f).map(|(out, _)| out)
+        self.tx(
+            &d,
+            &self.set,
+            false,
+            LOCK_TIMEOUT_MS,
+            Some("SHARE ROW EXCLUSIVE"),
+            f,
+        )
+        .map(|(out, _)| out)
     }
     /// A copy of a PostgreSQL schema is `pg_dump`'s, outside the engine:
     /// `unknown_domain` for a domain not configured or not installed, else
@@ -1805,7 +1881,8 @@ impl Reader<'_> {
         }
         let s = self.s;
         let part = quoted(&pg_ident(&format!("heads_t_{object_type}")));
-        let mut params = Vec::with_capacity(props.len() + 6);
+        let mut params =
+            Vec::with_capacity(props.len() + 4 + pushdown.map_or(0, |pd| pd.terms.len()));
         params.push(PgParam::text(object_type));
         let mut projections = String::new();
         for p in props {
@@ -1820,42 +1897,38 @@ impl Reader<'_> {
              WHERE hd.type=$1 AND NOT hd.retracted"
         );
         if let Some(pd) = pushdown {
-            // Without the property's own type arm a head without a value of it
-            // would be left out of the superset (read-sql.md R46).
-            let compared = pd.used.iter().find(|(p, _)| *p == pd.property);
-            let Some(&(_, compared_type)) = compared.filter(|_| pd.used.len() <= 4) else {
+            if pd.terms.is_empty() || pd.terms.len() > 4 {
                 return Err(failure());
-            };
+            }
             let is_hot = self.is_hot_fields_active()?;
-            let expr = pushdown_expr("hd.", &pd.property, pd.form, is_hot)?;
-            params.push(PgParam::text_array(&pd.values));
-            let values_idx = params.len();
             params.push(PgParam::int8(to_i64(pd.now_unix)?));
             let now_idx = params.len();
             head.push_str(&format!(
-                " AND (hi.coverage <> 'complete' OR hi.fresh_until <= ${now_idx}"
+                " AND (hi.coverage <> 'complete' OR hi.fresh_until <= ${now_idx} OR ("
             ));
-            for (property, json_type) in &pd.used {
+            for (i, term) in pd.terms.iter().enumerate() {
+                if i > 0 {
+                    head.push_str(" AND ");
+                }
+                let expr = pushdown_expr("hd.", &term.property, term.form, is_hot)?;
+                let ty_expr = value_type_expr("hd.", &term.property, is_hot)?;
+                params.push(PgParam::text_array(&term.values));
+                let values_idx = params.len();
+                let cast = match term.form {
+                    PushdownForm::Ref | PushdownForm::Text => "",
+                    PushdownForm::Integer => "::bigint[]",
+                    PushdownForm::Boolean => "::integer[]",
+                };
+                // A head of an earlier schema version can hold another type, and
+                // PostgreSQL does not evaluate OR arms in a fixed order: only the
+                // CASE keeps the cast away from such a value.
                 head.push_str(&format!(
-                    " OR {} IS DISTINCT FROM '{}'",
-                    value_type_expr("hd.", property, is_hot)?,
-                    json_type.as_str()
+                    "({ty_expr} IS DISTINCT FROM '{}' OR CASE WHEN {ty_expr} = '{}' THEN ({expr}) = ANY(${values_idx}::text[]{cast}) END)",
+                    term.json_type.as_str(),
+                    term.json_type.as_str(),
                 ));
             }
-            let cast = match pd.form {
-                PushdownForm::Ref | PushdownForm::Text => "",
-                PushdownForm::Integer => "::bigint[]",
-                PushdownForm::Boolean => "::integer[]",
-            };
-            // A head of an earlier schema version can hold another type, and
-            // PostgreSQL does not evaluate OR arms in a fixed order: only the
-            // CASE keeps the cast away from such a value. No index serves this
-            // OR anyway, because its first arms read `history`.
-            head.push_str(&format!(
-                " OR CASE WHEN {} = '{}' THEN ({expr}) = ANY(${values_idx}::text[]{cast}) END)",
-                value_type_expr("hd.", &pd.property, is_hot)?,
-                compared_type.as_str()
-            ));
+            head.push_str("))");
         }
         let sql = match after_key {
             Some(after) => {

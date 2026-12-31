@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""plan check|out|back <plan.json>: hand a finished plan of Opus to cheap hands, and take back only what a second machine finds green.
+
+The words, the formats and what each part promises: ../references/plan.md. This file and plan_parts/words.py are the promise."""
+import sys
+sys.dont_write_bytecode = True  # this directory is installed and compared file by file: no __pycache__ may appear in it
+from plan_parts import back, check, out, words  # noqa: E402
+
+
+def main(argv):
+    verbs = {"check": check.main, "out": out.main, "back": back.main}
+    if len(argv) != 2 or argv[0] not in verbs:
+        print("usage: plan check|out|back <plan.json>   (AP_HANDS_FILE names another list of hands)", file=sys.stderr)
+        return words.REFUSED
+    try:
+        return verbs[argv[0]](argv[1])
+    except words.Refused as refused:
+        for code, where in refused.faults:
+            print(f"refused {code} {where}: {words.REFUSALS[code]}", file=sys.stderr)
+        return words.REFUSED
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

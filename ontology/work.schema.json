@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 62,
+ "version": 64,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -12088,6 +12088,13 @@
       "ref": "subject"
      },
      "required": false
+    },
+    "summary": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": false,
+     "max_bytes": 600
     }
    },
    "submission_criteria": [
@@ -12117,6 +12124,7 @@
       "evidence": "$evidence",
       "severity": "$severity",
       "subject": "$subject",
+      "summary": "$summary",
       "last_seen_at": "$now"
      }
     }
@@ -12141,6 +12149,13 @@
       "ref": "subject"
      },
      "required": false
+    },
+    "summary": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": false,
+     "max_bytes": 600
     }
    },
    "submission_criteria": [
@@ -12170,6 +12185,7 @@
       "evidence": "$evidence",
       "state": "open",
       "subject": "$subject",
+      "summary": "$summary",
       "last_seen_at": "$now"
      }
     }
@@ -21601,6 +21617,31 @@
    "sql": "SELECT\n  i._key AS intent_key,\n  i.status AS status,\n  substr(coalesce(i.outcome, ''), 1, 160) AS outcome,\n  coalesce(uc.units_merged, 0) AS units_merged,\n  coalesce(uc.units_draft, 0) AS units_draft,\n  coalesce(uc.units_owing_use, 0) AS units_owing_use,\n  coalesce(hc.active_holds, 0) AS active_holds,\n  coalesce(fc.open_findings, 0) AS open_findings,\n  coalesce(cp.top_credit_pool, '') AS top_credit_pool\nFROM object_intent AS i\nLEFT JOIN (\n  SELECT\n    json_extract(u.intent, '$.native_key') AS intent_key,\n    SUM(CASE WHEN u.state = 'merged' THEN 1 ELSE 0 END) AS units_merged,\n    SUM(CASE WHEN u.state = 'draft' THEN 1 ELSE 0 END) AS units_draft,\n    MAX(coalesce(u.used_at, u.merged_at, u.amended_at, u.added_at)) AS at,\n    SUM(\n      CASE\n        WHEN u.state = 'merged'\n          AND u.use IS NOT NULL\n          AND u.use != ''\n          AND u.use NOT LIKE 'none:%'\n          AND u.used_at IS NULL\n        THEN 1\n        ELSE 0\n      END\n    ) AS units_owing_use\n  FROM object_unit AS u\n  WHERE u.state IN ('merged', 'draft')\n    AND u.intent IS NOT NULL\n  GROUP BY json_extract(u.intent, '$.native_key')\n) AS uc ON uc.intent_key = i._key\nLEFT JOIN (\n  SELECT count(*) AS active_holds\n  FROM object_hold AS h\n  WHERE h.status = 'active'\n) AS hc ON 1 = 1\nLEFT JOIN (\n  SELECT count(*) AS open_findings\n  FROM object_finding AS f\n  WHERE f.state = 'open'\n) AS fc ON 1 = 1\nLEFT JOIN (\n  SELECT p._key AS top_credit_pool\n  FROM object_credit_pool AS p\n  ORDER BY\n    CASE\n      WHEN p.pool_kind = 'rolling_5h' AND coalesce(p.remaining_pct, 100) >= 15 THEN 1\n      WHEN p.pool_kind = 'monthly_credit' AND coalesce(p.remaining_pct, 100) > 0 THEN 2\n      WHEN coalesce(p.remaining_pct, 100) >= 15 THEN 3\n      ELSE 4\n    END ASC,\n    CASE\n      WHEN p.pool_kind = 'monthly_credit' THEN coalesce(p.expires_at, '9999-12-31T23:59:59Z')\n      ELSE '9999-12-31T23:59:59Z'\n    END ASC,\n    p.priority ASC,\n    coalesce(p.remaining_pct, 100) DESC,\n    p._key ASC\n  LIMIT 1\n) AS cp ON 1 = 1\nWHERE i.status IN ('draft', 'assumed', 'confirmed')\nORDER BY max(i.amended_at, coalesce(i.confirmed_at, ''), coalesce(i.noted_at, ''), coalesce(uc.at, '')) DESC, i._key ASC",
    "answer_bytes": 65536
   },
+  "sql_builder_outcomes": {
+   "kind": "sql",
+   "description": "First closed non-carried accept/repair packet review per repo and PR (else unit) of all time; counted if it has author_run and started_at >= since, deriving high/medium/low effort from model suffix when absent. At most 12 rows.",
+   "parameters": {
+    "since": {
+     "type": "string",
+     "required": true,
+     "description": "UTC timestamp lower bound (inclusive) for the subject's first qualifying review."
+    }
+   },
+   "returns": {
+    "array": {
+     "struct": {
+      "model": "string",
+      "effort": "string",
+      "first_looks": "integer",
+      "accepted": "integer",
+      "repair": "integer",
+      "landed": "integer"
+     }
+    }
+   },
+   "answer_bytes": 4096,
+   "sql": "SELECT\n  s.model AS model,\n  s.effort AS effort,\n  count(*) AS first_looks,\n  sum(CASE WHEN s.verdict = 'accept' THEN 1 ELSE 0 END) AS accepted,\n  sum(CASE WHEN s.verdict = 'repair' THEN 1 ELSE 0 END) AS repair,\n  sum(s.landed) AS landed\nFROM (\n  SELECT\n    CASE\n      WHEN coalesce(rn.model, '') = 'opus' OR coalesce(rn.model, '') LIKE '%claude-opus%' THEN 'opus'\n      WHEN coalesce(rn.model, '') = 'sonnet' OR coalesce(rn.model, '') LIKE '%claude-sonnet%' THEN 'sonnet'\n      WHEN coalesce(rn.model, '') = 'haiku' OR coalesce(rn.model, '') LIKE '%claude-haiku%' THEN 'haiku'\n      WHEN coalesce(rn.model, '') LIKE '%-high' THEN substr(rn.model, 1, length(rn.model) - 5)\n      WHEN coalesce(rn.model, '') LIKE '%-medium' THEN substr(rn.model, 1, length(rn.model) - 7)\n      WHEN coalesce(rn.model, '') LIKE '%-low' THEN substr(rn.model, 1, length(rn.model) - 4)\n      ELSE coalesce(rn.model, '')\n    END AS model,\n    CASE\n      WHEN rn.effort IS NOT NULL AND rn.effort != '' THEN rn.effort\n      WHEN coalesce(rn.model, '') LIKE '%-high' THEN 'high'\n      WHEN coalesce(rn.model, '') LIKE '%-medium' THEN 'medium'\n      WHEN coalesce(rn.model, '') LIKE '%-low' THEN 'low'\n      ELSE ''\n    END AS effort,\n    r.verdict AS verdict,\n    CASE\n      WHEN (\n        r.unit IS NOT NULL\n        AND json_extract(r.unit, '$.native_key') IN (\n          SELECT json_extract(mg.unit, '$.native_key')\n          FROM object_merge AS mg\n          WHERE mg.merged_commit IS NOT NULL\n            AND mg.unit IS NOT NULL\n        )\n      )\n      OR (\n        r.repository IS NOT NULL\n        AND r.pull_request IS NOT NULL\n        AND r.repository || char(31) || CAST(r.pull_request AS TEXT) IN (\n          SELECT mg.repository || char(31) || CAST(mg.pull_request AS TEXT)\n          FROM object_merge AS mg\n          WHERE mg.merged_commit IS NOT NULL\n            AND mg.repository IS NOT NULL\n            AND mg.pull_request IS NOT NULL\n        )\n      )\n      THEN 1 ELSE 0\n    END AS landed\n  FROM (\n    SELECT\n      r0.unit,\n      r0.repository,\n      r0.pull_request,\n      r0.author_run,\n      r0.verdict,\n      r0.started_at,\n      count(*) OVER (\n        PARTITION BY\n          CASE\n            WHEN r0.repository IS NOT NULL AND r0.pull_request IS NOT NULL\n              THEN 'p' || char(31) || r0.repository || char(31) || CAST(r0.pull_request AS TEXT)\n            ELSE 'u' || char(31) || json_extract(r0.unit, '$.native_key')\n          END\n        ORDER BY r0.started_at ASC, r0._key ASC\n      ) AS nth\n    FROM object_review AS r0\n    WHERE r0.kind = 'packet'\n      AND r0.carried_from IS NULL\n      AND r0.status = 'closed'\n      AND r0.verdict IN ('accept', 'repair')\n      AND (r0.unit IS NOT NULL OR (r0.repository IS NOT NULL AND r0.pull_request IS NOT NULL))\n  ) AS r\n  LEFT JOIN object_run AS rn ON rn._key = json_extract(r.author_run, '$.native_key')\n  WHERE r.nth = 1\n    AND r.author_run IS NOT NULL\n    AND r.started_at >= :since\n) AS s\nGROUP BY s.model, s.effort\nORDER BY first_looks DESC, model ASC, effort ASC\nLIMIT 12"
+  },
   "sql_front_door": {
    "kind": "sql",
    "description": "What do I do next, and what waits for the owner: rows in print order by section (intent, owner, broken, hold, more). A text is at most 200 bytes; more counts what was left out.",
@@ -22664,7 +22705,7 @@
    },
    "returns": "string",
    "answer_bytes": 128,
-   "sql": "SELECT CASE WHEN (SELECT count(*) FROM json_each(:classes)) = 0 THEN 'empty_classes' WHEN EXISTS (SELECT 1 FROM json_each(:classes) AS c WHERE c.value IN ('codex-homes', 'deliver-reviews-gt7d')) THEN 'upload_only_class' WHEN :verification_profile != 'v3_host_restore' AND EXISTS (SELECT 1 FROM json_each(:classes) AS c WHERE c.value = 'claude-homes') THEN 'class_requires_v3' WHEN :verification_profile = 'v3_host_restore' AND EXISTS (SELECT 1 FROM json_each(:classes) AS c WHERE c.value NOT IN ('session-records', 'agy-sessions', 'claude-homes', 'task-dirs', 'evals-gt7d', 'corpus-releases-old')) THEN 'class_not_allowed_for_v3' WHEN :verification_profile = 'v1_ciphertext_proof' AND EXISTS (SELECT 1 FROM json_each(:classes) AS c WHERE c.value IN ('ont-v2-frozen', 'task-dirs', 'corpus-releases-old', 'session-records', 'codex-homes', 'deliver-reviews-gt7d')) THEN 'class_a_requires_v2' WHEN :verification_profile = 'v1_ciphertext_proof' AND :grace_days < 7 THEN 'v1_grace_too_short' WHEN :grace_days < 0 THEN 'grace_negative' WHEN :verification_profile = 'v3_host_restore' AND :grace_days < 1 THEN 'v3_grace_too_short' WHEN :max_bytes_per_cycle <= 0 OR :max_bytes_per_cycle > 5368709120 THEN 'bytes_cycle_out_of_bounds' WHEN :max_bytes_per_day <= 0 OR :max_bytes_per_day > 10737418240 OR :max_bytes_per_day < :max_bytes_per_cycle THEN 'bytes_day_out_of_bounds' WHEN :max_files_per_cycle <= 0 OR :max_files_per_cycle > 50000 THEN 'files_cycle_out_of_bounds' WHEN :canary_max_age_days <= 0 OR :canary_max_age_days > 30 THEN 'canary_age_out_of_bounds' WHEN (SELECT count(*) FROM json_each(:allowed_recipient_keyids)) = 0 THEN 'empty_keyids' WHEN EXISTS (SELECT 1 FROM json_each(:allowed_recipient_keyids) AS k WHERE k.value = '0000000000000000') THEN 'wildcard_keyid' ELSE 'ok' END"
+   "sql": "SELECT CASE WHEN (SELECT count(*) FROM json_each(:classes)) = 0 THEN 'empty_classes' WHEN EXISTS (SELECT 1 FROM json_each(:classes) AS c WHERE c.value = 'codex-homes' OR (c.value = 'deliver-reviews-gt7d' AND :verification_profile != 'v3_host_restore')) THEN 'upload_only_class' WHEN :verification_profile != 'v3_host_restore' AND EXISTS (SELECT 1 FROM json_each(:classes) AS c WHERE c.value = 'claude-homes') THEN 'class_requires_v3' WHEN :verification_profile = 'v3_host_restore' AND EXISTS (SELECT 1 FROM json_each(:classes) AS c WHERE c.value NOT IN ('session-records', 'agy-sessions', 'claude-homes', 'task-dirs', 'evals-gt7d', 'units-closed-gt7d', 'deliver-reviews-gt7d', 'corpus-releases-old')) THEN 'class_not_allowed_for_v3' WHEN :verification_profile = 'v1_ciphertext_proof' AND EXISTS (SELECT 1 FROM json_each(:classes) AS c WHERE c.value IN ('ont-v2-frozen', 'task-dirs', 'corpus-releases-old', 'session-records', 'codex-homes', 'deliver-reviews-gt7d')) THEN 'class_a_requires_v2' WHEN :verification_profile = 'v1_ciphertext_proof' AND :grace_days < 7 THEN 'v1_grace_too_short' WHEN :grace_days < 0 THEN 'grace_negative' WHEN :verification_profile = 'v3_host_restore' AND :grace_days < 1 THEN 'v3_grace_too_short' WHEN :max_bytes_per_cycle <= 0 OR :max_bytes_per_cycle > 5368709120 THEN 'bytes_cycle_out_of_bounds' WHEN :max_bytes_per_day <= 0 OR :max_bytes_per_day > 10737418240 OR :max_bytes_per_day < :max_bytes_per_cycle THEN 'bytes_day_out_of_bounds' WHEN :max_files_per_cycle <= 0 OR :max_files_per_cycle > 50000 THEN 'files_cycle_out_of_bounds' WHEN :canary_max_age_days <= 0 OR :canary_max_age_days > 30 THEN 'canary_age_out_of_bounds' WHEN (SELECT count(*) FROM json_each(:allowed_recipient_keyids)) = 0 THEN 'empty_keyids' WHEN EXISTS (SELECT 1 FROM json_each(:allowed_recipient_keyids) AS k WHERE k.value = '0000000000000000') THEN 'wildcard_keyid' ELSE 'ok' END"
   },
   "sql_policy_expiry_valid": {
    "kind": "sql",
@@ -22800,7 +22841,7 @@
    },
    "returns": "string",
    "answer_bytes": 128,
-   "sql": "SELECT CASE WHEN (SELECT count(*) FROM object_offload_archive WHERE word_target = :archive_word_target) != 1 THEN 'archive_ambiguous' ELSE coalesce((SELECT CASE WHEN p.status != 'active' THEN 'policy_not_active' WHEN p.mode != 'enforce' THEN 'policy_not_enforced' WHEN p.expires_at <= (ont_day(CAST((:now) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') THEN 'policy_expired' WHEN a.archive_class IN ('codex-homes', 'deliver-reviews-gt7d') THEN 'upload_only_class' WHEN NOT EXISTS (SELECT 1 FROM json_each(p.classes) AS c WHERE c.value = a.archive_class) THEN 'class_not_in_policy' WHEN p.verification_profile = 'v3_host_restore' AND a.state != 'restorable' THEN 'archive_state_invalid' WHEN p.verification_profile = 'v3_host_restore' AND (a.sha256 IS NULL OR a.remote_id IS NULL OR a.remote_id = '' OR a.md5 IS NULL OR a.remote_bytes IS NULL) THEN 'archive_proof_incomplete' WHEN p.verification_profile = 'v3_host_restore' AND a.updated_at > (ont_day(CAST((:now - (p.grace_days * 86400)) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') THEN 'grace_not_elapsed' WHEN p.verification_profile = 'v3_host_restore' AND a.bytes IS NULL THEN 'archive_bytes_missing' WHEN p.verification_profile = 'v3_host_restore' AND (a.files IS NULL OR a.files < 0) THEN 'archive_files_missing' WHEN p.verification_profile = 'v3_host_restore' AND (:bytes_freed < 0 OR :bytes_freed > a.bytes) THEN 'bytes_freed_exceeds_archive' WHEN p.verification_profile = 'v3_host_restore' AND a.bytes > p.max_bytes_per_cycle THEN 'bytes_cycle_exceeded' WHEN p.verification_profile = 'v3_host_restore' AND a.files > p.max_files_per_cycle THEN 'files_cycle_exceeded' WHEN p.verification_profile != 'v3_host_restore' AND a.state NOT IN ('verified', 'restorable') THEN 'archive_state_invalid' WHEN p.verification_profile != 'v3_host_restore' AND a.verified_at IS NULL THEN 'verified_at_missing' WHEN p.verification_profile != 'v3_host_restore' AND a.verified_at > (ont_day(CAST((:now - (p.grace_days * 86400)) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') THEN 'grace_not_elapsed' WHEN p.verification_profile != 'v3_host_restore' AND (:bytes_freed < 0 OR :bytes_freed > p.max_bytes_per_cycle) THEN 'bytes_cycle_exceeded' WHEN (:bytes_freed + coalesce((SELECT sum(coalesce(x.bytes_freed, 0)) FROM object_offload_archive AS x WHERE x.state IN ('pruned', 'closed') AND x.prune_policy_id IS NOT NULL AND x.updated_at >= (ont_day(CAST((:now - 86400) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - 86400) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - 86400) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - 86400) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z')), 0)) > p.max_bytes_per_day THEN 'bytes_day_exceeded' WHEN p.verification_profile = 'v3_host_restore' AND EXISTS (SELECT 1 FROM object_hold AS h WHERE h.status = 'active' AND (h.subject IS NULL OR json_extract(h.subject, '$.object_type') = 'host' OR (json_extract(h.subject, '$.object_type') = 'offload_archive' AND json_extract(h.subject, '$.native_key') = a._key)) AND NOT EXISTS (SELECT 1 FROM json_each(p.disregarded_holds) AS dh WHERE json_extract(dh.value, '$.native_key') = h._key)) THEN 'active_hold_blocks_prune' WHEN p.verification_profile != 'v3_host_restore' AND EXISTS (SELECT 1 FROM object_hold AS h WHERE h.status = 'active' AND (h.subject IS NULL OR json_extract(h.subject, '$.object_type') = 'host' OR (json_extract(h.subject, '$.object_type') = 'offload_archive' AND json_extract(h.subject, '$.native_key') = a._key) )) THEN 'active_hold_blocks_prune' WHEN p.verification_profile = 'v2_pc_decrypt_attest' AND (a.state != 'restorable' OR a.attestation_id IS NULL OR NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r._key = a.attestation_id AND r.kind = 'archive_v2' AND json_extract(r.archive, '$.native_key') = a._key AND r.archive_class = a.archive_class AND r.manifest_sha256 = a.sha256 AND r.ciphertext_sha256 = a.ciphertext_sha256 AND r.recipient_keyid = a.recipient_keyid AND r.pipeline_digest = a.pipeline_digest AND EXISTS (SELECT 1 FROM json_each(p.allowed_recipient_keyids) AS k WHERE k.value = r.recipient_keyid))) THEN 'v2_attestation_missing' WHEN p.verification_profile = 'v1_ciphertext_proof' AND (coalesce(a.legacy_v2_only, 0) = 1 OR a.ciphertext_sha256 IS NULL OR a.recipient_keyid IS NULL OR a.pipeline_digest IS NULL) THEN 'legacy_requires_v2' WHEN p.verification_profile = 'v1_ciphertext_proof' AND NOT EXISTS (SELECT 1 FROM json_each(p.allowed_recipient_keyids) AS k WHERE k.value = a.recipient_keyid) THEN 'recipient_keyid_denied' WHEN p.verification_profile = 'v1_ciphertext_proof' AND NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r.kind = 'archive_v2' AND coalesce(r.legacy_source, 0) = 0 AND r.archive_class = a.archive_class AND r.pipeline_digest = a.pipeline_digest) THEN 'pipeline_digest_unverified' WHEN p.verification_profile = 'v1_ciphertext_proof' AND NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r.recipient_keyid = a.recipient_keyid AND r.recorded_at >= (ont_day(CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z')) THEN 'canary_expired' ELSE 'ok' END FROM object_standing_prune_policy AS p JOIN object_offload_archive AS a ON a.word_target = :archive_word_target WHERE p._key = :policy_key ORDER BY a._key ASC LIMIT 1), 'policy_or_archive_missing') END"
+   "sql": "SELECT CASE WHEN (SELECT count(*) FROM object_offload_archive WHERE word_target = :archive_word_target) != 1 THEN 'archive_ambiguous' ELSE coalesce((SELECT CASE WHEN p.status != 'active' THEN 'policy_not_active' WHEN p.mode != 'enforce' THEN 'policy_not_enforced' WHEN p.expires_at <= (ont_day(CAST((:now) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') THEN 'policy_expired' WHEN a.archive_class = 'codex-homes' OR (a.archive_class = 'deliver-reviews-gt7d' AND p.verification_profile != 'v3_host_restore') THEN 'upload_only_class' WHEN NOT EXISTS (SELECT 1 FROM json_each(p.classes) AS c WHERE c.value = a.archive_class) THEN 'class_not_in_policy' WHEN p.verification_profile = 'v3_host_restore' AND a.state != 'restorable' THEN 'archive_state_invalid' WHEN p.verification_profile = 'v3_host_restore' AND (a.sha256 IS NULL OR a.remote_id IS NULL OR a.remote_id = '' OR a.md5 IS NULL OR a.remote_bytes IS NULL) THEN 'archive_proof_incomplete' WHEN p.verification_profile = 'v3_host_restore' AND a.updated_at > (ont_day(CAST((:now - (p.grace_days * 86400)) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') THEN 'grace_not_elapsed' WHEN p.verification_profile = 'v3_host_restore' AND a.bytes IS NULL THEN 'archive_bytes_missing' WHEN p.verification_profile = 'v3_host_restore' AND (a.files IS NULL OR a.files < 0) THEN 'archive_files_missing' WHEN p.verification_profile = 'v3_host_restore' AND (:bytes_freed < 0 OR :bytes_freed > a.bytes) THEN 'bytes_freed_exceeds_archive' WHEN p.verification_profile = 'v3_host_restore' AND a.bytes > p.max_bytes_per_cycle THEN 'bytes_cycle_exceeded' WHEN p.verification_profile = 'v3_host_restore' AND a.files > p.max_files_per_cycle THEN 'files_cycle_exceeded' WHEN p.verification_profile != 'v3_host_restore' AND a.state NOT IN ('verified', 'restorable') THEN 'archive_state_invalid' WHEN p.verification_profile != 'v3_host_restore' AND a.verified_at IS NULL THEN 'verified_at_missing' WHEN p.verification_profile != 'v3_host_restore' AND a.verified_at > (ont_day(CAST((:now - (p.grace_days * 86400)) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - (p.grace_days * 86400)) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z') THEN 'grace_not_elapsed' WHEN p.verification_profile != 'v3_host_restore' AND (:bytes_freed < 0 OR :bytes_freed > p.max_bytes_per_cycle) THEN 'bytes_cycle_exceeded' WHEN (:bytes_freed + coalesce((SELECT sum(coalesce(x.bytes_freed, 0)) FROM object_offload_archive AS x WHERE x.state IN ('pruned', 'closed') AND x.prune_policy_id IS NOT NULL AND x.updated_at >= (ont_day(CAST((:now - 86400) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - 86400) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - 86400) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - 86400) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z')), 0)) > p.max_bytes_per_day THEN 'bytes_day_exceeded' WHEN p.verification_profile = 'v3_host_restore' AND EXISTS (SELECT 1 FROM object_hold AS h WHERE h.status = 'active' AND (h.subject IS NULL OR json_extract(h.subject, '$.object_type') = 'host' OR (json_extract(h.subject, '$.object_type') = 'offload_archive' AND json_extract(h.subject, '$.native_key') = a._key)) AND NOT EXISTS (SELECT 1 FROM json_each(p.disregarded_holds) AS dh WHERE json_extract(dh.value, '$.native_key') = h._key)) THEN 'active_hold_blocks_prune' WHEN p.verification_profile != 'v3_host_restore' AND EXISTS (SELECT 1 FROM object_hold AS h WHERE h.status = 'active' AND (h.subject IS NULL OR json_extract(h.subject, '$.object_type') = 'host' OR (json_extract(h.subject, '$.object_type') = 'offload_archive' AND json_extract(h.subject, '$.native_key') = a._key) )) THEN 'active_hold_blocks_prune' WHEN p.verification_profile = 'v2_pc_decrypt_attest' AND (a.state != 'restorable' OR a.attestation_id IS NULL OR NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r._key = a.attestation_id AND r.kind = 'archive_v2' AND json_extract(r.archive, '$.native_key') = a._key AND r.archive_class = a.archive_class AND r.manifest_sha256 = a.sha256 AND r.ciphertext_sha256 = a.ciphertext_sha256 AND r.recipient_keyid = a.recipient_keyid AND r.pipeline_digest = a.pipeline_digest AND EXISTS (SELECT 1 FROM json_each(p.allowed_recipient_keyids) AS k WHERE k.value = r.recipient_keyid))) THEN 'v2_attestation_missing' WHEN p.verification_profile = 'v1_ciphertext_proof' AND (coalesce(a.legacy_v2_only, 0) = 1 OR a.ciphertext_sha256 IS NULL OR a.recipient_keyid IS NULL OR a.pipeline_digest IS NULL) THEN 'legacy_requires_v2' WHEN p.verification_profile = 'v1_ciphertext_proof' AND NOT EXISTS (SELECT 1 FROM json_each(p.allowed_recipient_keyids) AS k WHERE k.value = a.recipient_keyid) THEN 'recipient_keyid_denied' WHEN p.verification_profile = 'v1_ciphertext_proof' AND NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r.kind = 'archive_v2' AND coalesce(r.legacy_source, 0) = 0 AND r.archive_class = a.archive_class AND r.pipeline_digest = a.pipeline_digest) THEN 'pipeline_digest_unverified' WHEN p.verification_profile = 'v1_ciphertext_proof' AND NOT EXISTS (SELECT 1 FROM object_restore_attestation AS r WHERE r.recipient_keyid = a.recipient_keyid AND r.recorded_at >= (ont_day(CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER)) || 'T' || substr(CAST(100 + ((CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER) % 86400) / 3600) AS TEXT), 2, 2) || ':' || substr(CAST(100 + ((CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER) % 3600) / 60) AS TEXT), 2, 2) || ':' || substr(CAST(100 + (CAST((:now - (p.canary_max_age_days * 86400)) AS INTEGER) % 60) AS TEXT), 2, 2) || 'Z')) THEN 'canary_expired' ELSE 'ok' END FROM object_standing_prune_policy AS p JOIN object_offload_archive AS a ON a.word_target = :archive_word_target WHERE p._key = :policy_key ORDER BY a._key ASC LIMIT 1), 'policy_or_archive_missing') END"
   },
   "sql_attestation_fresh_for_class": {
    "kind": "sql",
@@ -22953,6 +22994,7 @@
     "sql_archives_pending_prune",
     "sql_attestation_fresh_for_class",
     "sql_auto_prune_gate_ok",
+    "sql_builder_outcomes",
     "sql_check_host",
     "sql_ci_flow",
     "sql_cost_by_role",
@@ -23165,6 +23207,7 @@
     "sql_archives_pending_prune",
     "sql_attestation_fresh_for_class",
     "sql_auto_prune_gate_ok",
+    "sql_builder_outcomes",
     "sql_check_host",
     "sql_ci_flow",
     "sql_cost_by_role",
@@ -23465,6 +23508,7 @@
     "cost",
     "share",
     "sql_archives_pending_prune",
+    "sql_builder_outcomes",
     "sql_check_host",
     "sql_forest_brief",
     "sql_merge_clearance",
@@ -23654,6 +23698,7 @@
     "sql_archives_pending_prune",
     "sql_attestation_fresh_for_class",
     "sql_auto_prune_gate_ok",
+    "sql_builder_outcomes",
     "sql_check_host",
     "sql_ci_flow",
     "sql_cost_by_role",

@@ -29,7 +29,8 @@ Reads the network only at bigquery.googleapis.com, with root's Google ADC; the t
 The Claude API credit (specs/ap/watch.md R43): on every pass, before and independent of the BigQuery part, the pool
 claude-max-api-monthly is written from the ledger of scripts/ap-batch-claude (AP_CLAUDE_BATCH_LEDGER, else that
 runner's path), read only, never written or locked: the spend of the UTC month, settled plus reserved of a batch not
-yet settled, counted as that runner's summarize_spend counts it, against the grant of the policy member
+yet settled and of an open reservation (a reservation_id with no row carrying a batch_id or released_at for it),
+counted as that runner's summarize_spend counts it, against the grant of the policy member
 credit_grants (AP_POLICY_FILE, else /etc/agent-platform/policy.json), a monthly amount in USD. A missing ledger is no
 spend; an unreadable ledger, an absent or other grant, a malformed ledger or an unparsable AP_BATCH_NOW writes
 remaining_pct -1 with notes "unknown: <reason>", never 100 unread. A failed write of this pool is in `failed`.
@@ -173,17 +174,27 @@ def read_grant(path):
 
 
 def month_spend(rows, month):
-    """(settled, reserved) USD of the month "YYYY-MM", as summarize_spend of scripts/ap-batch-claude counts them: the
-    rows merged by batch_id, a batch of the month counting its settled amount, else its reserved one. A malformed
-    amount raises ValueError or TypeError, as there."""
-    batches = {}
+    """(settled, reserved) USD of the month "YYYY-MM", as summarize_spend of scripts/ap-batch-claude counts them:
+    batches merged by batch_id plus open reservations (a reservation_id with no row carrying a batch_id or released_at
+    for it), each of the month counting its settled amount, else its reserved one. A malformed amount raises ValueError
+    or TypeError, as there."""
+    batches, reservations, closed = {}, {}, set()
     for row in rows:
-        bid = row.get("batch_id")
-        if not bid:
+        if not isinstance(row, dict):
             continue
-        batches.setdefault(bid, {}).update(row)
+        bid, rid = row.get("batch_id"), row.get("reservation_id")
+        if bid:
+            batches.setdefault(str(bid), {}).update(row)
+            if rid:
+                closed.add(str(rid))
+        elif rid:
+            if row.get("released_at"):
+                closed.add(str(rid))
+            else:
+                reservations.setdefault(str(rid), {}).update(row)
+    open_rsv = [v for k, v in reservations.items() if k not in closed]
     settled_sum, reserved_sum = 0.0, 0.0
-    for rec in batches.values():
+    for rec in (*batches.values(), *open_rsv):
         started = str(rec.get("started_at", ""))
         settled = rec.get("settled_usd")
         reserved = float(rec.get("reserved_usd", 0.0))
@@ -299,10 +310,14 @@ def gcloud(*args):
     return r.stdout.strip()
 
 
+_NO_REDIRECT = type("_NoRedirect", (urllib.request.HTTPRedirectHandler,), dict.fromkeys(("redirect_request", *(f"http_error_{c}" for c in (301, 302, 303, 307, 308))), lambda *a: None))
+
+
 def http_json(url, token, body=None):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers={"Authorization": "Bearer " + token, "content-type": "application/json"})
-    return json.load(urllib.request.urlopen(req, timeout=120))
+    with urllib.request.build_opener(_NO_REDIRECT).open(req, timeout=120) as resp:
+        return json.load(resp)
 
 
 def export_table(project, token):

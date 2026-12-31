@@ -537,6 +537,10 @@ class RulesBeforeGuardedCodeTest(unittest.TestCase):
         self.start("- R1: one.\n")
         self.git("update-ref", "-d", "refs/remotes/origin/main")
         self.assertEqual(self.change({A: "- R2: two.\n"}), [])
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+        r = run(str(self.root), env=clean)
+        self.assertIn("left out", r.stderr)
+        self.assertEqual(self.said(), [])
 
     def test_in_github_actions_the_base_is_the_first_parent_of_a_merge(self):
         self.start("- R1: one.\n")
@@ -556,6 +560,88 @@ class RulesBeforeGuardedCodeTest(unittest.TestCase):
         self.assertEqual(self.said(**{**push, "GITHUB_REF": "refs/heads/main"}), [])
         for event in ("schedule", "workflow_dispatch"):
             self.assertEqual(self.said(**{**ci, "GITHUB_EVENT_NAME": event}), [])
+            r = run(str(self.root), env={**ci, "GITHUB_EVENT_NAME": event})
+            self.assertEqual(r.stderr, "", r.stdout + r.stderr)
+
+    def test_wrap_preserves_spans_and_is_idempotent(self):
+        clause = "clause, " * 40 + "end"
+        long_rule = (
+            '- R1: First with `a. b; c` and `` ``` `` and "Wait. Inside." and [l](https://x.invalid/a;b). '
+            f'Second, e.g. with {clause}; more. "End quote." - Kept.\n'
+        )
+        numbered = "  5. Item " + ("word " * 60) + "end. Next.\n"
+        table, code = "| " + ("cell " * 70) + "|\n", "```txt\n" + ("x " * 170) + "\n```\n"
+        self.start(long_rule + numbered + table + code)
+        r = run("--wrap", str(self.root / A), cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        once = (self.root / A).read_text()
+        for want in ("\n  Second, e.g.", f"{clause};", "\n  more.", '"End quote." - Kept.',
+                     "\n  5. Item", "`a. b; c`", "`` ``` ``", '"Wait. Inside."', table, code):
+            self.assertIn(want, once)
+        self.assertNotIn("\n  5.\n", once)
+        self.assertEqual(run("--wrap", str(self.root / A), cwd=self.root).returncode, 0)
+        self.assertEqual((self.root / A).read_text(), once)
+        self.assertEqual(" ".join(once.split()), " ".join((long_rule + numbered + table + code).split()))
+        self.write({SCHEMA: "changed\n"})
+        self.git("commit", "-q", "-m", "wrap only")
+        self.assertEqual(self.said(), [])
+        r = run("--wrap", str(self.root / "missing.md"), cwd=self.root)
+        self.assertEqual((r.returncode, r.stdout.startswith("spec_trace_unreadable ")), (2, True))
+
+    def test_not_wrapped_flags_only_lines_wrap_line_changes(self):
+        self.start("- R0: base.\n")
+        self.write({
+            A: (
+                "- R1: " + ("word " * 65) + "first. Second.\n"
+                "- R2: " + ("clause, " * 50) + "end.\n"
+                "- R3: `" + ("x" * 320) + "`.\n"
+                "| " + ("c " * 170) + "|\n"
+                "```\n" + ("z. " * 120) + "\n```\n"
+            ),
+            "tests/a.rs": f"// {cite(A, 1)}\n// {cite(A, 2)}\n// {cite(A, 3)}\n",
+        })
+        r = run(str(self.root), env={k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")})
+        self.assertEqual(r.returncode, 1, r.stdout)
+        lines = r.stdout.splitlines()[:-1]
+        self.assertEqual(lines, [f"not_wrapped@{A}:1 python3 ci/check-spec-trace.py --wrap"])
+
+    def test_not_wrapped_and_wrap_judge_only_changed_lines(self):
+        import importlib.util
+        load = lambda name, p: (s := importlib.util.spec_from_file_location(name, p),
+                                m := importlib.util.module_from_spec(s), s.loader.exec_module(m), m)[3]
+        trace = load("trace", SCRIPT)
+        schema_use = load("schema_use", SCRIPT.with_name("check-schema-use.py"))
+        old_long = "- R1: " + ("alpha " * 55) + "first. Second.\n"
+        moved = "- R2: " + ("beta " * 55) + "one. Two.\n"
+        self.start(old_long + moved + "- R3: ok.\n")
+        self.assertEqual(self.said(), [])  # untouched old long lines are silent
+        changed = "- R1: " + ("alpha " * 55) + "FIRST. Second.\n"
+        new_spec = "specs/ap/new.md"
+        new_long = '- R1 [draft]: With `a. b` and "Wait. Inside." ' + ("gamma " * 50) + "end. Next:\n"
+        self.write({A: "- R3: ok.\n" + moved + old_long + changed, new_spec: new_long})
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+        r = run(str(self.root), env=clean)
+        faults = [x.split(" ")[0] for x in r.stdout.splitlines() if x.startswith("not_wrapped@")]
+        self.assertEqual(faults, [f"not_wrapped@{A}:4", f"not_wrapped@{new_spec}:1"])
+        before_rules = trace.rules_of(new_long)
+        self.assertEqual(run("--wrap", cwd=self.root, env=clean).returncode, 0)
+        text_a, text_new = (self.root / A).read_text(), (self.root / new_spec).read_text()
+        self.assertIn(old_long, text_a)
+        self.assertIn(moved, text_a)
+        self.assertNotIn(changed, text_a)
+        self.assertEqual(trace.rules_of(text_new), before_rules)
+        self.assertEqual(schema_use.draft_lines(text_new), set(range(1, len(text_new.splitlines()) + 1)))
+        self.assertEqual([x for x in run(str(self.root), env=clean).stdout.splitlines() if x.startswith("not_wrapped@")], [])
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        self.write({A: old_long + changed})
+        self.assertEqual([x for x in run(str(self.root), env=clean).stdout.splitlines() if x.startswith("not_wrapped@")], [])
+
+    def test_retired_rule_checks_joined_text(self):
+        self.start("- R1: Retired with something\n  very long.\n- R2: Retired with old.\n  Extra sentence.\n")
+        r = run(str(self.root))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertEqual(r.stdout.splitlines(), [
+            f"requirement_untested@{A}#R2", "spec-trace: 2 requirements, 0 citations, 1 errors"])
 
 
 if __name__ == "__main__":

@@ -329,7 +329,7 @@ class QuestionSet(unittest.TestCase):
         # spec: specs/evals/questions.md#R8
         source = Path(__file__).read_text()
         tests = re.findall(r"^    def (test_\w+)\(self\):\n((?:        .*\n|\n)*)", source, re.M)
-        reqs = re.findall(r"^- (R[0-9]+): (.*)$", SPEC.read_text(), re.M)
+        reqs = [(r, " ".join(b.split())) for r, b in re.findall(r"^- (R[0-9]+): (.*(?:\n  .*)*)", SPEC.read_text(), re.M)]
         self.assertEqual([r for r, _ in reqs], ["R%d" % i for i in range(1, 9)])
         named_by = lambda body: set(re.findall(r"`(test_\w+)`", body.rpartition(" Tests: ")[2]))
         names = {name for name, _ in tests}

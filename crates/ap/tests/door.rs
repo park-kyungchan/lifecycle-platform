@@ -269,6 +269,7 @@ impl Fake {
             ("XDG_CONFIG_HOME".into(), s("xdg")),
             ("AP_DOOR_LOG".into(), s("door.jsonl")),
             ("AP_CHECKS_LOG".into(), s("checks.jsonl")),
+            ("AP_CALLS_LOG".into(), String::new()),
             ("AP_CLOUD_USAGE_FILE".into(), s("cloud-usage.json")),
             ("AP_DELIVER_LOCK".into(), s("ap-deliver.lock")),
             // Neither reaches the engine: the stage's role is its own.
@@ -337,8 +338,9 @@ impl Fake {
             "effort": "high", "cwd": self.s("repo"),
             "prompt": self.s("prompt.md"), "out": self.s("x.md"),
             "limits": {"scratch": self.s("scratch")}});
-        // An author names its worktree in `limits.write` (`specs/ap/run-limits.md` R23).
+        // An author names its host (R94) and its worktree in `limits.write` (`specs/ap/run-limits.md` R23).
         if matches!(role, "implementer" | "fixer") {
+            r["host"] = json!("vps");
             r["limits"]["write"] = json!([self.s("repo")]);
         }
         r
@@ -379,6 +381,7 @@ impl Fake {
             .env("GIT_CONFIG_GLOBAL", self.s("gitconfig"))
             .env("AP_POLICY_FILE", self.s("policy.json"))
             .env("AP_CHECKS_LOG", self.s("client-checks.jsonl"))
+            .env("AP_CALLS_LOG", "")
             .env("HOST_CARGO_LOCK", self.s("build.lock"));
         if let Some(d) = door {
             c.env("AP_DOOR", d);
@@ -1059,6 +1062,7 @@ fn check_client(t: &Path, door: &str, args: &[&str]) -> Output {
         .env("GIT_CONFIG_GLOBAL", t.join("gitconfig"))
         .env("AP_POLICY_FILE", t.join("policy.json"))
         .env("AP_CHECKS_LOG", t.join("client-checks.jsonl"))
+        .env("AP_CALLS_LOG", "")
         .env("HOST_CARGO_LOCK", t.join("build.lock"))
         .env("TMPDIR", t.join("tmp"))
         .env("AP_DOOR", door)
@@ -1666,23 +1670,23 @@ fn r10_clause_is_served_as_route_is_and_a_name_off_the_list_is_still_refused() {
     );
     assert_eq!(closing, Some(json!({"exit": 0})));
     assert!(!out.is_empty());
-    // `horizon` is in no stage role's grant: the engine refuses it, the door has no list of its own.
-    fs::write(t.join("ont.deny"), "horizon").unwrap();
+    // An ungranted function is refused by the engine; the door has no list of its own.
+    fs::write(t.join("ont.deny"), "ungranted_fn").unwrap();
     let (_, _, closing) = ask(
         &door,
-        &json!({"door": 1, "verb": "fn", "name": "horizon", "input": {}}),
+        &json!({"door": 1, "verb": "fn", "name": "ungranted_fn", "input": {}}),
     );
     assert_eq!(closing, Some(json!({"exit": 2})));
     assert_eq!(
         fs::read_to_string(t.join("ont.args")).unwrap(),
-        "fn clause\nfn horizon\n"
+        "fn clause\nfn ungranted_fn\n"
     );
     assert_eq!(fs::read_to_string(t.join("ont.input")).unwrap(), "{}\n");
     let (f, result) = running.finish();
     assert_eq!(result.unwrap().1, 0);
     let lines = f.lines("door.jsonl");
     let names: Vec<Value> = lines.iter().map(|l| l["name"].clone()).collect();
-    assert_eq!(names, [json!("clause"), json!("horizon")]);
+    assert_eq!(names, [json!("clause"), json!("ungranted_fn")]);
     let ends: Vec<(&Value, &Value)> = lines.iter().map(|l| (&l["exit"], &l["reason"])).collect();
     assert_eq!(ends, [(&json!(0), &Value::Null), (&json!(2), &Value::Null)]);
 }
@@ -2043,6 +2047,7 @@ impl Fake {
                     format!("{}:/usr/bin:/bin", t.join("client").display()),
                 )
                 .env("AP_DOOR", door)
+                .env("AP_CALLS_LOG", "")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -2080,6 +2085,7 @@ fn r20_ap_check_under_the_door_for_each_of_its_outcomes() {
             .env("GIT_CONFIG_GLOBAL", t.join("gitconfig"))
             .env("AP_POLICY_FILE", t.join("policy.json"))
             .env("AP_CHECKS_LOG", t.join("client-checks.jsonl"))
+            .env("AP_CALLS_LOG", "")
             .env("HOST_CARGO_LOCK", t.join("build.lock"))
             .stdin(Stdio::null());
         if let Some(d) = door {
@@ -2218,7 +2224,7 @@ fn r20_without_hosts_pc_the_door_is_asked_and_answers_here() {
 }
 
 /// The keys of a row the door appends from a stage's report (`specs/ap/check.md` R15).
-const REPORTED_KEYS: [&str; 22] = [
+const REPORTED_KEYS: [&str; 23] = [
     "command",
     "dir",
     "end",
@@ -2235,6 +2241,7 @@ const REPORTED_KEYS: [&str; 22] = [
     "pc_windows_available_mb",
     "pc_windows_unknown",
     "pc_wsl_available_mb",
+    "policy_file",
     "reason",
     "reported_by",
     "repository",

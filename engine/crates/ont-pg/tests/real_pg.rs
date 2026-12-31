@@ -18,7 +18,7 @@ use ont_pg::{
     Password, PgConfig, PgConn, PgConnectionScope, PgDomain, PgParam, PgStore, PgStoreConfig,
     translate_select,
 };
-use ont_sql::{DomainRead, DomainWrite, Edit, Install, PushdownForm, StoreBackend};
+use ont_sql::{DomainRead, DomainWrite, Edit, FnCall, Install, PushdownForm, StoreBackend};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -2254,9 +2254,9 @@ fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
         },
         ingested_at: 30,
     };
-    // Two non-matching heads of v1 before the upgrade to v2: one whose values
-    // still have their declared types, one whose `rank` is a string v2 declares
-    // an integer.
+    // Three heads of v1 before the upgrade to v2: one whose values still have
+    // their declared types, and two whose `rank` is a string v2 declares an
+    // integer (one with another `intent`, one with the target `intent`).
     store
         .write("work", |w| {
             w.append(&mk_edit(
@@ -2277,6 +2277,16 @@ fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
                     ("status".into(), Knowledge::Value(json!("open"))),
                     ("rank".into(), Knowledge::Value(json!("high"))),
                 ]),
+            ))?;
+            w.append(&mk_edit(
+                "r14_target_old_rank",
+                Coverage::Complete,
+                5000,
+                BTreeMap::from([
+                    ("intent".into(), ref_val("int-target")),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                    ("rank".into(), Knowledge::Value(json!("high"))),
+                ]),
             ))
         })
         .unwrap();
@@ -2293,6 +2303,7 @@ fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
                     BTreeMap::from([
                         ("intent".into(), ref_val("int-target")),
                         ("status".into(), Knowledge::Value(json!("closed"))),
+                        ("rank".into(), Knowledge::Value(json!(1))),
                         ("flag".into(), Knowledge::Value(json!(true))),
                         ("due".into(), Knowledge::Value(json!(42))),
                     ]),
@@ -2363,6 +2374,31 @@ fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
                     5000,
                     BTreeMap::from([("intent".into(), ref_val("int-other"))]),
                 ),
+                mk_edit(
+                    "r12_target_missing_status",
+                    Coverage::Complete,
+                    5000,
+                    BTreeMap::from([
+                        ("intent".into(), ref_val("int-target")),
+                        ("status".into(), Knowledge::Missing),
+                    ]),
+                ),
+                mk_edit(
+                    "r13_target_open_status",
+                    Coverage::Complete,
+                    5000,
+                    BTreeMap::from([
+                        ("intent".into(), ref_val("int-target")),
+                        ("status".into(), Knowledge::Value(json!("open"))),
+                        ("rank".into(), Knowledge::Value(json!(2))),
+                    ]),
+                ),
+                mk_edit(
+                    "r15_target_absent_status",
+                    Coverage::Complete,
+                    5000,
+                    BTreeMap::from([("intent".into(), ref_val("int-target"))]),
+                ),
             ];
             for e in cases {
                 w.append(&e)?;
@@ -2427,42 +2463,69 @@ fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
         let reopened = PgStore::open(cfg.clone()).unwrap();
         let snap = reopened.snapshot("work").unwrap();
         let full = snap.object_view_page("request", None, 500).unwrap();
-        assert_eq!(full.len(), 211);
-        // Pushes one condition down and asserts that the superset PostgreSQL
-        // answers holds every R6 candidate (R11 nulls excepted: every property
-        // is optional on the Ontology-owned request) and not the 200 fillers.
-        let check = |property: &str,
-                     form: PushdownForm,
-                     (pushed_value, value): (&str, &Value),
-                     used: &[(&str, JsonType)],
-                     expected: &[&str]| {
+        assert_eq!(full.len(), 215);
+        // Pushes a list of necessary equality leaves down and asserts that the
+        // superset PostgreSQL answers holds every R6 candidate (R11 nulls
+        // excepted: every property is optional on the Ontology-owned request)
+        // and not the 200 fillers.
+        struct Leaf<'a> {
+            property: &'a str,
+            form: PushdownForm,
+            pushed: &'a str,
+            value: &'a Value,
+            json_type: JsonType,
+        }
+        let check = |leaves: &[Leaf<'_>], expected: &[&str]| {
+            let label = leaves
+                .iter()
+                .map(|l| format!("{}={}", l.property, l.pushed))
+                .collect::<Vec<_>>()
+                .join("&");
             let pd = ont_sql::CandidatePushdown {
-                property: property.into(),
-                form,
-                values: vec![pushed_value.into()],
                 now_unix: now,
-                used: used.iter().map(|(p, t)| (p.to_string(), *t)).collect(),
+                terms: leaves
+                    .iter()
+                    .map(|l| ont_sql::PushdownTerm {
+                        property: l.property.into(),
+                        json_type: l.json_type,
+                        form: l.form,
+                        values: vec![l.pushed.into()],
+                    })
+                    .collect(),
             };
-            let props: Vec<&str> = used.iter().map(|(p, _)| *p).collect();
+            let mut props: Vec<&str> = Vec::new();
+            for l in leaves {
+                if !props.contains(&l.property) {
+                    props.push(l.property);
+                }
+            }
             let pushed = snap
                 .object_view_projected_page("request", None, 500, &props, Some(&pd))
                 .unwrap()
                 .unwrap();
             assert!(
                 pushed.len() < 20,
-                "is_hot={is_hot} {property}: pushdown must filter 200 filler rows server-side, got {}",
+                "is_hot={is_hot} {label}: pushdown must filter 200 filler rows server-side, got {}",
                 pushed.len()
             );
+            // New R6/R46 rule for search: a head is admitted when it is stale
+            // at `now`, or not of complete coverage, or when every pushed leaf
+            // is not definitely false on it. A leaf is definitely false when
+            // the property holds a value of its declared JSON type that is not
+            // among the leaf's values, or is absent on this Ontology-owned type
+            // (null by R11). Explicit missing/unknown and values of another
+            // JSON type stay unknown and are not definitely false.
+            let definitely_false = |row: &ont_sql::ObjectViewRow, l: &Leaf<'_>| -> bool {
+                match row.fields.get(l.property) {
+                    Some(Knowledge::Value(v)) => JsonType::of(v) == l.json_type && v != l.value,
+                    Some(_) => false,
+                    None => true,
+                }
+            };
             let r6_admit = |row: &ont_sql::ObjectViewRow| -> bool {
                 row.fresh_until < now
-                    || row.fields.get(property) == Some(&Knowledge::Value(value.clone()))
-                    || used.iter().any(|(p, json_type)| match row.fields.get(*p) {
-                        Some(Knowledge::Value(v)) => {
-                            row.coverage == Coverage::Partial || JsonType::of(v) != *json_type
-                        }
-                        Some(_) => true,
-                        None => false,
-                    })
+                    || row.coverage != Coverage::Complete
+                    || !leaves.iter().any(|l| definitely_false(row, l))
             };
             let admitted = |rows: &[ont_sql::ObjectViewRow]| -> Vec<String> {
                 rows.iter()
@@ -2473,52 +2536,153 @@ fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
             assert_eq!(
                 admitted(&pushed),
                 admitted(&full),
-                "is_hot={is_hot} {property}: R6 candidate set mismatch"
+                "is_hot={is_hot} {label}: R6 candidate set mismatch"
             );
-            assert_eq!(admitted(&pushed), expected, "is_hot={is_hot} {property}");
+            assert_eq!(admitted(&pushed), expected, "is_hot={is_hot} {label}");
         };
-        // The heads of v1 whose used values have their declared types are no
-        // candidates (r05); the one whose `rank` changed type is (r11).
+        let closed = json!("closed");
+        let open = json!("open");
+        let flag_true = json!(true);
+        let due_42 = json!(42);
+        let rank_1 = json!(1);
         check(
-            "intent",
-            PushdownForm::Ref,
-            ("int-target", &target_id),
-            &[("intent", JsonType::Object), ("status", JsonType::String)],
+            &[Leaf {
+                property: "intent",
+                form: PushdownForm::Ref,
+                pushed: "int-target",
+                value: &target_id,
+                json_type: JsonType::Object,
+            }],
             &[
                 "r01_match",
                 "r03_partial",
                 "r04_stale",
                 "r06_missing_ref",
                 "r07_unknown_ref",
-                "r09_missing_status",
+                "r12_target_missing_status",
+                "r13_target_open_status",
+                "r14_target_old_rank",
+                "r15_target_absent_status",
             ],
         );
         check(
-            "status",
-            PushdownForm::Text,
-            ("closed", &json!("closed")),
-            &[("status", JsonType::String), ("rank", JsonType::Number)],
+            &[Leaf {
+                property: "status",
+                form: PushdownForm::Text,
+                pushed: "closed",
+                value: &closed,
+                json_type: JsonType::String,
+            }],
             &[
                 "r01_match",
                 "r03_partial",
                 "r04_stale",
                 "r09_missing_status",
-                "r11_old_type",
+                "r12_target_missing_status",
             ],
         );
         check(
-            "flag",
-            PushdownForm::Boolean,
-            ("1", &json!(true)),
-            &[("flag", JsonType::Boolean)],
-            &["r01_match", "r04_stale"],
+            &[Leaf {
+                property: "flag",
+                form: PushdownForm::Boolean,
+                pushed: "1",
+                value: &flag_true,
+                json_type: JsonType::Boolean,
+            }],
+            &["r01_match", "r03_partial", "r04_stale"],
         );
         check(
-            "due",
-            PushdownForm::Integer,
-            ("42", &json!(42)),
-            &[("due", JsonType::Number)],
-            &["r01_match", "r04_stale"],
+            &[Leaf {
+                property: "due",
+                form: PushdownForm::Integer,
+                pushed: "42",
+                value: &due_42,
+                json_type: JsonType::Number,
+            }],
+            &["r01_match", "r03_partial", "r04_stale"],
+        );
+        // Both `intent` and `status` pushed: matching `intent` with missing
+        // `status` (r12) stays admitted; matching `intent` with `"open"` (r13)
+        // or absent `status` (r15, null by R11) and non-matching `intent` with
+        // missing `status` (r09) are dropped.
+        check(
+            &[
+                Leaf {
+                    property: "intent",
+                    form: PushdownForm::Ref,
+                    pushed: "int-target",
+                    value: &target_id,
+                    json_type: JsonType::Object,
+                },
+                Leaf {
+                    property: "status",
+                    form: PushdownForm::Text,
+                    pushed: "closed",
+                    value: &closed,
+                    json_type: JsonType::String,
+                },
+            ],
+            &[
+                "r01_match",
+                "r03_partial",
+                "r04_stale",
+                "r12_target_missing_status",
+            ],
+        );
+        // `intent` together with `rank`, whose type changed from string (v1) to
+        // integer (v2): r11 (old string `rank`, other `intent`) must be gone
+        // with no cast error, while r14 (old string `rank`, target `intent`)
+        // stays admitted with no cast error.
+        check(
+            &[
+                Leaf {
+                    property: "intent",
+                    form: PushdownForm::Ref,
+                    pushed: "int-target",
+                    value: &target_id,
+                    json_type: JsonType::Object,
+                },
+                Leaf {
+                    property: "rank",
+                    form: PushdownForm::Integer,
+                    pushed: "1",
+                    value: &rank_1,
+                    json_type: JsonType::Number,
+                },
+            ],
+            &[
+                "r01_match",
+                "r03_partial",
+                "r04_stale",
+                "r14_target_old_rank",
+            ],
+        );
+        // Two leaves on `status` with different values: every complete, fresh
+        // head holding a string `status` is false on one of them; absent
+        // `status` is null by R11; explicit missing `status` stays admitted.
+        check(
+            &[
+                Leaf {
+                    property: "status",
+                    form: PushdownForm::Text,
+                    pushed: "open",
+                    value: &open,
+                    json_type: JsonType::String,
+                },
+                Leaf {
+                    property: "status",
+                    form: PushdownForm::Text,
+                    pushed: "closed",
+                    value: &closed,
+                    json_type: JsonType::String,
+                },
+            ],
+            &[
+                "r03_partial",
+                "r04_stale",
+                "r09_missing_status",
+                "r12_target_missing_status",
+            ],
         );
     };
 
@@ -2668,11 +2832,13 @@ fn eq_pushdown_on_an_indexed_property_whose_type_changed_keeps_the_old_head() {
     let reopened = PgStore::open(cfg).unwrap();
     let snap = reopened.snapshot("work").unwrap();
     let pd = ont_sql::CandidatePushdown {
-        property: "state".into(),
-        form: PushdownForm::Integer,
-        values: vec!["7".into()],
         now_unix: 1000,
-        used: vec![("state".into(), JsonType::Number)],
+        terms: vec![ont_sql::PushdownTerm {
+            property: "state".into(),
+            json_type: JsonType::Number,
+            form: PushdownForm::Integer,
+            values: vec!["7".into()],
+        }],
     };
     let keys: Vec<String> = snap
         .object_view_projected_page("request", None, 500, &["state"], Some(&pd))
@@ -3155,6 +3321,331 @@ fn scenario_runs_on_scratch_pg_and_refuses_unmarked() {
     assert_eq!(row_counts(&mut conn), before_counts);
     drop(proxy);
     drop(conn);
+    drop(store);
+    drop(db);
+}
+
+// spec: specs/ont/store-pg.md#R23
+#[test]
+fn fn_answers_under_one_second_while_write_lock_held() {
+    let Some(db) = database() else { return };
+    let schema_bytes = serde_json::to_vec(&json!({
+        "format": "ontology-schema/v1",
+        "domain": "work",
+        "version": 1,
+        "namespace": {"instance": "test", "account": "root"},
+        "scope_keys": [],
+        "object_types": {
+            "tag": {
+                "description": "A tag.",
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "title": "label",
+                "properties": {
+                    "label": {"type": "string", "required": true}
+                }
+            }
+        },
+        "action_types": {},
+        "functions": {
+            "tag_count": {
+                "kind": "sql",
+                "parameters": {},
+                "returns": "integer",
+                "sql": "SELECT count(*) FROM object_tag",
+                "answer_bytes": 64
+            }
+        },
+        "grants": [{
+            "principal": "agent",
+            "scope": {},
+            "read": ["tag"],
+            "derive": [],
+            "actions": [],
+            "functions": ["tag_count"]
+        }]
+    }))
+    .unwrap();
+    let cfg = PgStoreConfig::with_domains(
+        db.wire(),
+        vec![PgDomain {
+            name: "work".into(),
+            pg_schema: "work".into(),
+            reader_role: None,
+        }],
+    )
+    .unwrap();
+    let mut store = PgStore::open(cfg).unwrap();
+    store.install_schema(&schema_bytes, &install()).unwrap();
+    let seed = Edit {
+        object_type: "tag".into(),
+        key: "seed-tag".into(),
+        scope: Scope::Domain {
+            namespace: Namespace {
+                instance: "test".into(),
+                account: "root".into(),
+            },
+            domain: "work".into(),
+            keys: BTreeMap::new(),
+        },
+        observation: Observation {
+            revision: "r1".into(),
+            source_revision: "s1".into(),
+            observed_at: 10,
+            fresh_until: 5000,
+            change: Change::Initial,
+            supersedes: None,
+            coverage: Coverage::Complete,
+            fields: BTreeMap::from([("label".into(), Knowledge::Value(json!("seed")))]),
+            lineage: Lineage {
+                artifact_sha256: "a".repeat(64),
+                pointer: "/0".into(),
+            },
+        },
+        ingested_at: 30,
+    };
+    store.write("work", |w| w.append(&seed)).unwrap();
+
+    let ont_bin = build_ont_binary();
+    let proxy = PgUnixProxy::start(&db.env, 5432);
+    let store_dir = proxy.dir.join("store");
+    std::fs::create_dir(&store_dir).unwrap();
+    let marker = json!({
+        "backend": "postgresql",
+        "socket_dir": proxy.socket_dir(),
+        "port": 5432,
+        "database": db.name,
+        "user": db.env.user,
+        "domains": [{"name": "work", "pg_schema": "work"}],
+    });
+    std::fs::write(
+        store_dir.join("backend.json"),
+        serde_json::to_vec(&marker).unwrap(),
+    )
+    .unwrap();
+
+    let mut lock_conn = db.conn();
+    lock_conn
+        .batch_execute("BEGIN; LOCK TABLE work.schema_installs IN SHARE ROW EXCLUSIVE MODE")
+        .unwrap();
+
+    // Two writers holding SHARE ROW EXCLUSIVE exclude each other.
+    let start_wd = std::time::Instant::now();
+    let wd_err = store
+        .write_domain("work", |w| w.last_applied_seq())
+        .unwrap_err();
+    let wd_elapsed = start_wd.elapsed();
+    assert_eq!(wd_err.code, "store_busy");
+    assert!(
+        wd_elapsed < std::time::Duration::from_secs(1),
+        "write_domain waited {wd_elapsed:?}"
+    );
+
+    // SHARE ROW EXCLUSIVE excludes EXCLUSIVE (as an older engine takes it).
+    let mut probe_conn = db.conn();
+    probe_conn
+        .batch_execute("BEGIN; SET LOCAL lock_timeout = 250")
+        .unwrap();
+    let ex_err = probe_conn
+        .batch_execute("LOCK TABLE work.schema_installs IN EXCLUSIVE MODE")
+        .unwrap_err();
+    assert_eq!(ex_err.sqlstate.as_deref(), Some("55P03"), "{ex_err:?}");
+    probe_conn.batch_execute("ROLLBACK").unwrap();
+
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    use std::process::{Command, Stdio};
+    let uid = std::fs::metadata("/proc/self").unwrap().uid();
+    let ont_cmd = || {
+        if uid == 0 {
+            let mut c = Command::new(&ont_bin);
+            c.env_remove("ONT_ROLE")
+                .env_remove("ONT_AGENT")
+                .env_remove("ONT_FN_READ_ONLY");
+            c
+        } else {
+            let mut c = Command::new("sudo");
+            c.arg("-n").arg(&ont_bin);
+            c
+        }
+    };
+    let count_fn_calls = |conn: &mut ont_pg::PgConn| -> i64 {
+        conn.query("SELECT count(*) FROM work.fn_calls", &[])
+            .unwrap()
+            .rows[0]
+            .get(0)
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+
+    let start_fn = std::time::Instant::now();
+    let mut child = ont_cmd()
+        .args([
+            "--sql-store",
+            &store_dir.display().to_string(),
+            "--now",
+            "1000",
+            "fn",
+            "tag_count",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"{}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let fn_elapsed = start_fn.elapsed();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout} stderr={stderr}"
+    );
+    let ans: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(ans["answer"], 1, "{ans}");
+    assert!(
+        fn_elapsed < std::time::Duration::from_secs(1),
+        "ont fn waited {fn_elapsed:?}"
+    );
+    assert_eq!(
+        count_fn_calls(&mut probe_conn),
+        1,
+        "ont fn row must commit before writer ends"
+    );
+
+    // `ont read` with several fn rows also answers under 1 s and commits before writer ends.
+    let read_body = json!({
+        "domain": "work",
+        "reads": [
+            {"op": "fn", "name": "tag_count", "request": {}},
+            {"op": "fn", "name": "tag_count", "request": {}},
+            {"op": "fn", "name": "tag_count", "request": {}}
+        ]
+    });
+    let start_read = std::time::Instant::now();
+    let mut rchild = ont_cmd()
+        .args([
+            "--sql-store",
+            &store_dir.display().to_string(),
+            "--now",
+            "1001",
+            "read",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    rchild
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(read_body.to_string().as_bytes())
+        .unwrap();
+    let rout = rchild.wait_with_output().unwrap();
+    let read_elapsed = start_read.elapsed();
+    let rstdout = String::from_utf8_lossy(&rout.stdout);
+    let rstderr = String::from_utf8_lossy(&rout.stderr);
+    assert_eq!(
+        rout.status.code(),
+        Some(0),
+        "stdout={rstdout} stderr={rstderr}"
+    );
+    let rans: Value = serde_json::from_str(rstdout.trim()).unwrap();
+    assert_eq!(rans["answers"].as_array().unwrap().len(), 3, "{rans}");
+    assert!(
+        read_elapsed < std::time::Duration::from_secs(1),
+        "ont read waited {read_elapsed:?}"
+    );
+    assert_eq!(
+        count_fn_calls(&mut probe_conn),
+        4,
+        "ont read rows must commit before writer ends"
+    );
+
+    lock_conn.batch_execute("ROLLBACK").unwrap();
+
+    // Reverse order: EXCLUSIVE (older engine) excludes SHARE ROW EXCLUSIVE (new engine).
+    lock_conn
+        .batch_execute("BEGIN; LOCK TABLE work.schema_installs IN EXCLUSIVE MODE")
+        .unwrap();
+    let start_rev = std::time::Instant::now();
+    let rev_err = store
+        .write_domain("work", |w| w.last_applied_seq())
+        .unwrap_err();
+    assert_eq!(rev_err.code, "store_busy");
+    assert!(
+        start_rev.elapsed() < std::time::Duration::from_secs(1),
+        "write_domain waited {:?} behind EXCLUSIVE",
+        start_rev.elapsed()
+    );
+
+    // Paused install holding EXCLUSIVE + CREATE INDEX IF NOT EXISTS must not deadlock log_fn_calls.
+    let cfg2 = PgStoreConfig::with_domains(
+        db.wire(),
+        vec![PgDomain {
+            name: "work".into(),
+            pg_schema: "work".into(),
+            reader_role: None,
+        }],
+    )
+    .unwrap();
+    let call = FnCall {
+        function: "tag_count".into(),
+        kind: "sql".into(),
+        text_sha256: "1".repeat(64),
+        actor: json!({"principal": "agent"}),
+        called_at: 1002,
+        parameters_sha256: "2".repeat(64),
+        answer: Ok(json!(1)),
+        elapsed_ms: 1,
+        action_seq: None,
+    };
+    let appender = std::thread::spawn(move || {
+        PgStore::open(cfg2).unwrap().log_fn_calls(
+            "work",
+            std::slice::from_ref(&call),
+            false,
+            || Ok(()),
+        )
+    });
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: i64 = probe_conn
+            .query(
+                "SELECT count(*) FROM pg_locks WHERE relation = 'work.schema_installs'::regclass AND NOT granted",
+                &[],
+            )
+            .unwrap()
+            .rows[0]
+            .get(0)
+            .unwrap()
+            .parse()
+            .unwrap();
+        if waiting >= 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "log_fn_calls never waited on work.schema_installs"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    lock_conn
+        .batch_execute(
+            "CREATE INDEX IF NOT EXISTS fn_calls_by_call ON work.fn_calls(function, parameters_sha256, seq)",
+        )
+        .unwrap();
+    lock_conn.batch_execute("COMMIT").unwrap();
+    appender.join().unwrap().unwrap();
+    assert_eq!(count_fn_calls(&mut probe_conn), 5);
+
+    drop(probe_conn);
+    drop(lock_conn);
+    drop(proxy);
     drop(store);
     drop(db);
 }

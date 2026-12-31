@@ -443,6 +443,9 @@ def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]
     }
 
 
+_NO_REDIRECT = type("_NoRedirect", (urllib.request.HTTPRedirectHandler,), dict.fromkeys(("redirect_request", *(f"http_error_{c}" for c in (301, 302, 303, 307, 308))), lambda *a: None))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Fail-closed push publisher for kcpalantir.tech")
     ap.add_argument("--schema", type=pathlib.Path, default=DEFAULT_SCHEMA)
@@ -480,7 +483,7 @@ def main() -> int:
     headers = build_signed_headers(raw_payload, hmac_secret, cf_id, cf_secret, int(time.time()))
     req = urllib.request.Request(endpoint, data=raw_payload.encode("utf-8"), headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.build_opener(_NO_REDIRECT).open(req, timeout=10) as resp:
             if resp.status < 200 or resp.status >= 300:
                 print(json.dumps({"status": "push_failed", "http_status": resp.status}), file=sys.stderr)
                 return 4

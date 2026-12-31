@@ -2,6 +2,7 @@
 """The trace between the requirements of specs/ap/ and the tests that cite them.
 
 Usage: check-spec-trace.py [<repository root>]   (default: the current directory)
+       check-spec-trace.py --wrap [<file>...]     (default: changed lines of specs)
 
 A requirement is a line of a tracked specs/ap/**/*.md file that begins with a dash, a space,
 R and digits, an optional ' [draft]' tag, and a colon; its id is the file's path, '#' and
@@ -40,7 +41,7 @@ rule_misspelled, with its file and line: no check would read it as a rule.
 
 Faults, one line each, sorted: requirement_untested, citation_missing, citation_retired,
 requirement_duplicate, reference_missing, rule_not_accepted, rule_removed, guarded_path_gone,
-rule_misspelled; the notices come after them. The last line counts requirements, citations and errors; exit 1 on a fault, 0 without one,
+rule_misspelled, not_wrapped; the notices come after them. The last line counts requirements, citations and errors; exit 1 on a fault, 0 without one,
 2 when the files cannot be listed, the base cannot be compared or the argument is bad. Reads only
 the tracked files and the base; writes nothing. Every path under engine/ is skipped as a source
 of requirements, citations and references, but for R18 and the spelling: the Ontology engine's citations name the
@@ -71,6 +72,103 @@ GUARDED = ("ontology/work.schema.json", "engine/", "host/etc/agent-platform/poli
 RULE_RE = re.compile(r"^- R([0-9]+)( \[draft\])?:(.*)$")
 # A list item that starts like a rule: a number, perhaps a draft tag, a colon, in any marks and capitals.
 RULE_LIKE_RE = re.compile(r"^\s*[-*+]\s*[*_`]*R[0-9]+[\s*_`()\[\]]*(draft[\s*_`()\[\]]*)?:", re.IGNORECASE)
+WRAP_AT = 300
+ABBR_RE = re.compile(r"(?:^|[\s(`\"])(e\.g|i\.e|etc|vs|cf|no|dr|mr|mrs|ms|st|jr|sr|pp?|sec|fig)\.$", re.I)
+BLOCK_RE = re.compile(r"^(?:[-*+]\s|#|\||>\s|```|~~~|[0-9]+\.\s)")
+PREFIX_RE, FENCE_RE, TICKS_RE = re.compile(r"^(\s*(?:(?:[-*+]|[0-9]+\.)\s+)?)"), re.compile(r"^\s*(`{3,}|~{3,})"), re.compile(r"`+")
+
+def _close_ticks(s, i):
+    end = TICKS_RE.match(s, i).end()
+    return next((m.end() for m in TICKS_RE.finditer(s, end) if m.end() - m.start() == end - i), len(s))
+
+def _split(s, stop, start=0):
+    n, i, prev, out = len(s), start, 0, []
+    while i < n:
+        c, cut = s[i], None
+        if c == "`":
+            i = _close_ticks(s, i)
+            continue
+        if (c == "[" and (cl := s.find("](", i + 1)) != -1 and s.find("[", i + 1, cl) == -1
+                and (end := s.find(")", cl + 2)) != -1):
+            i = end + 1
+            continue
+        if c == '"':
+            j = i + 1
+            while j < n and s[j] != '"':
+                j = _close_ticks(s, j) if s[j] == "`" else j + 1
+            cut = j if j < n and stop == "." and j > i + 1 and s[j - 1] == "." and s[j + 1:j + 2] == " " else None
+            if cut is None:
+                i = (i if j == n else j) + 1
+                continue
+        elif c == stop and s[i + 1:i + 2] == " " and (
+            stop != "." or not ((i > 0 and s[i - 1] == ".") or ABBR_RE.search(s[:i + 1]))):
+            cut = i
+        if cut is not None and (after := s[cut + 2:]).strip() and not BLOCK_RE.match(after.lstrip(" ")):
+            out.append(s[prev:cut + 1])
+            prev = i = cut + 2
+            continue
+        i += 1
+    return out + ([s[prev:]] if s[prev:] else [])
+
+def wrap_line(line):
+    if len(line) <= WRAP_AT or line.lstrip().startswith(("|", "#", ">")):
+        return [line]
+    start, out = PREFIX_RE.match(line).end(), []
+    for k, sent in enumerate(_split(line, ".", start)):
+        pfx = "" if k == 0 else " " * start
+        out += [pfx + sent] if len(pfx + sent) <= WRAP_AT else [
+            (pfx if j == 0 else " " * start) + sub for j, sub in enumerate(_split(sent, ";", start if k == 0 else 0))]
+    return out
+
+def _unfenced(lines):
+    fence = None
+    for no, line in enumerate(lines, 1):
+        fm, hit = FENCE_RE.match(line), fence is not None
+        if fm and fence is None:
+            fence, hit = fm.group(1), True
+        elif fm and fm.group(1)[0] == fence[0] and len(fm.group(1)) >= len(fence) and not line[fm.end():].strip():
+            fence, hit = None, True
+        yield no, line, hit
+
+def changed_specs(root):
+    if (base := base_commit(root)) is None: return {}
+    if (raw := git_text(root, "diff", "--no-renames", "--name-status", "-z", base)) is None: return None
+    parts, out = [p for p in raw.split("\0") if p], {}
+    for st, rel in zip(parts[::2], parts[1::2]):
+        if st[0] != "D" and is_any_spec(rel):
+            if (old := "" if st[0] == "A" else git_text(root, "show", f"{base}:{rel}")) is None:
+                return None
+            out[rel] = set(old.split("\n"))
+    return out
+
+def not_wrapped(root):
+    if (changed := changed_specs(root)) is None:
+        return None
+    faults = []
+    for rel, old in sorted(changed.items()):
+        if (lines := read_lines(root, rel)) is None:
+            return None
+        faults += [f"not_wrapped@{rel}:{no} python3 ci/check-spec-trace.py --wrap"
+                   for no, line, hit in _unfenced(lines) if not hit and line not in old and wrap_line(line) != [line]]
+    return faults
+
+def wrap_files(names):
+    ch = None if names else changed_specs(Path.cwd())
+    if not names and ch is None:
+        return unreadable("the base cannot be compared")
+    for name, old in ([(n, None) for n in names] if names else sorted(ch.items())):
+        path = Path(name)
+        try:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                return unreadable(f"not a regular file: {name}")
+            text = path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return unreadable(f"{name}: {exc}")
+        new = "\n".join(line if hit or (old is not None and line in old) else "\n".join(wrap_line(line))
+                        for _, line, hit in _unfenced(text.split("\n")))
+        if new != text:
+            path.write_bytes(new.encode("utf-8"))
+    return 0
 
 
 def unreadable(reason):
@@ -261,8 +359,10 @@ def acceptance(root):
 
 def main(argv):
     args = argv[1:]
+    if args and args[0] == "--wrap":
+        return wrap_files(args[1:])
     if len(args) > 1:
-        return unreadable("usage: check-spec-trace.py [<repository root>]")
+        return unreadable("usage: check-spec-trace.py [<repository root>] | --wrap [<file>...]")
     root = Path(args[0]) if args else Path.cwd()
     if not root.is_dir():
         return unreadable(f"root is not a directory: {root}")
@@ -286,11 +386,8 @@ def main(argv):
         if lines is None:
             continue
         seen = set()
-        for line in lines:
-            m = REQ_RE.match(line)
-            if not m:
-                continue
-            rid = f"{rel}#R{m.group(1)}"
+        for number, state, _ in rules_of("\n".join(lines)):
+            rid = f"{rel}#R{number}"
             if rid in seen:
                 if rel.startswith("specs/ap/"):
                     faults.append(f"requirement_duplicate@{rid}")
@@ -299,9 +396,9 @@ def main(argv):
             ids.add(rid)
             if rel.startswith("specs/ap/"):
                 traced.append(rid)
-                if m.group(2):
+                if state == "draft":
                     draft.add(rid)
-                elif RETIRED_RE.match(line):
+                elif state == "retired":
                     retired.add(rid)
 
     cited = set()
@@ -328,6 +425,11 @@ def main(argv):
 
     faults.extend(reference_faults(root, tracked, targets))
     faults.extend(misspelled(root, listed))
+    if os.environ.get("GITHUB_ACTIONS") != "true" and base_commit(root) is None:
+        print("check-spec-trace: no base commit (refs/remotes/origin/main); not_wrapped and acceptance comparisons left out", file=sys.stderr)
+    if (wrapped := not_wrapped(root)) is None:
+        return unreadable("the base cannot be compared")
+    faults.extend(wrapped)
     accepted = acceptance(root)
     if accepted is None:
         return unreadable("the base cannot be compared")

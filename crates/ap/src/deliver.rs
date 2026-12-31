@@ -2,7 +2,7 @@
 //! of `main` and leaves its record in the store (README "Delivery"). Every program it starts goes
 //! through `System`; the lock is the only file it holds, `<state>` the only directory it writes,
 //! except that a request with `checkouts` may fast-forward those checkouts and an install writes the
-//! unit files of `deploy/` under `AP_UNIT_DIR` (`specs/ap/deliver.md` R48 to R51) and the two batch runners of `scripts/` under `AP_INSTALL_DIR` (R77 to R79). With the member `etc`
+//! unit files of `deploy/` under `AP_UNIT_DIR` (`specs/ap/deliver.md` R48 to R51), the runners and confined service scripts of `scripts/` under `AP_INSTALL_DIR` and `schemas/lifecycle-arch-snapshot-v1.schema.json` under `AP_SHARE_DIR` (R77 to R79, R92). With the member `etc`
 //! (which names the delivered repository itself, R53 and R71 to R74) it also runs
 //! `host/scripts/install-etc.sh` of its clone at the tip T.
 mod release;
@@ -37,6 +37,8 @@ const MARKER: &str = "migrate.pending";
 const DEPLOY_STATE: &str = "deploy-state.json";
 /// The last `etc.tip` a same-repository call recorded, under `<state>` (R72).
 const ETC_TIP: &str = "etc.tip";
+/// Restart-pending marker for `ap-observatory-page.service` under `<state>` (R92).
+const OBSERVATORY_PAGE_RESTART_MARKER: &str = "observatory-page.restart-pending";
 const SCHEMA: &str = "ontology/work.schema.json";
 const CLIENT: [&str; 4] = ["action", "apply", "--client", "ap-deliver"];
 const FREE_MIB: u64 = 10_240;
@@ -46,7 +48,7 @@ const KEPT_BYTES: usize = 65_536;
 const KEPT_FILES: usize = 20;
 const PC_PROBE_MS: u64 = 15_000;
 const PC_PUSH_MS: u64 = 60_000;
-const PC_PROBE_SCRIPT: &str = r#"p=$1; if [ ! -e "$p" ] && [ ! -L "$p" ]; then printf 'ABSENT\n'; exit 0; fi; if [ ! -f "$p" ] || [ -L "$p" ]; then printf 'NOT_REGULAR\n'; exit 0; fi; h=$(sha256sum -- "$p" 2>/dev/null | awk '{print $1}') || exit 1; v=$("$p" --version </dev/null 2>/dev/null | head -n 1) || v=; printf 'SHA256 %s\nVERSION %s\n' "$h" "$v""#;
+const PC_PROBE_SCRIPT: &str = r#"p=$1; if [ ! -e "$p" ] && [ ! -L "$p" ]; then printf 'ABSENT\n'; exit 0; fi; if [ ! -f "$p" ] || [ -L "$p" ]; then printf 'NOT_REGULAR\n'; exit 0; fi; if h_line=$(sha256sum -- "$p" 2>/dev/null); then h=$(printf '%s\n' "$h_line" | awk '{print $1}'); else exit 1; fi; if v_all=$("$p" --version </dev/null 2>/dev/null); then v=$(printf '%s\n' "$v_all" | head -n 1); else v=; fi; printf 'SHA256 %s\nVERSION %s\n' "$h" "$v""#;
 const PC_INSTALL_SCRIPT: &str = r#"set -eu
 bin=$1
 want_sha=$2
@@ -62,61 +64,37 @@ trap 'rm -f -- "$tmp"' EXIT
 umask 022
 cat > "$tmp" || { printf 'RESULT failed_restored write_failed\n'; exit 1; }
 chmod 0755 -- "$tmp" || { printf 'RESULT failed_restored chmod_failed\n'; exit 1; }
-got_sha=$(sha256sum -- "$tmp" | awk '{print $1}')
+if got_sha_line=$(sha256sum -- "$tmp" 2>/dev/null); then
+  got_sha=$(printf '%s\n' "$got_sha_line" | awk '{print $1}')
+else
+  got_sha=
+fi
 if [ "$got_sha" != "$want_sha" ]; then
   printf 'RESULT failed_restored sha256_mismatch\n'
   exit 1
 fi
-backup=
-old_sha=
-if [ -f "$bin" ] && [ ! -L "$bin" ]; then
-  old_sha=$(sha256sum -- "$bin" | awk '{print $1}')
-  old_12=$(printf '%s' "$old_sha" | cut -c1-12)
-  backup="${bin}.before-${old_12}"
-  bk_tmp="${backup}.tmp.$$"
-  if ! ( cp -p -- "$bin" "$bk_tmp" && chmod 0755 -- "$bk_tmp" && mv -f -- "$bk_tmp" "$backup" ); then
-    rm -f -- "$bk_tmp"
-    printf 'RESULT failed_restored backup_failed\n'
-    exit 1
-  fi
+if got_ver_all=$("$tmp" --version </dev/null 2>/dev/null); then
+  got_ver=$(printf '%s\n' "$got_ver_all" | head -n 1)
+else
+  got_ver=
 fi
-if ! mv -f -- "$tmp" "$bin"; then
-  printf 'RESULT failed_restored rename_failed %s\n' "$backup"
-  exit 1
-fi
-after_sha=$(sha256sum -- "$bin" 2>/dev/null | awk '{print $1}' || true)
-after_ver=$("$bin" --version </dev/null 2>/dev/null | head -n 1 || true)
 ver_ok=0
 set -f
-set -- $after_ver
+set -- $got_ver
 set +f
 if [ "$#" -eq 3 ] && [ "$1" = "ont" ] && [ "$3" = "$want_commit" ]; then
   ver_ok=1
 fi
-if [ "$after_sha" = "$want_sha" ] && [ "$ver_ok" = 1 ]; then
-  printf 'RESULT installed ok %s\n' "$backup"
-  exit 0
-fi
-if [ -n "$backup" ] && [ -f "$backup" ]; then
-  rb_tmp="${bin}.rb.$$"
-  if cp -p -- "$backup" "$rb_tmp" && chmod 0755 -- "$rb_tmp" && mv -f -- "$rb_tmp" "$bin"; then
-    rb_sha=$(sha256sum -- "$bin" 2>/dev/null | awk '{print $1}' || true)
-    if [ "$rb_sha" = "$old_sha" ]; then
-      printf 'RESULT failed_restored readback_failed %s\n' "$backup"
-      exit 1
-    fi
-  fi
-  rm -f -- "$rb_tmp"
-  printf 'RESULT failed readback_restore_failed %s\n' "$backup"
+if [ "$ver_ok" != 1 ]; then
+  printf 'RESULT failed_restored version_mismatch\n'
   exit 1
 fi
-rm -f -- "$bin" 2>/dev/null || true
-if [ ! -e "$bin" ]; then
-  printf 'RESULT failed_restored readback_failed\n'
+if ! mv -f -- "$tmp" "$bin"; then
+  printf 'RESULT failed_restored rename_failed\n'
   exit 1
 fi
-printf 'RESULT failed readback_failed\n'
-exit 1"#;
+printf 'RESULT installed ok\n'
+exit 0"#;
 
 /// The optional `pc`, `pc_stage` or `cloud` member of a delivery request (`specs/ap/deliver.md` R60).
 #[derive(Clone, Debug, PartialEq)]
@@ -126,7 +104,7 @@ pub(crate) struct RemoteTarget {
     pub(crate) bin: String,
 }
 
-/// Parameters for one gated remote engine push (`specs/ap/deliver.md` R62, R63, R69).
+/// Parameters for one plain remote engine copy (`specs/ap/deliver.md` R62, R63).
 pub(crate) struct RemotePush<'a> {
     pub(crate) target: &'a RemoteTarget,
     /// `"pc"` (for `pc` and `pc_stage`) or `"cloud"` — selects the unreachable/push_failed code
@@ -136,14 +114,8 @@ pub(crate) struct RemotePush<'a> {
     pub(crate) store_req: &'a Value,
     pub(crate) env: &'a [(String, String)],
     pub(crate) scratch: &'a Path,
-    pub(crate) by: &'a Value,
-    pub(crate) reason: &'a Value,
-    pub(crate) default_repo: &'a str,
-    pub(crate) enforce_timer_limits: bool,
     /// When `Some(pin)`, refuse without pushing if local `ont` does not name `pin`.
     pub(crate) expected_pin: Option<&'a str>,
-    /// When true, close any dead running attempts for `target.host` before pushing.
-    pub(crate) close_dead_first: bool,
 }
 
 /// Parameters for one bounded `tailscale ssh` call through `System::launch` (R62, `watch.md` R33).
@@ -210,6 +182,9 @@ struct Call<'a> {
     install_lock: String,
     /// `AP_LIB_DIR`, the install directory for `scripts/backup-store.sh`.
     lib_dir: String,
+    /// `AP_SHARE_DIR`, the install directory for shared read-only assets such as the dashboard
+    /// snapshot schema (`specs/ap/deliver.md` R92).
+    share_dir: String,
     /// The build lock's file under a record lock, once the call is to build: checks on this host give way (R26).
     build_wanted: Option<File>,
     /// Pre-build lock/coalescing wait seconds measured in `room()`; `None` if unreached.
@@ -220,8 +195,6 @@ struct Call<'a> {
     build_seconds: Option<i64>,
     /// The verified release of T, when a train's run built one (R87); without it the installers build.
     release: Option<release::Release>,
-    /// True on the real `Host` CLI path so pre-swap probes execute in their own process group (R90).
-    real_probes: bool,
 }
 impl Call<'_> {
     /// The words of an installer that installs `commit`: with the release, also the file it takes and its
@@ -394,6 +367,7 @@ fn check(r: &Value) -> Result<(), String> {
                     "last.json",
                     ETC_TIP,
                     DEPLOY_STATE,
+                    OBSERVATORY_PAGE_RESTART_MARKER,
                     release::ARTIFACT,
                 ]
                 .contains(n)
@@ -2275,7 +2249,6 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     {
         return Ok(());
     }
-    pc_dead(s, c)?;
     if engine_dead(s, c)? {
         return Ok(());
     }
@@ -2793,7 +2766,6 @@ fn deliver_pair(
         .as_str()
         .filter(|k| !k.is_empty())
         .map_or_else(|| format!("ap.{tip}.{attempt}"), str::to_owned);
-    probe_ap(s, c, &tip);
     // 9. 4-stage atomic rollout:
     //    (a) Backup BEFORE any mutation: install-ap.sh backup (fsync + SHA-256 readback) and
     //        install-content.sh backup (full bundle + fsync + SHA-256 + rollback-check).
@@ -3163,7 +3135,7 @@ fn differs(s: &mut impl System, c: &Call, target: &Value) -> No {
     let newest = all.iter().find(ended).map(|a| json!({"install": a["id"]}));
     No("pair_differs", newest.unwrap_or(Value::Null))
 }
-/// Timer attempt limits over an already-filtered, newest-first slice of attempts (R32, R41, R62).
+/// Timer attempt limits over an already-filtered, newest-first slice of attempts (R32, R41).
 fn limits_over(all: &[Value], tip: Option<&str>) -> Step<()> {
     let is = |a: &Value, k: &str, v: &[&str]| v.contains(&prop(a, k).as_str());
     let no = |code, a: &Value| Err(No(code, json!({"install": a["id"]})));
@@ -3326,6 +3298,24 @@ fn engine_dead(s: &mut impl System, c: &mut Call) -> Step<bool> {
     let target = id("installed_artifact", ENGINE);
     let filter = [("target", target), ("status", json!("running"))];
     let (running, _) = search(s, c, "install", &filter)?;
+    // Close any running attempt of a remote host without a probe so `install_running` never
+    // refuses this host's next engine install (R61).
+    for a in running.iter().filter(|a| !is_local_host(a)) {
+        let Some(host) = host_key(a) else { continue };
+        let commit = prop(a, "commit");
+        let request = format!("pc.{host}.{commit}.{}", field(a, "attempt"));
+        let mut p = json!({
+            "install": a["id"],
+            "outcome": "failed",
+            "code": "dead_call",
+            "to": "neither",
+        });
+        if let Some(dur) = duration_since_rfc3339(s.wall(), &prop(a, "started_at")) {
+            p["duration_seconds"] = json!(dur);
+        }
+        apply(s, c, "close_install", format!("{request}.close"), p)
+            .map_err(|_| No("attempt_running", json!({"install": a["id"]})))?;
+    }
     let Some(a) = running
         .iter()
         .filter(|a| is_local_host(a))
@@ -3446,8 +3436,7 @@ fn engine_attempt(
         "attempt": attempt, "from": from, "from_sha256": from_sha256, "by": c.by, "reason": c.r["reason"],
         "head": head, "review": review, "reviews": reviews});
     let request = format!("ont.{pin}.{attempt}");
-    let install_id = start(s, c, id("host", "local"), request.clone(), p, attempt)?;
-    probe_ont(s, c, &install_id, from);
+    start(s, c, id("host", "local"), request.clone(), p, attempt)?;
     let t_build = s.now();
     let mut ran = vec![installer(s, c, "ont", words)];
     c.build_seconds = elapsed_secs(s.now(), t_build);
@@ -4930,17 +4919,13 @@ fn commit_at(s: &mut impl System, path: &str, spec: &str) -> Option<String> {
     let out = at(s, path, &["rev-parse", "--verify", spec], 30_000)?;
     Some(out.trim_end().to_owned()).filter(|c| hex40(c))
 }
-/// The steps of one checkout (R3); `from` and `to` are the record's, set where the steps read them.
-fn steps(
-    s: &mut impl System,
-    path: &str,
-    from: &mut Option<String>,
-    to: &mut Option<String>,
-) -> &'static str {
+/// Steps 1 to 3 of one checkout (R3): returns `None` when the checkout is clean on `main`, or the
+/// result that stops it before reading its remote or fetching.
+fn checkout_ready(s: &mut impl System, path: &str) -> Option<&'static str> {
     let line = |o: Option<String>| o.map(|o| o.strip_suffix('\n').unwrap_or(&o).to_owned());
     let top = line(at(s, path, &["rev-parse", "--show-toplevel"], 30_000));
     if top.as_deref() != Some(path) {
-        return "not_a_checkout";
+        return Some("not_a_checkout");
     }
     let branch = line(at(
         s,
@@ -4949,7 +4934,7 @@ fn steps(
         30_000,
     ));
     if branch.as_deref() != Some("main") {
-        return "not_on_main";
+        return Some("not_on_main");
     }
     match at(
         s,
@@ -4957,10 +4942,115 @@ fn steps(
         &["status", "--porcelain", "--untracked-files=no"],
         30_000,
     ) {
-        None => return "git_failed",
-        Some(changes) if !changes.is_empty() => return "dirty",
-        Some(_) => {}
+        None => Some("git_failed"),
+        Some(changes) if !changes.is_empty() => Some("dirty"),
+        Some(_) => None,
     }
+}
+/// Whether a checkout's `remote.origin.url` names the delivered repository (R93).
+fn checkout_matches_delivered(url: &str, delivered_repo: &str, delivered_url: &str) -> bool {
+    fn norm(u: &str) -> &str {
+        let u = u.trim().trim_end_matches('/');
+        let u = u.strip_prefix("file://").unwrap_or(u);
+        u.strip_suffix(".git").unwrap_or(u)
+    }
+    if !delivered_url.is_empty() && norm(url) == norm(delivered_url) {
+        return true;
+    }
+    repo_from_url(url).is_some_and(|r| {
+        crate::policy::current_name(&r)
+            .eq_ignore_ascii_case(crate::policy::current_name(delivered_repo))
+    })
+}
+/// The short (7-hex) form of a commit id.
+fn short_id(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
+}
+/// Maximum values allowed in one `ont search` `in` filter (`engine/crates/ont/src/search.rs`).
+const MAX_IN_VALUES: usize = 100;
+/// Closed `landed` `merge` commits in `chain` for `repo` with complete ids (R93).
+/// Filters by `merged_commit` in chunks of `MAX_IN_VALUES`, pages until `continuation` is `null`
+/// (with no fixed page cap), and fails closed on any error, unqualified answer, or invalid/repeated
+/// continuation.
+fn landed_for_chain(
+    s: &mut impl System,
+    r: &Value,
+    repo: &str,
+    chain: &[String],
+) -> Result<HashSet<String>, ()> {
+    let mut accepted = HashSet::new();
+    for chunk in chain.chunks(MAX_IN_VALUES) {
+        let mut q = json!({
+            "object_type": "merge",
+            "where": {
+                "all": [
+                    {"eq": ["outcome", "landed"]},
+                    {"in": ["merged_commit", chunk]},
+                ]
+            },
+            "limit": 200,
+        });
+        let mut seen = HashSet::new();
+        loop {
+            let reply = ont(s, r, &["search"], &q).map_err(|_| ())?;
+            let v: Value = serde_json::from_slice(&reply.bytes).map_err(|_| ())?;
+            if !reply.success || v["status"] != "ok" || v["result"]["basis"]["qualified"] != true {
+                return Err(());
+            }
+            let objs = v["result"]["objects"].as_array().ok_or(())?;
+            for m in objs {
+                if field(m, "status") == "closed"
+                    && field(m, "outcome") == "landed"
+                    && field(m, "repository")
+                        .as_str()
+                        .is_some_and(|mr| crate::policy::same_repository(mr, repo))
+                    && complete_id(&m["id"])
+                    && let Some(h) = field(m, "merged_commit").as_str().filter(|h| hex40(h))
+                {
+                    accepted.insert(h.to_owned());
+                }
+            }
+            match &v["result"]["continuation"] {
+                Value::Null => break,
+                Value::String(tok) if !tok.is_empty() && seen.insert(tok.clone()) => {
+                    q["continuation"] = json!(tok);
+                }
+                _ => return Err(()),
+            }
+        }
+    }
+    Ok(accepted)
+}
+/// First-parent accepted target in `(head, origin_tip]` for a non-delivered repository (R93).
+/// Walks oldest-first; returns `(target, first_unaccepted_short)`.
+fn accepted_target<'a>(
+    chain_newest_first: &'a [String],
+    accepted: &HashSet<String>,
+) -> (Option<&'a str>, Option<String>) {
+    let mut best = None;
+    for commit in chain_newest_first.iter().rev() {
+        if accepted.contains(commit.as_str()) {
+            best = Some(commit.as_str());
+        } else {
+            return (best, Some(short_id(commit).to_owned()));
+        }
+    }
+    (best, None)
+}
+/// Steps 5 to 7 of one checkout (R3, R93); `target` pins the delivered repository's checkout to the
+/// 40-hex commit this run judged instead of `refs/remotes/origin/main`; for another repository,
+/// `other` carries `(request, repo)` so only commits in `from..tip` are queried against the store
+/// and the walk stops before the first unaccepted commit.
+/// `from`, `to` and `detail` are the record's, set where the steps read them.
+fn steps(
+    s: &mut impl System,
+    path: &str,
+    target: Option<&str>,
+    other: Option<(&Value, &str)>,
+    from: &mut Option<String>,
+    to: &mut Option<String>,
+    detail: &mut Option<String>,
+) -> &'static str {
     let refspec = "+refs/heads/main:refs/remotes/origin/main";
     let fetch = ["fetch", "--quiet", "--no-tags", "origin", refspec];
     if at(s, path, &fetch, 60_000).is_none() {
@@ -4970,7 +5060,12 @@ fn steps(
     let Some(head) = from.clone() else {
         return "git_failed";
     };
-    let Some(tip) = commit_at(s, path, "refs/remotes/origin/main^{commit}") else {
+    let tip = match target {
+        Some(t) if hex40(t) => commit_at(s, path, &format!("{t}^{{commit}}")),
+        Some(_) => None,
+        None => commit_at(s, path, "refs/remotes/origin/main^{commit}"),
+    };
+    let Some(tip) = tip else {
         return "git_failed";
     };
     if head == tip {
@@ -4987,20 +5082,81 @@ fn steps(
     {
         return "diverged";
     }
+    let merge_tip = if let Some((r, repo)) = other {
+        let Some(chain) = first_parent_chain(s, path, true, &head, &tip) else {
+            return "git_failed";
+        };
+        let Ok(accepted) = landed_for_chain(s, r, repo, &chain) else {
+            return "store_unreadable";
+        };
+        let (best, rejected) = accepted_target(&chain, &accepted);
+        *detail = rejected;
+        let Some(best) = best else {
+            return "not_accepted";
+        };
+        best.to_owned()
+    } else {
+        tip
+    };
     // The read after the merge decides, whatever the merge's exit.
-    let _ = at(s, path, &["merge", "--ff-only", "--quiet", &tip], 600_000);
+    let _ = at(
+        s,
+        path,
+        &["merge", "--ff-only", "--quiet", &merge_tip],
+        600_000,
+    );
     *to = commit_at(s, path, "HEAD^{commit}");
-    if to.as_deref() == Some(tip.as_str()) {
+    if to.as_deref() == Some(merge_tip.as_str()) {
         "forwarded"
     } else {
         "git_failed"
     }
 }
-/// The record's row of one checkout.
-fn forward(s: &mut impl System, path: &str) -> Value {
-    let (mut from, mut to) = (None, None);
-    let result = steps(s, path, &mut from, &mut to);
-    json!({"path": path, "from": from, "to": to, "result": result})
+/// The record's row of one checkout (R3, R93).
+fn forward(
+    s: &mut impl System,
+    r: &Value,
+    path: &str,
+    delivered_repo: &str,
+    delivered_url: &str,
+    delivered_clone: Option<&str>,
+    delivered_tip: Option<&str>,
+) -> Value {
+    let (mut from, mut to, mut detail) = (None, None, None);
+    let result = if let Some(stop) = checkout_ready(s, path) {
+        stop
+    } else {
+        let url = at(s, path, &["config", "--get", "remote.origin.url"], 30_000)
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty());
+        let is_delivered = delivered_clone == Some(path)
+            || url
+                .as_deref()
+                .is_some_and(|u| checkout_matches_delivered(u, delivered_repo, delivered_url));
+        if is_delivered {
+            match delivered_tip.filter(|t| hex40(t)) {
+                Some(tip) => steps(s, path, Some(tip), None, &mut from, &mut to, &mut detail),
+                None => "git_failed",
+            }
+        } else if let Some(repo) = url.as_deref().and_then(repo_from_url) {
+            steps(
+                s,
+                path,
+                None,
+                Some((r, &repo)),
+                &mut from,
+                &mut to,
+                &mut detail,
+            )
+        } else {
+            "git_failed"
+        }
+    };
+    let mut row = json!({"path": path, "from": from, "to": to, "result": result});
+    if let Some(d) = detail {
+        row["detail"] = json!(d);
+    }
+    row
 }
 /// The configuration files (`specs/ap/deliver.md` R53 to R57, R71 to R74): E is the tip T of this
 /// call, F the last `etc.tip` recorded (`<state>/etc.tip`), using the repository's own clone with
@@ -5247,219 +5403,48 @@ fn pc_probe_with(
     })
 }
 
-/// Closes running `install` attempts of `/usr/local/bin/ont` whose `host` is neither `local` nor
-/// absent (R61). When `only_host` is `Some(h)`, closes only running attempts of host `h`.
-fn reconcile_dead_remote(
+/// Checks that the newest closed `installed` local attempt of `/usr/local/bin/ont` at `pin`
+/// carries a 40-hex `head` and a complete `review` (`specs/ap/deliver.md` R62).
+fn local_engine_accepted(
     s: &mut impl System,
     store_req: &Value,
-    env: &[(String, String)],
-    scratch: &Path,
-    targets: &[&RemoteTarget],
-    only_host: Option<&str>,
-) -> Step<()> {
+    pin: &str,
+) -> Result<(), &'static str> {
     let target = id("installed_artifact", ENGINE);
-    let filter = [("target", target), ("status", json!("running"))];
-    let (running, _) = search_req(s, store_req, "install", &filter)?;
-    let dead_pc: Vec<Value> = running
-        .into_iter()
-        .filter(|a| {
-            host_key(a).is_some_and(|h| h != "local" && only_host.is_none_or(|want| h == want))
-        })
-        .collect();
-    if dead_pc.is_empty() {
-        return Ok(());
-    }
-    let zeros = "0".repeat(40);
-    let mut probed: HashMap<String, Option<RemoteOnt>> = HashMap::new();
-    let mut local_ont: Option<Option<(String, String)>> = None;
-    for a in &dead_pc {
-        let Some(host) = host_key(a) else { continue };
-        let (commit, from, from_sha) = (prop(a, "commit"), prop(a, "from"), prop(a, "from_sha256"));
-        let request = format!("pc.{host}.{commit}.{}", field(a, "attempt"));
-        let mut p = json!({"install": a["id"]});
-        let matches_req = targets.iter().copied().find(|t| t.host == host);
-        if let Some(remote) = matches_req {
-            let probe = probed
-                .entry(host.to_owned())
-                .or_insert_with(|| pc_probe_with(s, env, scratch, remote));
-            let local = &*local_ont
-                .get_or_insert_with(|| ont_local_env(s, env).map(|(_, sha, ver)| (sha, ver)));
-            let at_commit = matches!(
-                (&*probe, local),
-                (
-                    Some(RemoteOnt::Present { sha256, commit: Some(rc) }),
-                    Some((lsha, lcommit)),
-                ) if *rc == commit && *lcommit == commit && sha256 == lsha
-            );
-            let at_from = match &*probe {
-                Some(RemoteOnt::Absent) => from == zeros && from_sha.is_empty(),
-                Some(RemoteOnt::Present { sha256, commit: rc }) => {
-                    if from == zeros {
-                        !from_sha.is_empty() && *sha256 == from_sha
-                    } else {
-                        rc.as_deref() == Some(from.as_str())
-                            && (from_sha.is_empty() || *sha256 == from_sha)
-                    }
-                }
-                _ => false,
-            };
-            if at_commit {
-                (p["outcome"], p["to"]) = (json!("installed"), json!(commit));
-            } else if at_from {
-                (p["outcome"], p["code"], p["to"]) =
-                    (json!("not_started"), json!("dead_call"), json!(from));
-            } else {
-                (p["outcome"], p["code"], p["to"]) =
-                    (json!("failed"), json!("dead_call"), json!("neither"));
-            }
-        } else {
-            (p["outcome"], p["code"], p["to"]) =
-                (json!("failed"), json!("dead_call"), json!("neither"));
-        }
-        if let Some(dur) = duration_since_rfc3339(s.wall(), &prop(a, "started_at")) {
-            p["duration_seconds"] = json!(dur);
-        }
-        drop_nulls(&mut p);
-        apply_req(s, store_req, "close_install", format!("{request}.close"), p)
-            .map_err(|_| No("attempt_running", json!({"install": a["id"]})))?;
-    }
-    Ok(())
-}
-
-/// Step 2 for remote (`pc`/`cloud`) install attempts (R61): closes every running `install` attempt
-/// of `/usr/local/bin/ont` whose `host` is neither `local` nor absent, so `install_running` never
-/// deadlocks local VPS delivery or a new remote push.
-fn pc_dead(s: &mut impl System, c: &mut Call) -> Step<()> {
-    let mut targets: Vec<&RemoteTarget> = Vec::new();
-    if let Some(pc) = c.pc.as_ref() {
-        targets.push(pc);
-    }
-    if let Some(stage) = c.pc_stage.as_ref() {
-        targets.push(stage);
-    }
-    if let Some(cloud) = c.cloud.as_ref() {
-        targets.push(cloud);
-    }
-    reconcile_dead_remote(s, c.r, &c.env, Path::new(&c.state), &targets, None)
-}
-
-/// Resolves the closed accepting packet review for the engine's id `pin` (R63, R69): the newest closed
-/// `installed` attempt of `/usr/local/bin/ont` on host `local` at `pin` gives its `head`, `review` and
-/// `reviews`. Without one, returns the exact blocking constraint code (`no_local_installed_attempt` or
-/// `local_attempt_missing_review`) and makes no rev-list of any clone.
-fn pc_accepted(same_commit: &[Value]) -> Result<Accepted, &'static str> {
-    let mut local_installed: Vec<&Value> = same_commit
+    let Ok((rows, _)) = search_req(
+        s,
+        store_req,
+        "install",
+        &[("target", target), ("commit", json!(pin))],
+    ) else {
+        return Err("store_unreadable");
+    };
+    let mut local_installed: Vec<&Value> = rows
         .iter()
         .filter(|a| {
-            is_local_host(a) && prop(a, "status") == "closed" && prop(a, "outcome") == "installed"
+            is_local_host(a)
+                && prop(a, "status") == "closed"
+                && prop(a, "outcome") == "installed"
+                && prop(a, "commit") == pin
         })
         .collect();
-    if local_installed.is_empty() {
-        return Err("no_local_installed_attempt");
-    }
     local_installed
         .sort_by_key(|a| std::cmp::Reverse((prop(a, "started_at"), prop(a, "closed_at"))));
-    local_installed
-        .into_iter()
-        .find_map(|a| {
-            let head = prop(a, "head");
-            let review = field(a, "review");
-            (hex40(&head) && complete_id(review)).then(|| {
-                let reviews: Vec<Value> = field(a, "reviews")
-                    .as_array()
-                    .filter(|v| !v.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| vec![review.clone()]);
-                (head, review.clone(), reviews, prop(a, "repository"))
-            })
-        })
-        .ok_or("local_attempt_missing_review")
-}
-
-/// Starts a remote `install` attempt (non-local `host`), returning its created `install` id.
-fn start_remote(
-    s: &mut impl System,
-    store_req: &Value,
-    host: Value,
-    request: String,
-    mut p: Value,
-) -> Step<Value> {
-    p["host"] = host;
-    drop_nulls(&mut p);
-    let v = apply_req(s, store_req, "start_install", request, p)?;
-    let edit = &v["result"]["edits"][0];
-    let created = edit["change"] == "initial"
-        && complete_id(&edit["id"])
-        && edit["id"]["object_type"] == "install";
-    if !created {
-        return Err(store_unreadable(Value::Null));
-    }
-    Ok(edit["id"].clone())
-}
-
-/// Returns true when the newest ended `install` attempt on a remote host left that host at `pin`,
-/// so no new engine push (Plan) is needed after waking it (`palantir/docs/apollo/core/plans-and-constraints.md:170-173`).
-fn ended_attempt_left_host_at(attempt: &Value, pin: &str) -> bool {
-    if pin.bytes().all(|b| b == b'0') {
-        return false;
-    }
-    let outcome = prop(attempt, "outcome");
-    let to = prop(attempt, "to");
-    match outcome.as_str() {
-        "installed" => {
-            if !to.is_empty() {
-                to == pin
-            } else {
-                prop(attempt, "commit") == pin
-            }
-        }
-        "failed_restored" => {
-            if !to.is_empty() {
-                to == pin
-            } else {
-                prop(attempt, "from") == pin
-            }
-        }
-        _ => false,
-    }
-}
-
-/// Returns the timer limit refusal code when automatic pushes of `pin` to remote `host` are
-/// currently suppressed over all `host` install attempts (`limits_over(&on_host, Some(pin))`,
-/// covering `suppressed`, `held_by_rollback`, `attempts_exhausted`, and `attempt_exists`), ONLY
-/// when a push would actually be needed — returning `None` when the newest ended attempt on `host`
-/// left the host at `pin` (whether `installed` at `pin` or `failed_restored` back to `pin`), so a
-/// stopped cloud VM that already holds `pin` still wakes (`specs/ap/check.md` R4, R19;
-/// `specs/ap/deliver.md` R41).
-pub(crate) fn remote_pin_suppressed(
-    s: &mut impl System,
-    store_req: &Value,
-    host: &str,
-    pin: &str,
-) -> Option<&'static str> {
-    let target = id("installed_artifact", ENGINE);
-    let Ok((all, _)) = search_req(s, store_req, "install", &[("target", target)]) else {
-        return None;
+    let Some(newest) = local_installed.first() else {
+        return Err("not_accepted");
     };
-    let mut on_host: Vec<Value> = all.into_iter().filter(|a| is_host(a, host)).collect();
-    on_host.sort_by_key(|a| std::cmp::Reverse((prop(a, "started_at"), prop(a, "closed_at"))));
-    let ended = ["installed", "failed_restored", "failed"];
-    if on_host
-        .iter()
-        .find(|a| ended.contains(&prop(a, "outcome").as_str()))
-        .is_some_and(|newest| ended_attempt_left_host_at(newest, pin))
-    {
-        return None;
-    }
-    match limits_over(&on_host, Some(pin)) {
-        Ok(()) => None,
-        Err(No(code, _)) => Some(code),
+    let head = prop(newest, "head");
+    let review = field(newest, "review");
+    if hex40(&head) && complete_id(review) {
+        Ok(())
+    } else {
+        Err("not_accepted")
     }
 }
 
-/// Shared reviewed-attempt gated remote engine push (`specs/ap/deliver.md` R62, R63, R69),
-/// used by `ap deliver` (for `pc` and `cloud`) and by `ap check` when waking `cloud` whose
-/// engine differs (`specs/ap/check.md` R19). Never starts a stopped instance.
+/// Plain remote engine copy (`specs/ap/deliver.md` R62, R63), used by `ap deliver` (for `pc`,
+/// `pc_stage`, and `cloud`) and by `ap check` when a worker's engine differs (`specs/ap/check.md`
+/// R19). Never starts a stopped instance and records no `install` object.
 pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> Value {
     let target_host = req.target;
     let unreach_code = if req.label == "cloud" {
@@ -5472,28 +5457,26 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
     } else {
         "pc_push_failed"
     };
-    let make =
-        |from: Value, to: Value, sha256: Value, install: Value, result: &str, code: Value| {
-            json!({
-                "host": target_host.host,
-                "target": target_host.bin,
-                "from": from,
-                "to": to,
-                "sha256": sha256,
-                "install": install,
-                "result": result,
-                "code": code,
-            })
-        };
+    let make = |from: Value, to: Value, sha256: Value, result: &str, code: Value| {
+        json!({
+            "host": target_host.host,
+            "target": target_host.bin,
+            "from": from,
+            "to": to,
+            "sha256": sha256,
+            "install": null,
+            "result": result,
+            "code": code,
+        })
+    };
     // Active holds targeting `req.label` (`pc` for `pc` and `pc_stage`, `cloud` for `cloud`) skip
-    // the remote SSH push before probing or starting an install, for both `ap deliver` and
-    // `ap check`'s direct `push_remote_engine` call; unreadable/missing store fails open (same
-    // convention as `check.rs` and `watch/detect.rs`).
+    // the remote SSH push before probing or copying, for both `ap deliver` and `ap check`'s direct
+    // `push_remote_engine` call; unreadable/missing store fails open (same convention as `check.rs`
+    // and `watch/detect.rs`).
     if crate::store::host_active_holds(s, req.store_req["store"].as_str(), req.label)
         .is_ok_and(|n| n > 0)
     {
         return make(
-            Value::Null,
             Value::Null,
             Value::Null,
             Value::Null,
@@ -5503,7 +5486,6 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
     }
     let Some((ont_bytes, local_sha, pin)) = ont_local_env(s, req.env) else {
         return make(
-            Value::Null,
             Value::Null,
             Value::Null,
             Value::Null,
@@ -5518,34 +5500,12 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
             Value::Null,
             Value::Null,
             Value::Null,
-            Value::Null,
             "failed",
             json!("engine_differs"),
         );
     }
-    if req.close_dead_first
-        && reconcile_dead_remote(
-            s,
-            req.store_req,
-            req.env,
-            req.scratch,
-            &[target_host],
-            Some(&target_host.host),
-        )
-        .is_err()
-    {
-        return make(
-            Value::Null,
-            Value::Null,
-            Value::Null,
-            Value::Null,
-            "store_unreadable",
-            json!("store_unreadable"),
-        );
-    }
     let Some(remote) = pc_probe_with(s, req.env, req.scratch, target_host) else {
         return make(
-            Value::Null,
             Value::Null,
             Value::Null,
             Value::Null,
@@ -5564,135 +5524,31 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
             json!(pin),
             json!(pin),
             json!(local_sha),
-            Value::Null,
             "same",
             Value::Null,
         );
     }
-    let target = id("installed_artifact", ENGINE);
-    if req.enforce_timer_limits {
-        let all = match search_req(s, req.store_req, "install", &[("target", target.clone())]) {
-            Ok((all, _)) => {
-                let mut filtered: Vec<Value> = all
-                    .into_iter()
-                    .filter(|a| is_host(a, &target_host.host))
-                    .collect();
-                filtered.sort_by_key(|a| {
-                    std::cmp::Reverse((prop(a, "started_at"), prop(a, "closed_at")))
-                });
-                filtered
-            }
-            Err(_) => {
-                return make(
-                    json!(remote_commit),
-                    json!(remote_commit),
-                    json!(remote_sha),
-                    Value::Null,
-                    "store_unreadable",
-                    json!("store_unreadable"),
-                );
-            }
-        };
-        if let Err(No(reason, _)) = limits_over(&all, Some(&pin)) {
+    match local_engine_accepted(s, req.store_req, &pin) {
+        Ok(()) => {}
+        Err("store_unreadable") => {
             return make(
                 json!(remote_commit),
                 json!(remote_commit),
                 json!(remote_sha),
-                Value::Null,
-                "suppressed",
-                json!(reason),
-            );
-        }
-    }
-    let same_commit = match search_req(
-        s,
-        req.store_req,
-        "install",
-        &[("target", target.clone()), ("commit", json!(pin))],
-    ) {
-        Ok((rows, _)) => rows,
-        Err(_) => {
-            return make(
-                json!(remote_commit),
-                json!(remote_commit),
-                json!(remote_sha),
-                Value::Null,
                 "store_unreadable",
                 json!("store_unreadable"),
             );
         }
-    };
-    let (head, review, reviews, named) = match pc_accepted(&same_commit) {
-        Ok(accepted) => accepted,
         Err(code) => {
             return make(
                 json!(remote_commit),
                 json!(remote_commit),
                 json!(remote_sha),
-                Value::Null,
-                "not_accepted",
-                json!(code),
-            );
-        }
-    };
-    let attempt = same_commit
-        .iter()
-        .filter(|a| is_host(a, &target_host.host))
-        .count()
-        + 1;
-    // The remote attempt names the repository of the local attempt whose review it carries, else
-    // the caller's default (R69).
-    let repository = if named.is_empty() {
-        req.default_repo
-    } else {
-        &named
-    };
-    let from_param = remote_commit.clone().unwrap_or_else(|| "0".repeat(40));
-    let request = format!("pc.{}.{pin}.{attempt}", target_host.host);
-    let p = json!({
-        "target": target,
-        "kind": "forward",
-        "repository": repository,
-        "commit": pin,
-        "attempt": attempt,
-        "from": from_param,
-        "from_sha256": remote_sha,
-        "by": req.by,
-        "reason": req.reason,
-        "head": head,
-        "review": review,
-        "reviews": reviews,
-    });
-    let t_start = s.now();
-    let install_id = match start_remote(
-        s,
-        req.store_req,
-        id("host", &target_host.host),
-        request.clone(),
-        p,
-    ) {
-        Ok(id) => id,
-        Err(No("store_unreadable", _)) => {
-            return make(
-                json!(remote_commit),
-                json!(remote_commit),
-                json!(remote_sha),
-                Value::Null,
-                "store_unreadable",
-                json!("store_unreadable"),
-            );
-        }
-        Err(No(code, _)) => {
-            return make(
-                json!(remote_commit),
-                json!(remote_commit),
-                json!(remote_sha),
-                Value::Null,
                 "failed",
                 json!(code),
             );
         }
-    };
+    }
     let install_cmd = format!(
         "sh -c {} ap-deliver-pc {} {} {}",
         crate::check::quote(PC_INSTALL_SCRIPT),
@@ -5701,7 +5557,6 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
         crate::check::quote(&pin),
     );
     let cwd = req.scratch.to_str().unwrap_or("/");
-    let t_build = s.now();
     let pushed = tailscale_ssh(
         s,
         &SshCall {
@@ -5719,98 +5574,34 @@ pub(crate) fn push_remote_engine(s: &mut impl System, req: &RemotePush<'_>) -> V
         let parts: Vec<&str> = line.split_whitespace().collect();
         let outcome = (*parts.get(1)?).to_owned();
         let code = (*parts.get(2)?).to_owned();
-        let backup = parts
-            .get(3)
-            .filter(|b| b.starts_with('/') && b.len() <= 400)
-            .map(|b| (*b).to_owned());
-        Some((ok, outcome, code, backup))
+        Some((ok, outcome, code))
     });
-    let build_seconds = if parsed.is_some() {
-        elapsed_secs(s.now(), t_build)
-    } else {
-        None
-    };
-    let (outcome, close_to, rec_to, close_code, backup, after_sha) = match parsed {
-        Some((true, ref o, _, backup)) if o == "installed" => (
-            "installed",
-            pin.clone(),
-            json!(pin),
-            Value::Null,
-            backup,
-            json!(local_sha),
-        ),
-        Some((_, ref o, code, backup)) if o == "failed_restored" => (
+    let (outcome, rec_to, close_code, after_sha) = match parsed {
+        Some((true, ref o, _)) if o == "installed" => {
+            ("installed", json!(pin), Value::Null, json!(local_sha))
+        }
+        Some((_, ref o, code)) if o == "failed_restored" => (
             "failed_restored",
-            from_param.clone(),
             json!(remote_commit),
             json!(code),
-            backup,
             json!(remote_sha),
         ),
-        Some((_, ref o, code, backup)) if o == "failed" => (
-            "failed",
-            "neither".to_owned(),
-            json!("neither"),
-            json!(code),
-            backup,
-            Value::Null,
-        ),
+        Some((_, ref o, code)) if o == "failed" => {
+            ("failed", json!("neither"), json!(code), Value::Null)
+        }
         _ => (
             "failed",
-            "neither".to_owned(),
             json!("neither"),
             json!(push_fail_code),
-            None,
             Value::Null,
         ),
     };
-    let mut close_p = json!({
-        "install": install_id,
-        "outcome": outcome,
-        "to": close_to,
-        "code": close_code,
-        "rollback_binary": backup,
-    });
-    if let Some(dur) = elapsed_secs(s.now(), t_start) {
-        close_p["duration_seconds"] = json!(dur);
-    }
-    if let Some(build) = build_seconds {
-        close_p["build_seconds"] = json!(build);
-    }
-    drop_nulls(&mut close_p);
-    let closed = apply_req(
-        s,
-        req.store_req,
-        "close_install",
-        format!("{request}.close"),
-        close_p,
-    )
-    .is_ok();
-    if closed {
-        make(
-            json!(remote_commit),
-            rec_to,
-            after_sha,
-            install_id,
-            outcome,
-            close_code,
-        )
-    } else {
-        make(
-            json!(remote_commit),
-            rec_to,
-            after_sha,
-            install_id,
-            "store_unreadable",
-            json!("store_unreadable"),
-        )
-    }
+    make(json!(remote_commit), rec_to, after_sha, outcome, close_code)
 }
 
 /// Pushes the local VPS `ont` binary to a remote checks account (`specs/ap/deliver.md` R62, R63).
-/// Returns the record's `pc` or `cloud` object; never changes VPS `end`, `code` or exit.
+/// Returns the record's `pc`, `pc_stage` or `cloud` object; never changes VPS `end`, `code` or exit.
 fn pc_push(s: &mut impl System, c: &mut Call, target: &RemoteTarget, label: &str) -> Value {
-    let default_repo = c.r["repository"].as_str().unwrap_or_default();
     push_remote_engine(
         s,
         &RemotePush {
@@ -5819,12 +5610,7 @@ fn pc_push(s: &mut impl System, c: &mut Call, target: &RemoteTarget, label: &str
             store_req: c.r,
             env: &c.env,
             scratch: Path::new(&c.state),
-            by: &c.by,
-            reason: &c.r["reason"],
-            default_repo,
-            enforce_timer_limits: c.r.get("by").is_none(),
             expected_pin: None,
-            close_dead_first: false,
         },
     )
 }
@@ -5922,6 +5708,7 @@ fn put(dir: &str, name: &str, bytes: &[u8], mode: u32) -> bool {
             .write(true)
             .create_new(true)
             .mode(mode)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(&tmp)?;
         f.write_all(bytes)?;
         f.set_permissions(std::fs::Permissions::from_mode(mode))?;
@@ -6135,67 +5922,122 @@ fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: boo
         Value::Null
     }
 }
-/// The scripts of the delivered commit that are installed beside `ap` (R77), by name.
-const SCRIPTS: [&str; 3] = ["ap-adhoc-run", "ap-batch-claude", "ap-batch-vertex"];
-/// Whether the file at `path` is a regular file of mode 0755, without special bits.
-fn mode_755(path: &str) -> bool {
+/// The independent runners of the delivered commit that are installed beside `ap` (R77), by name.
+const RUNNERS: [&str; 3] = ["ap-adhoc-run", "ap-batch-claude", "ap-batch-vertex"];
+const DASHBOARD_FEED_NAME: &str = "ap-dashboard-feed";
+const OBSERVATORY_PAGE_NAME: &str = "ap-observatory-page";
+const OBSERVATORY_PAGE_UNIT: &str = "ap-observatory-page.service";
+const DASHBOARD_SCHEMA_NAME: &str = "lifecycle-arch-snapshot-v1.schema.json";
+const DASHBOARD_SCHEMA_PATH: &str = "schemas/lifecycle-arch-snapshot-v1.schema.json";
+/// Whether the file at `path` is a regular file of exact mode `mode`, without special bits.
+fn file_mode(path: &str, mode: u32) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::symlink_metadata(path)
-        .is_ok_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o7777 == 0o755)
+        .is_ok_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o7777 == mode)
 }
-/// The runners `scripts/ap-adhoc-run`, `scripts/ap-batch-claude` and `scripts/ap-batch-vertex` of
-/// `to` on the host, from `base` (R77, R78): the record's `scripts`. It sets no code and changes
-/// neither the outcome nor the end. Nothing is written when the lock `AP_INSTALL_LOCK` is busy
-/// (every row `busy`).
-fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
-    let dir = c.dir.clone();
-    let path = |n: &str| format!("{dir}/{n}");
-    let lock = take(&c.install_lock);
-    let listed = match lock {
-        Some(_) => git(
-            s,
-            c,
-            &[
-                "ls-tree",
-                to,
-                "--",
-                "scripts/ap-adhoc-run",
-                "scripts/ap-batch-claude",
-                "scripts/ap-batch-vertex",
-            ],
-        ),
-        None => None,
+/// Whether the file at `path` is a regular file of mode 0755, without special bits.
+fn mode_755(path: &str) -> bool {
+    file_mode(path, 0o755)
+}
+/// Ensure `share_dir` exists as a real non-symlink directory with mode `0755` (R92(b)),
+/// returning the opened directory handle (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`) so callers
+/// chmod via `fchmod` and verify `(dev, ino)` before writing.
+fn ensure_share_dir_0755(share_dir: &str) -> Option<File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if let Err(e) = std::fs::symlink_metadata(share_dir) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return None;
+        }
+        std::fs::create_dir_all(share_dir).ok()?;
+    }
+    let dir_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            (rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC)
+                .bits() as i32,
+        )
+        .open(share_dir)
+        .ok()?;
+    if !dir_file.metadata().ok()?.file_type().is_dir() {
+        return None;
+    }
+    dir_file
+        .set_permissions(std::fs::Permissions::from_mode(0o755))
+        .ok()?;
+    Some(dir_file)
+}
+/// Whether `path` is still a real non-symlink directory with the same `(dev, ino)` as `dir_file`.
+fn same_real_dir(path: &str, dir_file: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(cur) = std::fs::symlink_metadata(path) else {
+        return false;
     };
-    // One row per name: `failed` when the clone cannot answer, `busy` without the lock.
-    let mut rows: Vec<(&str, Value, &'static str, Option<Vec<u8>>)> = vec![];
-    for name in SCRIPTS {
-        let before = file_digest(&path(name));
-        let wanted = format!("scripts/{name}");
-        let mut bytes = None;
-        let result = match (&lock, &listed) {
-            (None, _) => "busy",
-            (Some(_), None) => "failed",
-            (Some(_), Some(l)) => {
+    let Ok(opened) = dir_file.metadata() else {
+        return false;
+    };
+    cur.file_type().is_dir() && cur.dev() == opened.dev() && cur.ino() == opened.ino()
+}
+/// Resolve one script or schema entry against the clone's objects and host path (R77, R78, R92).
+struct ResolvedAsset {
+    name: &'static str,
+    before: Value,
+    result: &'static str,
+    bytes: Option<Vec<u8>>,
+    prev_bytes: Option<Vec<u8>>,
+}
+struct AssetSpec<'a> {
+    name: &'static str,
+    repo_path: &'a str,
+    git_mode: &'a str,
+    file_mode_val: u32,
+    host_path: &'a str,
+    lock_held: bool,
+    listed: Option<&'a str>,
+}
+fn resolve_asset(
+    s: &mut impl System,
+    c: &Call,
+    base: &str,
+    to: &str,
+    spec: AssetSpec<'_>,
+) -> ResolvedAsset {
+    let before = file_digest(spec.host_path);
+    let mut bytes = None;
+    let mut prev_bytes = None;
+    let result = if !spec.lock_held {
+        "busy"
+    } else {
+        match spec.listed {
+            None => "failed",
+            Some(l) => {
                 let blob = l.lines().any(|x| {
                     x.split_once('\t').is_some_and(|(meta, p)| {
-                        p == wanted && meta.split(' ').take(2).eq(["100755", "blob"])
+                        p == spec.repo_path && meta.split(' ').take(2).eq([spec.git_mode, "blob"])
                     })
                 });
                 if !blob {
                     "absent"
-                } else if let Some(w) = git_bytes(s, c, &["show", &format!("{to}:{wanted}")]) {
-                    let host = entry(&path(name));
+                } else if let Some(w) =
+                    git_bytes(s, c, &["show", &format!("{to}:{}", spec.repo_path)])
+                {
+                    let host = entry(spec.host_path);
                     let result = match host {
                         Entry::Absent => "written",
                         Entry::File(b) if b == w => {
-                            if mode_755(&path(name)) {
+                            if file_mode(spec.host_path, spec.file_mode_val) {
                                 "same"
                             } else {
+                                prev_bytes = Some(b);
                                 "written"
                             }
                         }
-                        Entry::File(b) => match had_path(s, c, base, &wanted, &b) {
-                            Some(true) => "written",
+                        Entry::File(b) => match had_path(s, c, base, spec.repo_path, &b) {
+                            Some(true) => {
+                                prev_bytes = Some(b);
+                                "written"
+                            }
                             Some(false) => "host_differs",
                             None => "failed",
                         },
@@ -6209,25 +6051,331 @@ fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
                     "failed"
                 }
             }
-        };
-        rows.push((name, before, result, bytes));
+        }
+    };
+    ResolvedAsset {
+        name: spec.name,
+        before,
+        result,
+        bytes,
+        prev_bytes,
     }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerState {
+    Present,
+    Absent,
+    Error,
+}
+fn marker_state(path: &str) -> MarkerState {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => MarkerState::Present,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => MarkerState::Absent,
+        Err(_) => MarkerState::Error,
+    }
+}
+/// The runners and confined service scripts of `to` under `AP_INSTALL_DIR` and the paired
+/// dashboard snapshot schema under `AP_SHARE_DIR`, from `base` (R77, R78, R92): the record's
+/// `scripts`. It sets no code and changes neither the outcome nor the end. Nothing is written when
+/// the lock `AP_INSTALL_LOCK` is busy (every row `busy`).
+fn scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
+    let dir = c.dir.clone();
+    let share_dir = c.share_dir.clone();
+    let path = |n: &str| format!("{dir}/{n}");
+    let schema_path = format!("{share_dir}/{DASHBOARD_SCHEMA_NAME}");
+    let lock = take(&c.install_lock);
+    let lock_held = lock.is_some();
+    let listed = if lock_held {
+        git(
+            s,
+            c,
+            &[
+                "ls-tree",
+                to,
+                "--",
+                "scripts/ap-adhoc-run",
+                "scripts/ap-batch-claude",
+                "scripts/ap-batch-vertex",
+                "scripts/ap-dashboard-feed",
+                "scripts/ap-observatory-page",
+            ],
+        )
+    } else {
+        None
+    };
+    let schema_listed = if lock_held {
+        git(s, c, &["ls-tree", to, "--", DASHBOARD_SCHEMA_PATH])
+    } else {
+        None
+    };
     let mut out = vec![];
-    for (name, before, mut result, bytes) in rows {
-        if let Some(b) = &bytes
-            && !put(&dir, name, b, 0o755)
+    for name in RUNNERS {
+        let wanted = format!("scripts/{name}");
+        let host_path = path(name);
+        let row = resolve_asset(
+            s,
+            c,
+            base,
+            to,
+            AssetSpec {
+                name,
+                repo_path: &wanted,
+                git_mode: "100755",
+                file_mode_val: 0o755,
+                host_path: &host_path,
+                lock_held,
+                listed: listed.as_deref(),
+            },
+        );
+        let mut result = row.result;
+        if let Some(b) = &row.bytes
+            && !put(&dir, row.name, b, 0o755)
         {
             result = "failed";
         }
-        let after = file_digest(&path(name));
+        let after = file_digest(&host_path);
         if result == "written"
-            && (bytes.as_deref().map(|b| json!(digest(b))) != Some(after.clone())
-                || !mode_755(&path(name)))
+            && (row.bytes.as_deref().map(|b| json!(digest(b))) != Some(after.clone())
+                || !mode_755(&host_path))
         {
             result = "failed";
         }
-        out.push(json!({"name": name, "before": before, "after": after, "result": result}));
+        out.push(json!({"name": row.name, "before": row.before, "after": after, "result": result}));
     }
+    let feed_wanted = format!("scripts/{DASHBOARD_FEED_NAME}");
+    let feed_path = path(DASHBOARD_FEED_NAME);
+    let mut feed = resolve_asset(
+        s,
+        c,
+        base,
+        to,
+        AssetSpec {
+            name: DASHBOARD_FEED_NAME,
+            repo_path: &feed_wanted,
+            git_mode: "100755",
+            file_mode_val: 0o755,
+            host_path: &feed_path,
+            lock_held,
+            listed: listed.as_deref(),
+        },
+    );
+    let page_wanted = format!("scripts/{OBSERVATORY_PAGE_NAME}");
+    let page_path = path(OBSERVATORY_PAGE_NAME);
+    let mut page = resolve_asset(
+        s,
+        c,
+        base,
+        to,
+        AssetSpec {
+            name: OBSERVATORY_PAGE_NAME,
+            repo_path: &page_wanted,
+            git_mode: "100755",
+            file_mode_val: 0o755,
+            host_path: &page_path,
+            lock_held,
+            listed: listed.as_deref(),
+        },
+    );
+    let share_dir_usable = match std::fs::symlink_metadata(&share_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(m) if m.file_type().is_dir() => true,
+        _ => false,
+    };
+    let mut schema = if share_dir_usable {
+        resolve_asset(
+            s,
+            c,
+            base,
+            to,
+            AssetSpec {
+                name: DASHBOARD_SCHEMA_NAME,
+                repo_path: DASHBOARD_SCHEMA_PATH,
+                git_mode: "100644",
+                file_mode_val: 0o644,
+                host_path: &schema_path,
+                lock_held,
+                listed: schema_listed.as_deref(),
+            },
+        )
+    } else {
+        ResolvedAsset {
+            name: DASHBOARD_SCHEMA_NAME,
+            before: Value::Null,
+            result: if lock_held { "failed" } else { "busy" },
+            bytes: None,
+            prev_bytes: None,
+        }
+    };
+
+    // Paired symmetric sync for `ap-dashboard-feed` and `lifecycle-arch-snapshot-v1.schema.json`
+    // (R92(b)).
+    if lock_held {
+        let feed_ok = matches!(feed.result, "same" | "written");
+        let schema_ok = matches!(schema.result, "same" | "written");
+        if !share_dir_usable {
+            if feed.result == "written" {
+                feed.result = "failed";
+            }
+            feed.bytes = None;
+            schema.bytes = None;
+        } else if !feed_ok || !schema_ok {
+            // Neither file is written: offending row keeps its result; peer reports `failed`.
+            if feed_ok {
+                feed.result = "failed";
+            }
+            if schema_ok {
+                schema.result = "failed";
+            }
+            feed.bytes = None;
+            schema.bytes = None;
+        } else if let Some(dir_file) = ensure_share_dir_0755(&share_dir) {
+            use std::os::fd::AsRawFd;
+            let share_fd_path = format!("/proc/self/fd/{}", dir_file.as_raw_fd());
+            let share_fd_file = format!("{share_fd_path}/{DASHBOARD_SCHEMA_NAME}");
+            let mut schema_wrote = false;
+            if schema.result == "written"
+                && let Some(sb) = &schema.bytes
+            {
+                let wrote_ok = same_real_dir(&share_dir, &dir_file)
+                    && put(&share_fd_path, DASHBOARD_SCHEMA_NAME, sb, 0o644)
+                    && same_real_dir(&share_dir, &dir_file)
+                    && file_digest(&share_fd_file) == json!(digest(sb))
+                    && file_mode(&share_fd_file, 0o644);
+                if wrote_ok {
+                    schema_wrote = true;
+                } else {
+                    schema.result = "failed";
+                    feed.result = "failed";
+                    feed.bytes = None;
+                }
+            }
+            if matches!(schema.result, "same" | "written")
+                && feed.result == "written"
+                && let Some(fb) = &feed.bytes
+            {
+                let wrote_ok = put(&dir, DASHBOARD_FEED_NAME, fb, 0o755)
+                    && file_digest(&path(DASHBOARD_FEED_NAME)) == json!(digest(fb))
+                    && mode_755(&path(DASHBOARD_FEED_NAME));
+                if !wrote_ok {
+                    feed.result = "failed";
+                    if schema_wrote {
+                        if same_real_dir(&share_dir, &dir_file) {
+                            match &schema.prev_bytes {
+                                Some(prev) => {
+                                    let _ = put(&share_fd_path, DASHBOARD_SCHEMA_NAME, prev, 0o644);
+                                }
+                                None => {
+                                    let _ = std::fs::remove_file(&share_fd_file);
+                                }
+                            }
+                        }
+                        schema.result = "failed";
+                    }
+                }
+            }
+        } else {
+            schema.result = "failed";
+            schema.bytes = None;
+            if feed.result == "written" {
+                feed.result = "failed";
+            }
+            feed.bytes = None;
+        }
+    }
+    let feed_after = file_digest(&path(DASHBOARD_FEED_NAME));
+    out.push(json!({
+        "name": feed.name,
+        "before": feed.before,
+        "after": feed_after,
+        "result": feed.result
+    }));
+
+    // `ap-observatory-page` with atomic restart-pending marker written before replace and retried
+    // whenever present (R92(c)).
+    if lock_held {
+        let marker_path = format!("{}/{OBSERVATORY_PAGE_RESTART_MARKER}", c.state);
+        let page_after = match marker_state(&marker_path) {
+            MarkerState::Error => {
+                page.result = "failed";
+                file_digest(&path(OBSERVATORY_PAGE_NAME))
+            }
+            state => {
+                let had_marker = matches!(state, MarkerState::Present);
+                let mut replaced = false;
+                let mut marker_write_failed = false;
+                if page.result == "written"
+                    && let Some(b) = &page.bytes
+                {
+                    if write(&marker_path, to.as_bytes()).is_err() {
+                        page.result = "failed";
+                        marker_write_failed = true;
+                    } else if put(&dir, OBSERVATORY_PAGE_NAME, b, 0o755) {
+                        replaced = true;
+                    } else {
+                        page.result = "failed";
+                        if !had_marker {
+                            let _ = std::fs::remove_file(&marker_path);
+                        }
+                    }
+                }
+                let page_after = file_digest(&path(OBSERVATORY_PAGE_NAME));
+                if replaced
+                    && (page.bytes.as_deref().map(|b| json!(digest(b))) != Some(page_after.clone())
+                        || !mode_755(&path(OBSERVATORY_PAGE_NAME)))
+                {
+                    page.result = "failed";
+                }
+                if (had_marker || replaced) && !marker_write_failed {
+                    let unit_path = format!("{}/{OBSERVATORY_PAGE_UNIT}", c.units);
+                    let clear_marker = match std::fs::symlink_metadata(&unit_path) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                        Ok(m) if m.file_type().is_file() => {
+                            systemctl(s, &["try-restart", OBSERVATORY_PAGE_UNIT]).is_some()
+                        }
+                        _ => false,
+                    };
+                    if clear_marker {
+                        if let Err(e) = std::fs::remove_file(&marker_path)
+                            && e.kind() != std::io::ErrorKind::NotFound
+                        {
+                            page.result = "failed";
+                        }
+                    } else {
+                        page.result = "failed";
+                    }
+                }
+                page_after
+            }
+        };
+        out.push(json!({
+            "name": page.name,
+            "before": page.before,
+            "after": page_after,
+            "result": page.result
+        }));
+    } else {
+        let page_after = file_digest(&path(OBSERVATORY_PAGE_NAME));
+        out.push(json!({
+            "name": page.name,
+            "before": page.before,
+            "after": page_after,
+            "result": page.result
+        }));
+    }
+
+    let schema_dir_ok = std::fs::symlink_metadata(&share_dir).is_ok_and(|m| m.file_type().is_dir());
+    let schema_after = if schema_dir_ok {
+        file_digest(&schema_path)
+    } else {
+        Value::Null
+    };
+    out.push(json!({
+        "name": schema.name,
+        "before": schema.before,
+        "after": schema_after,
+        "result": schema.result
+    }));
+
     c.rec["scripts"] = json!(out);
 }
 /// Installs `scripts/backup-store.sh` of `to` into `AP_LIB_DIR` (default
@@ -6552,15 +6700,24 @@ fn first_parent_chain(
         git_at(s, dir, &words)?
     };
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.last()?.split(' ').nth(1) != Some(from) {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut prev: Option<&str> = None;
+    for l in &lines {
+        let mut parts = l.split(' ');
+        let h = parts.next().filter(|h| hex40(h))?;
+        let p1 = parts.next();
+        if let Some(expected) = prev
+            && h != expected
+        {
+            return None;
+        }
+        prev = p1;
+        out.push(h.to_owned());
+    }
+    if out.first().map(String::as_str) != Some(to) || prev != Some(from) {
         return None;
     }
-    Some(
-        lines
-            .iter()
-            .filter_map(|l| l.split(' ').next().filter(|h| hex40(h)).map(str::to_owned))
-            .collect(),
-    )
+    Some(out)
 }
 /// Marks landed merges held by the installed chain or a checkout's present commit (`specs/ap/deliver.md` R76).
 /// Uses the module's existing `apply` path and never changes `end`, `outcome`, `code`, `detail`, or exit.
@@ -6771,737 +6928,7 @@ fn record() -> Value {
         "from": null, "end": "refused", "outcome": null, "code": null, "detail": null, "install": null,
         "attempt": null, "installers": [], "to": null, "rollback_binary": null, "rollback_content": null,
         "index": null, "closed": null, "units": null, "output": null, "schema": null, "roles": null,
-        "merges": null, "scripts": null, "probes": null})
-}
-
-/// Shared total budget across all pre-swap probes of one attempt (`specs/ap/deliver.md` R91).
-const PROBE_BUDGET_MS: u64 = 60_000;
-const PROBE_DEFAULT_MS: u64 = 15_000;
-const PROBE_CHECK_MS: u64 = 20_000;
-const PROBE_GIT_MS: u64 = 15_000;
-const PROBE_STATUS_WORD: &str = "first rules:";
-static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Kills the process group of a probe or scratch git process so no child (such as `ont` under
-/// `ap status`) outlives a timeout or read failure (`specs/ap/deliver.md` R90).
-fn kill_probe_group(pid: u32) {
-    let _ = std::process::Command::new("/bin/kill")
-        .env_clear()
-        .args(["-KILL", "--", &format!("-{pid}")])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-}
-
-/// Runs a pre-swap probe command in its own process group, killing the entire group on timeout,
-/// read failure, or oversized output (`specs/ap/deliver.md` R90).
-pub fn run_probe_command(
-    program: &str,
-    args: &[String],
-    input: &Value,
-    ms: u64,
-    extra_env: &[(&str, &str)],
-) -> crate::host::Answer {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
-    let start = Instant::now();
-    let failed = |cause: &str, stream: Option<&str>| {
-        let mut detail = json!({
-            "cause": cause,
-            "ms": u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-            "bound_ms": ms,
-        });
-        if let Some(stream) = stream {
-            detail["stream"] = json!(stream);
-        }
-        crate::host::fail("process_failed", program, detail)
-    };
-    let out_limit =
-        if std::path::Path::new(program).file_name() == Some(std::ffi::OsStr::new("ont")) {
-            crate::host::ANSWER_LIMIT
-        } else {
-            crate::host::LIMIT
-        };
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(args)
-        .envs(extra_env.iter().copied())
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .process_group(0);
-    let mut child = {
-        let _launching = crate::host::LAUNCH
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cmd.spawn().map_err(|_| failed("spawn", None))?
-    };
-    let pid = child.id();
-    let kill_and_wait = |child: &mut std::process::Child| {
-        kill_probe_group(pid);
-        let _ = child.kill();
-        let _ = child.wait();
-    };
-    let Some(mut stdin) = child.stdin.take() else {
-        kill_and_wait(&mut child);
-        return Err(failed("spawn", None));
-    };
-    let body = if input.is_null() {
-        vec![]
-    } else {
-        match serde_json::to_vec(input) {
-            Ok(b) => b,
-            Err(_) => {
-                kill_and_wait(&mut child);
-                return Err(failed("stdin", None));
-            }
-        }
-    };
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(stdin.write_all(&body));
-    });
-    let (out_tx, out_rx) = std::sync::mpsc::channel();
-    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        kill_and_wait(&mut child);
-        return Err(failed("spawn", None));
-    };
-    for (which, pipe, limit) in [
-        (true, Box::new(stdout) as Box<dyn Read + Send>, out_limit),
-        (
-            false,
-            Box::new(stderr) as Box<dyn Read + Send>,
-            crate::host::LIMIT,
-        ),
-    ] {
-        let tx = out_tx.clone();
-        std::thread::spawn(move || {
-            let mut bytes = vec![];
-            let result = pipe
-                .take(limit + 1)
-                .read_to_end(&mut bytes)
-                .map(|_| (which, bytes, limit));
-            let _ = tx.send(result);
-        });
-    }
-    let deadline = start + std::time::Duration::from_millis(ms);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10))
-            }
-            _ => {
-                kill_and_wait(&mut child);
-                return Err(failed("timeout", None));
-            }
-        }
-    };
-    let written = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(w) => w,
-        Err(_) => {
-            kill_probe_group(pid);
-            return Err(failed("stdin", None));
-        }
-    };
-    if written.is_err() && status.success() {
-        return Err(failed("stdin", None));
-    }
-    let mut out = vec![];
-    let mut err = vec![];
-    for _ in 0..2 {
-        let (which, bytes, limit) =
-            match out_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(Ok(item)) => item,
-                _ => {
-                    kill_probe_group(pid);
-                    return Err(failed("output_read", None));
-                }
-            };
-        if bytes.len() as u64 > limit {
-            kill_probe_group(pid);
-            return Err(failed(
-                "output_too_large",
-                Some(if which { "stdout" } else { "stderr" }),
-            ));
-        }
-        if which {
-            out = bytes;
-        } else {
-            err = bytes;
-        }
-    }
-    let exit = status.code().or_else(|| status.signal().map(|n| 128 + n));
-    Ok(crate::host::Reply {
-        success: status.success(),
-        exit,
-        bytes: if out.is_empty() { err } else { out.clone() },
-        stdout: out,
-    })
-}
-
-fn run_scratch_git(
-    repo: &str,
-    tmp: &str,
-    path_env: &std::ffi::OsStr,
-    argv: &[&str],
-    ms: u64,
-) -> Result<(), &'static str> {
-    use std::os::unix::process::CommandExt;
-    if ms == 0 {
-        return Err("budget_exhausted");
-    }
-    let mut cmd = std::process::Command::new("git");
-    cmd.args(["-C", repo])
-        .args(argv)
-        .env_clear()
-        .env("PATH", path_env)
-        .env("TMPDIR", tmp)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "probe")
-        .env("GIT_AUTHOR_EMAIL", "probe@local")
-        .env("GIT_COMMITTER_NAME", "probe")
-        .env("GIT_COMMITTER_EMAIL", "probe@local")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .process_group(0);
-    let mut child = {
-        let _launching = crate::host::LAUNCH
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cmd.spawn().map_err(|_| "scratch_failed")?
-    };
-    let pid = child.id();
-    let deadline = Instant::now() + std::time::Duration::from_millis(ms);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10))
-            }
-            _ => {
-                kill_probe_group(pid);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("scratch_git_timeout");
-            }
-        }
-    };
-    if status.success() {
-        Ok(())
-    } else {
-        Err("scratch_failed")
-    }
-}
-
-struct ProbeScratch {
-    dir: std::path::PathBuf,
-    dir_s: String,
-    repo: std::path::PathBuf,
-    checks_log: String,
-    build_lock: String,
-    tip_policy: Option<String>,
-}
-impl Drop for ProbeScratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-impl ProbeScratch {
-    fn dir_only() -> Result<Self, &'static str> {
-        use std::os::unix::fs::DirBuilderExt;
-        let n = PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir =
-            std::env::temp_dir().join(format!("ap-deliver-probes-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|_| "scratch_failed")?;
-        let dir_s = dir.to_string_lossy().into_owned();
-        let repo = dir.join("repo");
-        let checks_log = dir.join("checks.jsonl").to_string_lossy().into_owned();
-        let build_lock = dir.join("build.lock").to_string_lossy().into_owned();
-        Ok(Self {
-            dir,
-            dir_s,
-            repo,
-            checks_log,
-            build_lock,
-            tip_policy: None,
-        })
-    }
-    fn new(tip_policy_text: Option<&str>, rem_ms: u64) -> Result<Self, &'static str> {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-        if rem_ms == 0 {
-            return Err("budget_exhausted");
-        }
-        let mut scratch = Self::dir_only()?;
-        let init_repo = (|| -> Result<(), &'static str> {
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&scratch.repo)
-                .map_err(|_| "scratch_failed")?;
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(&scratch.build_lock)
-                .map_err(|_| "scratch_failed")?;
-            scratch.tip_policy = match tip_policy_text {
-                Some(text) => {
-                    let p = scratch.dir.join("tip-policy.json");
-                    let mut f = OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .mode(0o600)
-                        .open(&p)
-                        .map_err(|_| "scratch_failed")?;
-                    f.write_all(text.as_bytes()).map_err(|_| "scratch_failed")?;
-                    Some(p.to_string_lossy().into_owned())
-                }
-                None => None,
-            };
-            let repo_s = scratch.repo.to_string_lossy().into_owned();
-            let path_env = std::env::var_os("PATH").unwrap_or_default();
-            let deadline = Instant::now() + std::time::Duration::from_millis(rem_ms);
-            let step_ms = || {
-                u64::try_from(
-                    deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis(),
-                )
-                .unwrap_or(u64::MAX)
-                .min(PROBE_GIT_MS)
-            };
-            run_scratch_git(
-                &repo_s,
-                &scratch.dir_s,
-                &path_env,
-                &["init", "--quiet"],
-                step_ms(),
-            )?;
-            run_scratch_git(
-                &repo_s,
-                &scratch.dir_s,
-                &path_env,
-                &[
-                    "remote",
-                    "add",
-                    "origin",
-                    "https://github.com/owner/repo.git",
-                ],
-                step_ms(),
-            )?;
-            run_scratch_git(
-                &repo_s,
-                &scratch.dir_s,
-                &path_env,
-                &["commit", "--quiet", "--allow-empty", "-m", "probe"],
-                step_ms(),
-            )?;
-            Ok(())
-        })();
-        init_repo.map(|()| scratch)
-    }
-}
-
-struct ProbeSpec<'a> {
-    name: &'static str,
-    argv: Vec<String>,
-    input: Value,
-    want_word: Option<&'static str>,
-    want_valid: Option<bool>,
-    timeout_ms: u64,
-    is_check_here: bool,
-    installed_env: Vec<(&'a str, &'a str)>,
-    staged_env: Vec<(&'a str, &'a str)>,
-}
-
-enum ProbeOutcome {
-    Pass(Option<i32>),
-    Fail(Option<i32>, &'static str),
-    NoAnswer(Option<i32>, &'static str),
-}
-
-fn record_not_probed(c: &mut Call, why: &str) {
-    c.rec["probes"] = json!({
-        "result": "not_probed",
-        "why": why,
-        "difference": null,
-        "probes": [],
-    });
-}
-
-fn record_probe_no_answer(c: &mut Call, why: &str) {
-    c.rec["probes"] = json!({
-        "result": "no_answer",
-        "why": why,
-        "difference": null,
-        "probes": [],
-    });
-}
-
-fn probe_remaining_ms(deadline: Instant, now: Instant) -> u64 {
-    u64::try_from(deadline.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
-}
-
-fn run_one_probe(
-    s: &mut impl System,
-    real_probes: bool,
-    binary: &str,
-    spec: &ProbeSpec<'_>,
-    env: &[(&str, &str)],
-    ms: u64,
-) -> ProbeOutcome {
-    let answer = if real_probes {
-        run_probe_command(binary, &spec.argv, &spec.input, ms, env)
-    } else {
-        s.call_env(binary, &spec.argv, &spec.input, ms, env)
-    };
-    match answer {
-        Err(f) if f.detail["cause"] == "timeout" => ProbeOutcome::NoAnswer(None, "timeout"),
-        Err(_) => ProbeOutcome::NoAnswer(None, "spawn_failed"),
-        Ok(r) if spec.is_check_here && r.exit == Some(124) => {
-            ProbeOutcome::NoAnswer(Some(124), "timeout")
-        }
-        Ok(r) if !r.success || r.exit != Some(0) => ProbeOutcome::Fail(r.exit, "exit_nonzero"),
-        Ok(r) => {
-            if let Some(word) = spec.want_word
-                && !String::from_utf8_lossy(&r.stdout).contains(word)
-            {
-                return ProbeOutcome::Fail(r.exit, "missing_word");
-            }
-            if let Some(expected) = spec.want_valid {
-                let actual = serde_json::from_slice::<Value>(&r.stdout)
-                    .ok()
-                    .and_then(|v| v.get("result")?.get("valid")?.as_bool());
-                if actual != Some(expected) {
-                    return ProbeOutcome::Fail(r.exit, "unexpected_valid");
-                }
-            }
-            ProbeOutcome::Pass(r.exit)
-        }
-    }
-}
-
-/// Runs `specs` comparing `installed` and `staged` under the shared monotonic `deadline` (R90, R91).
-/// Only records; never stops or skips an install.
-fn run_probes(
-    s: &mut impl System,
-    c: &mut Call,
-    installed: &str,
-    staged: &str,
-    specs: &[ProbeSpec<'_>],
-    deadline: Instant,
-) {
-    let real_probes = c.real_probes;
-    let mut rows = Vec::with_capacity(specs.len());
-    let mut first_diff: Option<Value> = None;
-    let mut any_no_answer = false;
-    let mut any_not_compared = false;
-    for spec in specs {
-        let rem = probe_remaining_ms(deadline, s.now());
-        if rem == 0 {
-            any_no_answer = true;
-            rows.push(json!({
-                "name": spec.name,
-                "result": "no_answer",
-                "why": "budget_exhausted",
-                "installed_exit": null,
-                "staged_exit": null,
-            }));
-            continue;
-        }
-        let ms = spec.timeout_ms.min(rem);
-        let ie = match run_one_probe(s, real_probes, installed, spec, &spec.installed_env, ms) {
-            ProbeOutcome::NoAnswer(code, why) => {
-                any_no_answer = true;
-                rows.push(json!({
-                    "name": spec.name,
-                    "result": "no_answer",
-                    "why": why,
-                    "installed_exit": code,
-                    "staged_exit": null,
-                }));
-                continue;
-            }
-            ProbeOutcome::Fail(code, _) => {
-                any_not_compared = true;
-                rows.push(json!({
-                    "name": spec.name,
-                    "result": "no_difference",
-                    "why": "installed_failed",
-                    "installed_exit": code,
-                    "staged_exit": null,
-                }));
-                continue;
-            }
-            ProbeOutcome::Pass(code) => code,
-        };
-        let rem = probe_remaining_ms(deadline, s.now());
-        if rem == 0 {
-            any_no_answer = true;
-            rows.push(json!({
-                "name": spec.name,
-                "result": "no_answer",
-                "why": "budget_exhausted",
-                "installed_exit": ie,
-                "staged_exit": null,
-            }));
-            continue;
-        }
-        let ms = spec.timeout_ms.min(rem);
-        match run_one_probe(s, real_probes, staged, spec, &spec.staged_env, ms) {
-            ProbeOutcome::Pass(se) => {
-                rows.push(json!({
-                    "name": spec.name,
-                    "result": "ok",
-                    "why": null,
-                    "installed_exit": ie,
-                    "staged_exit": se,
-                }));
-            }
-            ProbeOutcome::NoAnswer(se, why) => {
-                any_no_answer = true;
-                rows.push(json!({
-                    "name": spec.name,
-                    "result": "no_answer",
-                    "why": why,
-                    "installed_exit": ie,
-                    "staged_exit": se,
-                }));
-            }
-            ProbeOutcome::Fail(se1, _) => {
-                let rem = probe_remaining_ms(deadline, s.now());
-                if rem == 0 {
-                    any_no_answer = true;
-                    rows.push(json!({
-                        "name": spec.name,
-                        "result": "no_answer",
-                        "why": "budget_exhausted",
-                        "installed_exit": ie,
-                        "staged_exit": se1,
-                    }));
-                    continue;
-                }
-                let ms = spec.timeout_ms.min(rem);
-                match run_one_probe(s, real_probes, staged, spec, &spec.staged_env, ms) {
-                    ProbeOutcome::Pass(se2) => {
-                        rows.push(json!({
-                            "name": spec.name,
-                            "result": "ok",
-                            "why": null,
-                            "installed_exit": ie,
-                            "staged_exit": se2,
-                        }));
-                    }
-                    ProbeOutcome::NoAnswer(se2, why) => {
-                        any_no_answer = true;
-                        rows.push(json!({
-                            "name": spec.name,
-                            "result": "no_answer",
-                            "why": why,
-                            "installed_exit": ie,
-                            "staged_exit": se2,
-                        }));
-                    }
-                    ProbeOutcome::Fail(se2, why2) => {
-                        if first_diff.is_none() {
-                            first_diff = Some(json!({
-                                "probe": spec.name,
-                                "installed_exit": ie,
-                                "staged_exit": se2,
-                            }));
-                        }
-                        rows.push(json!({
-                            "name": spec.name,
-                            "result": "differs",
-                            "why": why2,
-                            "installed_exit": ie,
-                            "staged_exit": se2,
-                        }));
-                    }
-                }
-            }
-        }
-    }
-    let overall = if first_diff.is_some() {
-        "differs"
-    } else if any_no_answer {
-        "no_answer"
-    } else if any_not_compared {
-        "not_compared"
-    } else {
-        "ok"
-    };
-    c.rec["probes"] = json!({
-        "result": overall,
-        "why": null,
-        "difference": first_diff,
-        "probes": rows,
-    });
-}
-
-fn probe_ap(s: &mut impl System, c: &mut Call, tip: &str) {
-    let Some((staged, _)) = c
-        .release
-        .as_ref()
-        .and_then(|r| r.file("ap").map(|(p, sh)| (p, sh.to_owned())))
-    else {
-        record_not_probed(c, "source_build");
-        return;
-    };
-    let deadline = s.now() + std::time::Duration::from_millis(PROBE_BUDGET_MS);
-    let installed = format!("{}/ap", c.dir);
-    let rem = probe_remaining_ms(deadline, s.now());
-    if rem == 0 {
-        record_probe_no_answer(c, "budget_exhausted");
-        return;
-    }
-    let policy_spec = format!("{tip}:{}", crate::policy::POLICY_SOURCE);
-    let tip_policy_text = match s.call(
-        "git",
-        &args(&["-C", &c.clone, "show", &policy_spec]),
-        &Value::Null,
-        PROBE_GIT_MS.min(rem),
-    ) {
-        Ok(r) if r.success => String::from_utf8_lossy(&r.stdout).into_owned(),
-        Err(f) if f.detail["cause"] == "timeout" => {
-            record_probe_no_answer(c, "policy_timeout");
-            return;
-        }
-        Err(_) | Ok(_) => {
-            record_probe_no_answer(c, "policy_read_failed");
-            return;
-        }
-    };
-    let rem = probe_remaining_ms(deadline, s.now());
-    let scratch = match ProbeScratch::new(Some(&tip_policy_text), rem) {
-        Ok(sc) => sc,
-        Err(why) => {
-            record_probe_no_answer(c, why);
-            return;
-        }
-    };
-    let repo = scratch.repo.to_string_lossy().into_owned();
-    let installed_base_env: Vec<(&str, &str)> = vec![
-        ("ONT_FN_READ_ONLY", "1"),
-        ("TMPDIR", scratch.dir_s.as_str()),
-        ("AP_DOOR", ""),
-        ("AP_DOOR_SERVICE", ""),
-    ];
-    let mut staged_base_env = installed_base_env.clone();
-    let mut installed_check_env = installed_base_env.clone();
-    installed_check_env.push(("AP_CHECKS_LOG", scratch.checks_log.as_str()));
-    installed_check_env.push(("HOST_CARGO_LOCK", scratch.build_lock.as_str()));
-    let mut staged_check_env = installed_check_env.clone();
-    if let Some(p) = scratch.tip_policy.as_deref() {
-        staged_base_env.push(("AP_POLICY_FILE", p));
-        staged_check_env.push(("AP_POLICY_FILE", p));
-    }
-    let specs = vec![
-        ProbeSpec {
-            name: "status",
-            argv: args(&["status", "--brief"]),
-            input: Value::Null,
-            want_word: Some(PROBE_STATUS_WORD),
-            want_valid: None,
-            timeout_ms: PROBE_DEFAULT_MS,
-            is_check_here: false,
-            installed_env: installed_base_env.clone(),
-            staged_env: staged_base_env.clone(),
-        },
-        ProbeSpec {
-            name: "deliver_check",
-            argv: args(&["deliver", "check"]),
-            input: c.r.clone(),
-            want_word: None,
-            want_valid: None,
-            timeout_ms: PROBE_DEFAULT_MS,
-            is_check_here: false,
-            installed_env: installed_base_env,
-            staged_env: staged_base_env,
-        },
-        ProbeSpec {
-            name: "check_here",
-            argv: args(&["check", &repo, "--timeout", "20", "--here", "--", "true"]),
-            input: Value::Null,
-            want_word: None,
-            want_valid: None,
-            timeout_ms: PROBE_CHECK_MS,
-            is_check_here: true,
-            installed_env: installed_check_env,
-            staged_env: staged_check_env,
-        },
-    ];
-    run_probes(s, c, &installed, &staged, &specs, deadline)
-}
-
-fn probe_ont(s: &mut impl System, c: &mut Call, install_id: &Value, from: &str) {
-    let Some((staged, _)) = c
-        .release
-        .as_ref()
-        .and_then(|r| r.file("ont").map(|(p, sh)| (p, sh.to_owned())))
-    else {
-        record_not_probed(c, "source_build");
-        return;
-    };
-    let deadline = s.now() + std::time::Duration::from_millis(PROBE_BUDGET_MS);
-    let scratch = match ProbeScratch::dir_only() {
-        Ok(sc) => sc,
-        Err(why) => {
-            record_probe_no_answer(c, why);
-            return;
-        }
-    };
-    let installed = format!("{}/ont", c.ont_dir);
-    let ro_env = vec![
-        ("ONT_FN_READ_ONLY", "1"),
-        ("TMPDIR", scratch.dir_s.as_str()),
-    ];
-    let val_env = vec![
-        ("ONT_FN_READ_ONLY", "1"),
-        ("TMPDIR", scratch.dir_s.as_str()),
-        ("ONT_AGENT", "ap-deliver"),
-        ("ONT_ROLE", "deliver"),
-    ];
-    let specs = vec![
-        ProbeSpec {
-            name: "ont_search",
-            argv: args(&["search"]),
-            input: json!({"object_type": "install", "limit": 1}),
-            want_word: None,
-            want_valid: None,
-            timeout_ms: PROBE_DEFAULT_MS,
-            is_check_here: false,
-            installed_env: ro_env.clone(),
-            staged_env: ro_env,
-        },
-        ProbeSpec {
-            name: "ont_validate",
-            argv: args(&["action", "validate", "--client", "ap-deliver"]),
-            input: json!({
-                "action_type": "close_install",
-                "parameters": {
-                    "install": install_id,
-                    "outcome": "not_started",
-                    "to": from,
-                    "code": "behaviour_differs",
-                }
-            }),
-            want_word: None,
-            want_valid: Some(true),
-            timeout_ms: PROBE_DEFAULT_MS,
-            is_check_here: false,
-            installed_env: val_env.clone(),
-            staged_env: val_env,
-        },
-    ];
-    run_probes(s, c, &installed, &staged, &specs, deadline)
+        "merges": null, "scripts": null})
 }
 fn invalid(field: &str) -> (Value, u8) {
     let mut rec = record();
@@ -8003,6 +7430,11 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
                 "ap-adhoc-run" => "ap-adhoc-run",
                 "ap-batch-claude" => "ap-batch-claude",
                 "ap-batch-vertex" => "ap-batch-vertex",
+                "ap-dashboard-feed" => "ap-dashboard-feed",
+                "ap-observatory-page" => "ap-observatory-page",
+                "lifecycle-arch-snapshot-v1.schema.json" => {
+                    "lifecycle-arch-snapshot-v1.schema.json"
+                }
                 _ => "unknown",
             };
             let res = row["result"].as_str().unwrap_or("failed");
@@ -8072,7 +7504,7 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
                     member: checkout_member_name(path),
                     member_result: mr,
                     reason_code: res.to_owned(),
-                    detail: String::new(),
+                    detail: row["detail"].as_str().unwrap_or("").to_owned(),
                 });
             }
         } else {
@@ -8121,7 +7553,6 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
                 let mr = match res {
                     "installed" | "same" => "ok",
                     "held" => "skipped",
-                    "suppressed" if scode == "attempt_exists" => "skipped",
                     "unreachable" => "expected_offline",
                     _ => "failed",
                 };
@@ -8184,10 +7615,6 @@ fn earlier_run_says_more(earlier: &Value, rec: &Value, exit: u8) -> bool {
 /// One call: the record and the exit code. The record is in `<state>/last.json` for every end but
 /// `invalid_input`, unless an earlier run of the same invocation says more (R84).
 pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
-    execute_inner(s, r, false)
-}
-
-fn execute_inner(s: &mut impl System, r: &Value, real_probes: bool) -> (Value, u8) {
     let env = s.environment();
     if let Err(field) = check(r) {
         let out = invalid(&field);
@@ -8234,12 +7661,12 @@ fn execute_inner(s: &mut impl System, r: &Value, real_probes: bool) -> (Value, u
         scripts_at: None,
         install_lock: var(&env, "AP_INSTALL_LOCK", "/run/lock/ap-install.lock"),
         lib_dir: var(&env, "AP_LIB_DIR", "/usr/local/lib/agent-platform"),
+        share_dir: var(&env, "AP_SHARE_DIR", "/usr/local/share/agent-platform"),
         build_wanted: None,
         deliver_wait_seconds: None,
         attempt_start_wall: None,
         build_seconds: None,
         release: None,
-        real_probes,
         env,
     };
     if r.get("etc").is_some() {
@@ -8346,7 +7773,7 @@ fn execute_inner(s: &mut impl System, r: &Value, real_probes: bool) -> (Value, u
     {
         c.rec["pc"] = pc_push(s, &mut c, &pc, "pc");
     }
-    // The stage account takes the same bytes, with its own attempts, limits and record (R62).
+    // The stage account takes the same bytes as a plain copy, with its own record (R62).
     if ended
         && r.get("rollback").is_none()
         && let Some(stage) = c.pc_stage.clone()
@@ -8374,10 +7801,32 @@ fn execute_inner(s: &mut impl System, r: &Value, real_probes: bool) -> (Value, u
         ont_pg_corpus(s, &mut c, &tip);
     }
     if let (true, None, Some(list)) = (ended, r.get("rollback"), r["checkouts"].as_array()) {
+        let delivered_repo = c.r["repository"].as_str().unwrap_or_default();
+        let delivered_url = c.r["url"].as_str().unwrap_or_default();
+        let delivered_tip = c.rec["tip"].as_str().filter(|t| hex40(t));
+        let policy = policy_of(s);
+        let delivered_clone = policy["repositories"].as_object().and_then(|repos| {
+            repos.iter().find_map(|(name, cfg)| {
+                crate::policy::current_name(name)
+                    .eq_ignore_ascii_case(crate::policy::current_name(delivered_repo))
+                    .then(|| cfg["clone"].as_str().map(str::to_owned))
+                    .flatten()
+            })
+        });
         let rows: Vec<Value> = list
             .iter()
             .filter_map(Value::as_str)
-            .map(|p| forward(s, p))
+            .map(|p| {
+                forward(
+                    s,
+                    c.r,
+                    p,
+                    delivered_repo,
+                    delivered_url,
+                    delivered_clone.as_deref(),
+                    delivered_tip,
+                )
+            })
             .collect();
         c.rec["checkouts"] = json!(rows);
     }
@@ -8457,10 +7906,9 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     } else if only_check {
         check_request(&serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     } else {
-        execute_inner(
+        execute(
             &mut Host,
             &serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-            true,
         )
     };
     let _ = writeln!(std::io::stdout(), "{rec}");
@@ -8558,12 +8006,12 @@ mod pg_ddl_tests {
             scripts_at: None,
             install_lock: "/tmp/ilock".into(),
             lib_dir: "/tmp/lib".into(),
+            share_dir: "/tmp/share".into(),
             build_wanted: None,
             deliver_wait_seconds: None,
             attempt_start_wall: None,
             build_seconds: None,
             release: None,
-            real_probes: false,
         }
     }
 
@@ -10025,6 +9473,142 @@ mod pg_ddl_tests {
         // Missing installed file is detected.
         std::fs::remove_file(dst.join("runtime-references/note with space.md")).unwrap();
         assert!(!tree_at(&mut host, &call, &c_without));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // spec: specs/ap/deliver.md#R92
+    #[test]
+    fn marker_state_reports_error_for_non_notfound() {
+        assert_eq!(
+            marker_state("/dev/null/observatory-page.restart-pending"),
+            MarkerState::Error
+        );
+    }
+
+    // spec: specs/ap/deliver.md#R63
+    #[test]
+    fn r63_pc_install_script_refuses_bad_digest_or_version_without_replacing_old_file() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+
+        let root =
+            std::env::temp_dir().join(format!("ap-deliver-pc-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let bin = root.join("ont");
+        let bin_str = bin.to_str().unwrap();
+        let old_commit = "0".repeat(40);
+        let new_commit = "2".repeat(40);
+        let old_bytes = format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = --version ]; then printf 'ont 0.1.0 {old_commit}\\n'; fi\n"
+        )
+        .into_bytes();
+        let new_bytes = format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = --version ]; then printf 'ont 0.1.0 {new_commit}\\n'; fi\n"
+        )
+        .into_bytes();
+        let wrong_ver_bytes = format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = --version ]; then printf 'ont 0.1.0 {}\\n'; fi\n",
+            "1".repeat(40)
+        )
+        .into_bytes();
+        let run_script = |stdin_bytes: &[u8], want_sha: &str, want_commit: &str| {
+            let mut child = Command::new("sh")
+                .args([
+                    "-c",
+                    PC_INSTALL_SCRIPT,
+                    "ap-deliver-pc",
+                    bin_str,
+                    want_sha,
+                    want_commit,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+            let out = child.wait_with_output().unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        };
+        let dir_names = || {
+            let mut names: Vec<String> = std::fs::read_dir(&root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        std::fs::write(&bin, &old_bytes).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Cut/truncated copy (wrong digest) leaves old file in place with no temp or backup.
+        let (ok, out) = run_script(&new_bytes[..12], &digest(&new_bytes), &new_commit);
+        assert!(
+            !ok && out.contains("RESULT failed_restored sha256_mismatch"),
+            "{out}"
+        );
+        assert_eq!(std::fs::read(&bin).unwrap(), old_bytes);
+        assert_eq!(dir_names(), ["ont"]);
+
+        // 2. Wrong --version leaves old file in place with no temp or backup.
+        let (ok, out) = run_script(&wrong_ver_bytes, &digest(&wrong_ver_bytes), &new_commit);
+        assert!(
+            !ok && out.contains("RESULT failed_restored version_mismatch"),
+            "{out}"
+        );
+        assert_eq!(std::fs::read(&bin).unwrap(), old_bytes);
+        assert_eq!(dir_names(), ["ont"]);
+
+        // 2b. `--version` printing the right commit while exiting non-zero leaves old file in place.
+        let crash_ver_bytes = format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = --version ]; then printf 'ont 0.1.0 {new_commit}\\n'; exit 1; fi\n"
+        )
+        .into_bytes();
+        let (ok, out) = run_script(&crash_ver_bytes, &digest(&crash_ver_bytes), &new_commit);
+        assert!(
+            !ok && out.contains("RESULT failed_restored version_mismatch"),
+            "{out}"
+        );
+        assert_eq!(std::fs::read(&bin).unwrap(), old_bytes);
+        assert_eq!(dir_names(), ["ont"]);
+
+        // 2c. Probe script also ignores `--version` output when `--version` exits non-zero.
+        let probe_bin = root.join("probe-ont");
+        std::fs::write(&probe_bin, &crash_ver_bytes).unwrap();
+        std::fs::set_permissions(&probe_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let probe_out = Command::new("sh")
+            .args([
+                "-c",
+                PC_PROBE_SCRIPT,
+                "ap-deliver-pc-probe",
+                probe_bin.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(probe_out.status.success(), "{probe_out:?}");
+        let probe_stdout = String::from_utf8_lossy(&probe_out.stdout);
+        assert!(
+            probe_stdout.ends_with("VERSION \n"),
+            "probe must clear version on non-zero exit: {probe_stdout:?}"
+        );
+        let _ = std::fs::remove_file(&probe_bin);
+
+        // 3. Matching digest and --version replaces old file atomically with no backup.
+        let (ok, out) = run_script(&new_bytes, &digest(&new_bytes), &new_commit);
+        assert!(ok && out.trim() == "RESULT installed ok", "{out}");
+        assert_eq!(std::fs::read(&bin).unwrap(), new_bytes);
+        assert_eq!(
+            std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(dir_names(), ["ont"]);
 
         let _ = std::fs::remove_dir_all(&root);
     }

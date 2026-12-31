@@ -1990,3 +1990,407 @@ fn validate_opens_read_only_and_records_refusal_when_writable() {
         .unwrap();
     assert_eq!(count, 1);
 }
+
+fn put_obj(dir: &Path, ty: &str, key: &str, fresh: u64, fields: Value) {
+    let mut obs = task_observation();
+    obs.fresh_until = fresh;
+    obs.fields = fields
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), Knowledge::Value(v.clone())))
+        .collect();
+    ont_sql::Store::open(dir)
+        .unwrap()
+        .write("work", |w| {
+            w.append(&ont_sql::Edit {
+                object_type: ty.into(),
+                key: key.into(),
+                scope: work_scope(),
+                observation: obs,
+                ingested_at: 10,
+            })
+            .map(|_| ())
+        })
+        .unwrap();
+}
+fn call_opts(dir: &Path, role: Option<&str>, body: Value) -> Result<Value, Value> {
+    let mut ctx = Context::new(dir.to_path_buf(), NOW);
+    ctx.role = role.map(str::to_string);
+    let req =
+        ont::action::ActionOptionsRequest::parse(&serde_json::to_vec(&body).unwrap()).unwrap();
+    match ont::action::action_options_sql(&ctx, &req, dir) {
+        Ok(Answer::Enveloped { result, .. }) => Ok(result),
+        Err(Failure::Refused(r)) => Err(json!({"code": r.code, "detail": r.extra.get("detail")})),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+fn assert_blocked_matches_validate(
+    ctx: &Context,
+    dir: &Path,
+    entry: &Value,
+    param: &str,
+    oid: &Value,
+) {
+    let name = entry["action_type"].as_str().unwrap();
+    let vreq = ont::action::ValidateActionRequest::parse(
+        &serde_json::to_vec(&json!({"action_type":name,"parameters":{param:oid}})).unwrap(),
+    )
+    .unwrap();
+    match ont::action::validate_action_sql(ctx, &vreq, dir) {
+        Ok(Answer::Enveloped { result: vr, .. }) => {
+            assert_eq!(vr["valid"], false, "{name}");
+            let stale = vr["preconditions"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|x| x["code"] == "rule_value_stale"));
+            if stale {
+                assert_eq!(entry["code"], "rule_value_stale");
+            } else {
+                let f = vr["criteria"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["passed"] == false)
+                    .unwrap();
+                assert_eq!(
+                    (&entry["code"], &entry["message"]),
+                    (&f["code"], &f["message"]),
+                    "{name}"
+                );
+            }
+        }
+        Err(Failure::Refused(r)) => assert_eq!(entry["code"], r.code, "{name}"),
+        other => panic!("{name}: {other:?}"),
+    }
+}
+#[test]
+fn action_options_contract_and_validate_parity() {
+    // spec: specs/ont/action-sql.md#R29
+    // spec: specs/ont/action-sql.md#R30
+    // spec: specs/ont/action-sql.md#R31
+    let schema = r#"{"format":"ontology-schema/v1","domain":"work","version":1,"namespace":{"instance":"vps://palantirkc","account":"root"},"scope_keys":[],"object_types":{"item":{"owner":"ontology","primary_key":{"from":"$action_id"},"properties":{"state":{"type":"string","required":true},"label":{"type":"string","required":true},"opt":{"type":"string","required":false}}}},"action_types":{
+        "open_clean":{"parameters":{"item":{"type":{"ref":"item"},"required":true}},"submission_criteria":[{"code":"must_open","message":"Open.","all":[{"eq":["$item.state","open"]}]}],"rules":[{"modify_object":"item","set":{"label":"x"}}]},
+        "blocked_crit":{"parameters":{"item":{"type":{"ref":"item"},"required":true}},"submission_criteria":[{"code":"first_fail","message":"First.","all":[{"eq":["$item.state","closed"]}]},{"code":"second_fail","message":"Second.","all":[{"eq":["$item.label","other"]}]}],"rules":[{"modify_object":"item","set":{"label":"x"}}]},
+        "needs_more":{"parameters":{"item":{"type":{"ref":"item"},"required":true},"reason":{"type":"string","required":true}},"submission_criteria":[{"code":"must_open","message":"Open.","all":[{"eq":["$item.state","open"]}]},{"code":"has_reason","message":"Reason.","none":[{"eq":["$reason",""]}]}],"rules":[{"modify_object":"item","set":{"label":"$reason"}}]},
+        "needs_opt_prop":{"parameters":{"item":{"type":{"ref":"item"},"required":true}},"submission_criteria":[{"code":"opt_eq","message":"Opt.","all":[{"eq":["$item.opt","v"]}]}],"rules":[{"modify_object":"item","set":{"label":"x"}}]},
+        "ambig_pair":{"parameters":{"a":{"type":{"ref":"item"},"required":true},"b":{"type":{"ref":"item"},"required":true}},"rules":[{"modify_object":"item","target":"$a","set":{"label":"x"}}]},
+        "other_role_only":{"parameters":{"item":{"type":{"ref":"item"},"required":true}},"rules":[{"modify_object":"item","set":{"label":"x"}}]},
+        "create_conflict":{"parameters":{"item":{"type":{"ref":"item"},"required":true}},"rules":[{"create_object":"item","set":{"state":"open","label":"dup"}}]}},
+        "grants":[{"principal":"agent","role":"lead","scope":{},"read":["item"],"derive":[],"actions":["open_clean","blocked_crit","needs_more","needs_opt_prop","ambig_pair","create_conflict"]},{"principal":"agent","role":"other","scope":{},"read":["item"],"derive":[],"actions":["other_role_only"]}]}"#;
+    let t = Pair::new();
+    t.install(schema.as_bytes());
+    let uid = kernel_uid();
+    t.roles(&format!(
+        "{{\"principals\":{{\"uid:{uid}\":[\"lead\",\"other\"]}}}}"
+    ));
+    put_obj(
+        &t.dir(),
+        "item",
+        "live",
+        NOW + 1000,
+        json!({"state":"open","label":"demo"}),
+    );
+    put_obj(
+        &t.dir(),
+        "item",
+        "stale",
+        NOW - 1,
+        json!({"state":"open","label":"demo"}),
+    );
+    let live = id_json("item", "live");
+    let res = call_opts(&t.dir(), Some("lead"), json!({"id": live})).unwrap();
+    assert_eq!(res["rules_checked"], false);
+    let open = res["open"].as_array().unwrap();
+    let blocked = res["blocked"].as_array().unwrap();
+    let ambig = res["ambiguous"].as_array().unwrap();
+    fn find<'a>(xs: &'a [Value], n: &str) -> &'a Value {
+        xs.iter().find(|e| e["action_type"] == n).unwrap()
+    }
+    let (oc, nm) = (find(open, "open_clean"), find(open, "needs_more"));
+    assert_eq!((&oc["missing"], &oc["undecided"]), (&json!([]), &json!([])));
+    assert_eq!(
+        (&nm["missing"], &nm["undecided"]),
+        (
+            &json!([{"name":"reason","type":"string"}]),
+            &json!(["has_reason"])
+        )
+    );
+    assert!(open.iter().any(|e| e["action_type"] == "create_conflict"));
+    assert_eq!(
+        ambig,
+        &vec![json!({"action_type":"ambig_pair","parameters":["a","b"]})]
+    );
+    assert!(
+        !open
+            .iter()
+            .chain(blocked)
+            .chain(ambig)
+            .any(|e| e["action_type"] == "other_role_only")
+    );
+    let mut ctx = Context::new(t.dir(), NOW);
+    ctx.role = Some("lead".into());
+    assert_blocked_matches_validate(&ctx, &t.dir(), find(blocked, "blocked_crit"), "item", &live);
+    assert_eq!(
+        find(blocked, "needs_opt_prop")["code"],
+        "criterion_not_evaluable"
+    );
+    assert_eq!(
+        call_opts(
+            &t.dir(),
+            Some("lead"),
+            json!({"id":id_json("item","stale"),"action_type":"open_clean"})
+        )
+        .unwrap()["blocked"][0]["code"],
+        "rule_value_stale"
+    );
+    assert_eq!(
+        call_opts(
+            &t.dir(),
+            Some("lead"),
+            json!({"id":live,"action_type":"other_role_only"})
+        )
+        .unwrap()["blocked"][0]["code"],
+        "not_granted"
+    );
+    assert_eq!(
+        call_opts(
+            &t.dir(),
+            Some("lead"),
+            json!({"id":id_json("item","absent")})
+        )
+        .unwrap_err()["code"],
+        "unavailable"
+    );
+    let cfg = ont::mcp::Config {
+        store: t.dir(),
+        now: Some(NOW),
+        client: "test".into(),
+        read_only: false,
+    };
+    let rpc_in = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ont_action_options","arguments":{"id":id_json("item","absent"),"role":"wrong-role"}}});
+    let mut out = Vec::new();
+    ont::mcp::serve_sql(
+        &cfg,
+        &t.dir(),
+        std::io::Cursor::new(format!("{rpc_in}\n").into_bytes()),
+        &mut out,
+    )
+    .unwrap();
+    let rpc: Value = serde_json::from_slice(&out).unwrap();
+    let body: Value =
+        serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        (&rpc["result"]["isError"], &body["code"], &body["detail"]),
+        (
+            &json!(true),
+            &json!("role_not_admitted"),
+            &json!("not_server_role")
+        )
+    );
+}
+#[test]
+fn action_options_truncates_at_6000_bytes_and_not_for_single_action() {
+    // spec: specs/ont/action-sql.md#R32
+    let (mut actions, mut names) = (serde_json::Map::new(), Vec::new());
+    for i in 0..45 {
+        let (name, msg) = (
+            format!("act_{i:02}_very_long_name_for_truncation"),
+            "m".repeat(120),
+        );
+        actions.insert(name.clone(), serde_json::from_str(&format!(r#"{{"parameters":{{"item":{{"type":{{"ref":"item"}},"required":true}}}},"submission_criteria":[{{"code":"c_{i:02}","message":"{msg}","all":[{{"eq":["$item.state","closed"]}}]}}],"rules":[{{"modify_object":"item","set":{{"state":"closed"}}}}]}}"#)).unwrap());
+        names.push(name);
+    }
+    let schema = json!({"format":"ontology-schema/v1","domain":"work","version":1,"namespace":{"instance":"vps://palantirkc","account":"root"},"scope_keys":[],"object_types":{"item":{"owner":"ontology","primary_key":{"from":"$action_id"},"properties":{"state":{"type":"string","required":true}}}},"action_types":actions,"grants":[{"principal":"agent","scope":{},"read":["item"],"derive":[],"actions":names}]});
+    let t = Pair::new();
+    t.install(&serde_json::to_vec(&schema).unwrap());
+    put_obj(&t.dir(), "item", "i1", NOW + 1000, json!({"state":"open"}));
+    let ctx = Context::new(t.dir(), NOW);
+    let req = ont::action::ActionOptionsRequest::parse(
+        &serde_json::to_vec(&json!({"id":id_json("item","i1")})).unwrap(),
+    )
+    .unwrap();
+    let Answer::Enveloped {
+        pins,
+        revision,
+        result,
+    } = ont::action::action_options_sql(&ctx, &req, &t.dir()).unwrap()
+    else {
+        panic!()
+    };
+    let sj: serde_json::Map<String, Value> = pins
+        .iter()
+        .map(|(d, p)| (d.clone(), json!({"version":p.version,"sha256":p.sha256})))
+        .collect();
+    let enc = json!({"status":"ok","authorization_revision":revision,"now":NOW,"schema":sj,"trust_limit":ont::TRUST_LIMIT,"result":result}).to_string();
+    assert!(
+        enc.len() <= ont::action::MAX_OPTIONS_BYTES
+            && result["truncated"] == true
+            && result["omitted"].as_u64().unwrap() > 0
+            && result["hint"].as_str().unwrap().contains("action_type"),
+        "{enc}"
+    );
+    let one = call_opts(
+        &t.dir(),
+        None,
+        json!({"id":id_json("item","i1"),"action_type":names[0]}),
+    )
+    .unwrap();
+    assert!(one.get("truncated").is_none() && one.get("omitted").is_none());
+}
+#[test]
+fn action_options_work_schema_blocked_codes_match_validate() {
+    // spec: specs/ont/action-sql.md#R30
+    // spec: specs/ont/action-sql.md#R31
+    let bytes = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ontology/work.schema.json"),
+    )
+    .unwrap();
+    let schema: Value = serde_json::from_slice(&bytes).unwrap();
+    let t = Pair::new();
+    ont_sql::Store::open(&t.dir())
+        .unwrap()
+        .install_schema(
+            &bytes,
+            &ont_sql::Install {
+                installed_at: 1,
+                ..ont_sql::Install::default()
+            },
+        )
+        .unwrap();
+    let uid = kernel_uid();
+    t.roles(&format!("{{\"principals\":{{\"uid:{uid}\":[\"lead\"]}}}}"));
+    let objs: Value = serde_json::from_str(r#"[
+        ["intent","int1",{"outcome":"demo","first_user":"lead","origin":{"object_type":"request","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"req1"},"status":"draft","amended_at":"2026-01-01T00:00:00Z"}],
+        ["finding","find1",{"kind":"note","detector":"test","summary":"demo","severity":"info","state":"open","first_seen_at":"2026-01-01T00:00:00Z","last_seen_at":"2026-01-01T00:00:00Z"}],
+        ["unit","u1",{"lane":"small","class":"plain","objective":"demo","state":"draft","added_at":"2026-01-01T00:00:00Z","amended_at":"2026-01-01T00:00:00Z","rounds":0,"writers":[]}],
+        ["offload_archive","arch1",{"archive_class":"archive-cold","state":"uploaded","word_target":"demo","updated_at":"2026-01-01T00:00:00Z"}],
+        ["principle","p01",{"order_key":"01","statement":"demo","requests":[],"status":"current","recorded_at":"2026-01-01T00:00:00Z","amended_at":"2026-01-01T00:00:00Z"}]]"#).unwrap();
+    let (mut ctx, mut checked) = (Context::new(t.dir(), NOW), 0usize);
+    ctx.role = Some("lead".into());
+    for row in objs.as_array().unwrap() {
+        let (ty, key) = (row[0].as_str().unwrap(), row[1].as_str().unwrap());
+        put_obj(&t.dir(), ty, key, NOW + 1000, row[2].clone());
+        let oid = id_json(ty, key);
+        let res = call_opts(&t.dir(), Some("lead"), json!({"id": oid})).unwrap();
+        assert_eq!(res["rules_checked"], false);
+        for entry in res["blocked"].as_array().unwrap() {
+            let name = entry["action_type"].as_str().unwrap();
+            let rp: Vec<&String> = schema["action_types"][name]["parameters"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(_, p)| p["required"] == true)
+                .map(|(k, _)| k)
+                .collect();
+            if rp.len() == 1 {
+                assert_blocked_matches_validate(&ctx, &t.dir(), entry, rp[0], &oid);
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0);
+}
+
+#[test]
+fn cross_domain_replay_sees_commit_made_while_waiting_for_write_lock() {
+    // spec: specs/ont/action-sql.md#R5
+    let t = Pair::new();
+    t.install(FIXTURE);
+    t.install(&desk_schema());
+    let dir = t.dir();
+    let work_db = dir.join("work.sqlite");
+    // Hold work's write lock so the apply on work blocks inside Store::write.
+    let holder = Connection::open_with_flags(&work_db, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let worker_dir = dir.clone();
+    let handle = std::thread::spawn(move || {
+        let args = vec![
+            "--sql-store".to_string(),
+            worker_dir.display().to_string(),
+            "--now".to_string(),
+            NOW.to_string(),
+            "action".to_string(),
+            "apply".to_string(),
+        ];
+        let body = serde_json::to_vec(&json!({
+            "action_type": "create_tag",
+            "parameters": {"label": "a"},
+            "request_id": "race-rid"
+        }))
+        .unwrap();
+        ont::run(&args, body.as_slice(), 0, 0)
+    });
+    // Let the worker pass open and block on work's write lock.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    // Commit the same request_id in desk while work's write lock is still held.
+    let desk_args = vec![
+        "--sql-store".to_string(),
+        dir.display().to_string(),
+        "--now".to_string(),
+        NOW.to_string(),
+        "action".to_string(),
+        "apply".to_string(),
+    ];
+    let desk_body = serde_json::to_vec(&json!({
+        "action_type": "write_memo",
+        "parameters": {"text": "m"},
+        "request_id": "race-rid"
+    }))
+    .unwrap();
+    let desk_out = ont::run(&desk_args, desk_body.as_slice(), 0, 0);
+    assert_eq!(desk_out.code, 0, "{} {}", desk_out.stdout, desk_out.stderr);
+    // Release work's write lock so the worker enters its transaction and checks replay.
+    holder.execute_batch("COMMIT").unwrap();
+    drop(holder);
+    let work_out = handle.join().unwrap();
+    let work_ans: Value = serde_json::from_str(work_out.stdout.trim()).unwrap();
+    assert_eq!(
+        (work_out.code, work_ans["code"].as_str()),
+        (2, Some("request_id_reused")),
+        "{work_ans}"
+    );
+}
+
+// spec: specs/ont/action-sql.md#R19
+#[test]
+fn validate_skips_busy_import_when_lock_is_held() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Pair::new();
+    t.install(include_bytes!("fixtures/action-work.json"));
+    let busy_path = t.dir().join("busy.jsonl");
+    let busy_bytes = b"{\"domain\":\"work\"}\n".to_vec();
+    std::fs::write(&busy_path, &busy_bytes).unwrap();
+    std::fs::set_permissions(&busy_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let lock_path = t.dir().join("busy.jsonl.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+
+    let start = std::time::Instant::now();
+    let args = vec![
+        "--sql-store".to_string(),
+        t.dir().display().to_string(),
+        "--now".to_string(),
+        NOW.to_string(),
+        "action".to_string(),
+        "validate".to_string(),
+    ];
+    let body = serde_json::to_vec(&json!({
+        "action_type": "create_tag",
+        "parameters": {"label": "a"}
+    }))
+    .unwrap();
+    let out = ont::run(&args, body.as_slice(), 0, 0);
+    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "validate blocked on busy.jsonl.lock for {:?}",
+        start.elapsed()
+    );
+    assert_eq!(std::fs::read(&busy_path).unwrap(), busy_bytes);
+    drop(lock_file);
+}

@@ -1,6 +1,6 @@
 ---
 name: interview
-description: "Use when an intent, a design or a plan needs the user's decisions (Intent interview, Design/Plan 인터뷰, 설계와 계획을 페이지로, 인터뷰 진행, 기준 정하기, 라운드), or when you have more than about five questions for him: the rounds, the page he answers on, and how his answer comes back into the task."
+description: "Use when an intent, a design or a plan needs the user's decisions, or you have more than about five questions for him (Intent interview, Design/Plan 인터뷰, 설계와 계획을 페이지로, 기준 정하기, 라운드)."
 ---
 
 # Interview
@@ -32,7 +32,7 @@ Write the draft first (`<task directory>/DESIGN.md` or `<task directory>/PLAN.md
 
 - **Whose question is it?** Play both ways through one real case of his. If he would do, see, wait, pay, risk and lose the same, decide it yourself and list it at the end by its effect, one line each, under `우리가 정한 것` (reading: "what we decided"). Libraries, names, schemas, tests, models and pull requests are never questions. Every question of these two stages has a `show`: what he does or sees differently.
 - **Design**: one round, a second only for what he opened, about 20 items at most. Three to five real cases that he can play, among them one that fails and one that must never happen; which datum goes where and who sees it; where two ways remain, both on the same case, side by side, with the best argument for each; what it will not do.
-- **Plan**: one round, on the page of the design when the work is small. Each step is what he can use after it, what he must do himself, what pauses meanwhile, and the way back, with the point after which there is none. He may reorder, cut, and choose the first day of use.
+- **Plan**: one round, on the page of the design. Each step is what he can use after it, what he must do himself, what pauses meanwhile, and the way back, with the point after which there is none. He may reorder, cut, and choose the first day of use.
 - An answer that changes the intent goes back to the intent. Only work that is hard to undo or new to him gets these pages.
 
 ## The page: a fixed core, a free design
@@ -53,7 +53,7 @@ The limits are few: he can see each question, its reason, its options and, but f
 
 - Record his message with its request id, write the answers file, and tell him in a few lines how you read what he changed, what follows from it, and where you disagree.
 - In the pasted text only the choices and what stands after `덧붙임:` (reading: "added") are his. The questions and options are sentences of ours; never quote them as his words, in the store or elsewhere.
-- What he wrote beside a question weighs more than the option he picked. A note is often a new order: find it, give it its own request or intent, and act on it.
+- What he wrote beside a question weighs more than the option he picked. A note is often a new order: find it, give it its own request and a criterion in the intent of its program, and act on it.
 - What he left alone is an assumption that holds until it is contradicted, not a decision of his (`ap intent`, `op` `assume`). What he never had on the screen or left open and the design rests on is asked again.
 - The settled criteria go into the store (`ap intent`), and the next step of the intent names the next round.
 - A pasted answer settles the questions on the page and nothing else. The confirmation of the intent and the acceptance of an act that cannot be undone are asked for in the pane and come as a message that the user types.

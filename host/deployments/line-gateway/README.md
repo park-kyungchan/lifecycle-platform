@@ -18,6 +18,7 @@ The base unit `/etc/systemd/system/line-gateway.service` already sets `NoNewPriv
 - **Devices and kernel interfaces (`PrivateDevices=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectKernelLogs=yes`, `ProtectControlGroups=yes`):**
   - Replaces `/dev` with a minimal private tree containing only pseudo-devices (`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`, `/dev/urandom`, `/dev/tty`, `/dev/pts`) and enforces `DevicePolicy=closed` in cgroups, preventing uid 0 from opening raw block devices such as `/dev/sda1` to read hidden filesystems directly from disk.
   - Makes `/proc/sys`, `/sys`, kernel logs, kernel modules, and `/sys/fs/cgroup` read-only or inaccessible.
+- **Process visibility (`ProtectProc=ptraceable`, `PrivateUsers=yes`):** both are needed to hide other processes' `/proc/<pid>/cmdline` (prompts from `scripts/ap-adhoc-run` and `agy` stages) from the gateway, which runs as uid 0 without capabilities. A stage of `ap run` lives in a user namespace made by uid 0 (`bwrap --unshare-user`), so uid 0 in the parent namespace still has all rights over it even without capabilities; `PrivateUsers=yes` puts the gateway in a user namespace of its own (and do **not** use `ProtectProc=invisible`, since the kernel excepts group 0). Measured on this host at 22:11Z while sandboxed `ap run` stages ran (transient units without capabilities, `NoNewPrivileges=yes`): none saw 225 processes, read 141 command lines, and 16 long `agy` ones (whole prompts); `ProtectProc=ptraceable` alone saw 42, read 41, and 12 long `agy` ones; both saw 1, read 1, and 0 long ones.
 - **Host credentials, host keys, and backups (`InaccessiblePaths=`):** makes `/etc/agent-platform`, `/etc/ssh` (SSH host private keys `ssh_host_{rsa,ecdsa,ed25519}_key`), `/etc/shadow` (`-/etc/shadow-`), `/etc/gshadow` (`-/etc/gshadow-`), `-/etc/ssl/private`, `-/etc/credstore`, `-/etc/credstore.encrypted`, `-/etc/education-platform`, `-/etc/phone-agent`, `-/etc/host-firewall.d`, `-/etc/traefik`, `-/var/backups`, and `-/opt` empty and inaccessible so uid 0 cannot read host keys or backups even without capabilities.
 - **Capabilities (`CapabilityBoundingSet=`, `AmbientCapabilities=`):** drops every Linux capability so the root UID that owns `/var/lib/line-gateway` and `/run/line-gateway` cannot bypass file permissions (`CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`), open raw sockets, or alter namespaces.
 - **Internal network addresses (`IPAddressDeny=`, `IPAddressAllow=127.0.0.53/32`):** blocks loopback (`127.0.0.0/8`, `::1/128`), link-local (`169.254.0.0/16`, `fe80::/10`), tailnet (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`), and private container bridge networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) while keeping `127.0.0.53/32` open for the local `systemd-resolved` DNS stub and leaving public LINE endpoints reachable.
@@ -53,14 +54,20 @@ ls /proc/"$pid"/root/dev/sda1 /proc/"$pid"/root/run/systemd/private /proc/"$pid"
 grep -E '^Cap(Eff|Prm|Bnd|Amb):' /proc/"$pid"/status
 # expected: all four masks are 0000000000000000
 
-systemctl show -p ActiveState,DropInPaths,ProtectHome,PrivateDevices,DevicePolicy,TemporaryFileSystem,BindReadOnlyPaths,InaccessiblePaths,CapabilityBoundingSet,IPAddressDeny,IPAddressAllow line-gateway
+cat /proc/"$pid"/uid_map
+# expected: 0 0 1
+
+systemctl show -p ActiveState,DropInPaths,ProtectHome,ProtectProc,PrivateUsers,PrivateDevices,DevicePolicy,TemporaryFileSystem,BindReadOnlyPaths,InaccessiblePaths,CapabilityBoundingSet,IPAddressDeny,IPAddressAllow line-gateway
+
+# Measure /proc visibility with a transient unit without capabilities (expect 1 process, not ~225):
+systemd-run --wait --pipe --collect -p CapabilityBoundingSet= -p NoNewPrivileges=yes -p ProtectProc=ptraceable -p PrivateUsers=yes sh -c 'procs=$(ls -d /proc/[0-9]* | wc -l); cmds=$(for f in /proc/[0-9]*/cmdline; do [ -r "$f" ] && tr "\0" " " < "$f" >/dev/null 2>&1 && echo x; done | wc -l); echo "procs=$procs cmds=$cmds"'
 ```
 
 Confirm live operation by verifying that one inbound message arrives and one picture opens.
 
 ## Undo
 
-Remove the drop-in and restart the service immediately if a message or media fetch fails:
+To undo only the latest narrowing change while keeping the rest of the drop-in, install the previous commit's `narrow.conf` over `/etc/systemd/system/line-gateway.service.d/narrow.conf`, run `systemctl daemon-reload`, and run `systemctl restart line-gateway`. To remove the entire drop-in and restart the service immediately if a message or media fetch fails:
 
 ```sh
 rm -f /etc/systemd/system/line-gateway.service.d/narrow.conf

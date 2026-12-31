@@ -10,6 +10,7 @@ shift 4
 max_slots=${AP_MAX_SLOTS:-3}
 cargo_jobs=${AP_CARGO_JOBS:-6}
 slot_wait_seconds=${AP_SLOT_WAIT_SECONDS:-180}
+min_available_mb=${AP_MIN_AVAILABLE_MB:-0}
 # Every time of the call's bound is read in whole seconds since the boot (/proc/uptime, now() below):
 # a clock no step of the wall clock moves (the PC's WSL clock steps, back and forth).
 start=
@@ -39,15 +40,17 @@ case $limit in '' | *[!0-9]*) say "bad limit"; exit 3 ;; esac
 case $max_slots in '' | *[!0-9]* | 0) say "bad max_slots"; exit 3 ;; esac
 case $cargo_jobs in '' | *[!0-9]* | 0) say "bad cargo_jobs"; exit 3 ;; esac
 case $slot_wait_seconds in '' | *[!0-9]*) say "bad slot_wait_seconds"; exit 3 ;; esac
+case $min_available_mb in '' | *[!0-9]*) say "bad min_available_mb"; exit 3 ;; esac
 max_slots=$((10#$max_slots))
 cargo_jobs=$((10#$cargo_jobs))
 slot_wait_seconds=$((10#$slot_wait_seconds))
+min_available_mb=$((10#$min_available_mb))
 [ "$max_slots" -ge 1 ] || { say "bad max_slots"; exit 3; }
 [ "$cargo_jobs" -ge 1 ] || { say "bad cargo_jobs"; exit 3; }
 case $work in /*) ;; *) say "bad work"; exit 3 ;; esac
 case $start in '' | *[!0-9]*) say "clock"; exit 3 ;; esac
 tree=$work/trees/$key repo=$work/repos/$key target=$work/targets/$key home=$work/cargo-home
-in=$work/tmp/$nonce.in tmp=$work/tmp/$nonce
+in=$work/tmp/$nonce.in tmp=
 bun_cache=$work/bun-cache/$key
 # Removes paths; a link is removed, never followed (find does not follow one, even as an argument).
 clean() { find "$@" -type d ! -perm -u=rwx -exec chmod u+rwx {} + 2>/dev/null; rm -rf -- "$@"; }
@@ -90,17 +93,17 @@ emit_trailer() {
   local lmb
   lmb=$(lowest_mb)
   printf '\0ap-check %s %s %s\n' "$nonce" "$trc" "$lmb" >&2
-  clean "$in" "$tmp"
+  clean "$in" ${tmp:+"$tmp"}
   trap - EXIT TERM HUP
 }
-trap 'unsample; clean "$in" "$tmp"' EXIT
+trap 'unsample; clean "$in" ${tmp:+"$tmp"}' EXIT
 # The bound ran out before any command (the lock wait of R9, the step of R18): the call ends with 124 and `-`.
 out_of_time() {
   [ "$emitted" -eq 0 ] || exit 0
   emitted=1
   trap '' TERM HUP
   printf '\0ap-check %s %s -\n' "$nonce" 124 >&2
-  clean "$in" "$tmp"; trap - EXIT TERM HUP
+  clean "$in" ${tmp:+"$tmp"}; trap - EXIT TERM HUP
   exit 0
 }
 queue_timeout() {
@@ -109,10 +112,11 @@ queue_timeout() {
   trap '' TERM HUP
   printf 'check: pc: pc_queue_timeout\n' >&2
   printf '\0ap-check %s queue_timeout -\n' "$nonce" >&2
-  clean "$in" "$tmp"; trap - EXIT TERM HUP
+  clean "$in" ${tmp:+"$tmp"}; trap - EXIT TERM HUP
   exit 75
 }
-mkdir -p -- "$work/trees" "$work/repos" "$work/targets" "$home" "$work/bun-cache" "$work/locks" "$work/used" "$in" "$tmp" || { say "work directory"; exit 3; }
+mkdir -p -- "$work/trees" "$work/repos" "$work/targets" "$home" "$work/bun-cache" "$work/locks" "$work/used" "$work/tmp" "$in" || { say "work directory"; exit 3; }
+tmp=$(mktemp -d "$work/tmp/run.XXXXXXXXXX") || { say "work directory"; exit 3; }
 tar -x --warning=no-timestamp -C "$in" -f - || { say "payload"; exit 3; }
 cat >/dev/null
 
@@ -121,9 +125,12 @@ cat >/dev/null
 exec 9>"$work/locks/$key" || { say "lock"; exit 3; }
 wait=$((start + limit - $(now)))
 [ "$wait" -ge 0 ] || wait=0
-if ! flock -w "$wait" 9; then
-  [ $(($(now) - start)) -ge "$limit" ] || { say "lock"; exit 3; }
-  out_of_time
+if ! flock -n 9; then
+  say "waiting for an earlier check of this worktree"
+  if ! flock -w "$wait" 9; then
+    [ $(($(now) - start)) -ge "$limit" ] || { say "lock"; exit 3; }
+    out_of_time
+  fi
 fi
 touch -- "$work/used/$key"
 
@@ -139,10 +146,15 @@ else
 fi
 qdeadline=$(($(now) + qbudget))
 # One line says what the call waits for, when no slot is free at once.
-told=
+told_slot=
+told_mem=
 waiting() {
-  [ -n "$told" ] || say "waiting up to ${qbudget}s for a free slot"
-  told=1
+  [ -n "$told_slot" ] || say "waiting up to ${qbudget}s for a free slot"
+  told_slot=1
+}
+waiting_mem() {
+  [ -n "$told_mem" ] || say "$1"
+  told_mem=1
 }
 exec 10>"$work/locks/queue.lock" || { say "queue lock"; exit 3; }
 if [ "$qbudget" -le 0 ]; then
@@ -161,12 +173,31 @@ else
     say "queue lock"; exit 3
   fi
 fi
+mem() { sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null; }
 slot_acquired=0
 while [ "$slot_acquired" -eq 0 ]; do
+  mem_wait=
   i=0
   while [ "$i" -lt "$max_slots" ]; do
     exec 11>"$work/locks/slot.$i" || { exec 10>&-; say "slot lock"; exit 3; }
     if flock -n 11; then
+      if [ "$min_available_mb" -gt 0 ]; then
+        avail=$(mem)
+        case $avail in
+          '' | *[!0-9]*)
+            say "MemAvailable could not be read; continuing without the slot memory check"
+            ;;
+          *)
+            avail_mb=$((10#$avail / 1024))
+            need_mb=$(((i + 1) * min_available_mb))
+            if [ "$avail_mb" -lt "$need_mb" ]; then
+              exec 11>&-
+              mem_wait="waiting up to ${qbudget}s for free memory (${avail_mb} MB available, ${need_mb} MB needed)"
+              break
+            fi
+            ;;
+        esac
+      fi
       slot_acquired=1
       break
     fi
@@ -185,7 +216,11 @@ while [ "$slot_acquired" -eq 0 ]; do
     exec 10>&-
     queue_timeout
   fi
-  waiting
+  if [ -n "$mem_wait" ]; then
+    waiting_mem "$mem_wait"
+  else
+    waiting
+  fi
   sleep 0.25
 done
 exec 10>&-
@@ -240,15 +275,23 @@ if [ -L "$repo" ] || [ ! -d "$repo" ] || [ ! -f "$repo/HEAD" ] || [ -L "$repo/HE
   clean "$repo"
   git -c init.defaultBranch=main -c core.hooksPath=/dev/null init -q --bare -- "$repo" || { say "git init"; exit 3; }
 fi
-clean "$repo/hooks" "$repo/info" "$repo/commondir" "$repo/gitdir" "$repo/objects/info/alternates" "$repo/objects/info/http-alternates" "$repo/index"
+clean "$repo/hooks" "$repo/info" "$repo/commondir" "$repo/gitdir" "$repo/objects/info/alternates" "$repo/objects/info/http-alternates" "$repo/index" "$repo/FETCH_HEAD"
 mkdir -p -- "$repo/info" && cp -- "$in/exclude" "$repo/info/exclude" && cp -- "$in/global-excludes" "$repo/ap-check-excludes" &&
   printf '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\texcludesFile = %s\n' "$repo/ap-check-excludes" > "$repo/config" ||
   { say "repository"; exit 3; }
 head=$(cat -- "$in/head")
 if [ -f "$in/head.bundle" ]; then
-  g fetch -q --no-tags "$in/head.bundle" "+HEAD:refs/ap-check/head" || { say "bundle"; exit 3; }
+  g fetch -q --no-tags --no-write-fetch-head "$in/head.bundle" "+HEAD:refs/ap-check/head" || { say "bundle"; exit 3; }
 fi
 g update-ref --no-deref HEAD "$head" && [ "$(g rev-parse -q --verify HEAD)" = "$head" ] || { say "head"; exit 3; }
+if [ -f "$in/base" ]; then
+  base=$(cat -- "$in/base")
+  case $base in ????????????????????????????????????????) ;; *) say "base"; exit 3 ;; esac
+  case $base in *[!0-9a-f]*) say "base"; exit 3 ;; esac
+  g update-ref refs/remotes/origin/main "$base" && [ "$(g rev-parse -q --verify "refs/remotes/origin/main^{commit}")" = "$base" ] || { say "base"; exit 3; }
+else
+  g update-ref -d --no-deref refs/remotes/origin/main 2>/dev/null
+fi
 mkdir -p -- "$tree" && find "$tree" -mindepth 1 -maxdepth 1 -print0 | while IFS= read -r -d '' old; do clean "$old"; done
 tar -x -p --warning=no-timestamp -C "$tree" -f "$in/tree.tar" || { say "files"; exit 3; }
 [ ! -e "$tree/.git" ] && [ ! -L "$tree/.git" ] && mkdir -- "$tree/.git" || { say "files"; exit 3; }
@@ -439,7 +482,6 @@ fi
 # which the command cannot write (never under $tmp, its /tmp). No Windows process runs meanwhile.
 # The sampler writes nothing to the session's streams; it is killed before the status line and at
 # this script's exit, and ends by itself at the call's deadline or once this script is gone (R10).
-mem() { sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null; }
 left=$((start + limit - $(now)))
 if [ "$left" -lt 1 ]; then
   rc=124
@@ -503,5 +545,5 @@ for top in sys.argv[1:]:
             except OSError: pass
             finally: os.close(fd)
 '
-timeout -k 2 10 nice -n 19 python3 -I -c "$uncache" "$target" "$tree" "$repo" </dev/null >/dev/null 2>&1 9>&- 11>&-
+setsid timeout -k 2 10 nice -n 19 python3 -I -c "$uncache" "$target" "$tree" "$repo" </dev/null >/dev/null 2>&1 9>&- 11>&- &
 exit 0

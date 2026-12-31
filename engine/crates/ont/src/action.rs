@@ -19,6 +19,35 @@ use std::path::Path;
 
 pub use crate::store_types::NEVER_STALE as FRESH_UNTIL_MAX;
 
+/// Maximum enveloped byte length of an `action options` answer before
+/// omitting entries and pointing to `action_type`.
+pub const MAX_OPTIONS_BYTES: usize = 6_000;
+
+/// The request of `action options` (`specs/ont/action-sql.md` R29): what can
+/// be done with one object now, and what holds back the rest.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionOptionsRequest {
+    #[serde(default)]
+    pub op: Option<String>,
+    pub id: Id,
+    #[serde(default)]
+    pub action_type: Option<String>,
+}
+impl ActionOptionsRequest {
+    pub fn parse(bytes: &[u8]) -> Result<Self, Refusal> {
+        let req: Self = crate::cli::parse_request(bytes)?;
+        if req.op.as_deref().is_some_and(|op| op != "action_options") {
+            return Err(Refusal::input(
+                "invalid_request",
+                "/op",
+                "must be action_options when non-null",
+            ));
+        }
+        Ok(req)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListActionsRequest {
@@ -2982,6 +3011,315 @@ fn list_actions_bound(
     })
 }
 
+/// Whether every `$name` inside a JSON value is `param` or `now`.
+fn value_uses_only_param(v: &Value, param: &str) -> bool {
+    match v {
+        Value::String(s) => match s.strip_prefix('$') {
+            Some(rest) => {
+                let name = rest.split_once('.').map_or(rest, |(n, _)| n);
+                name == param || name == "now"
+            }
+            None => true,
+        },
+        Value::Array(items) => items.iter().all(|x| value_uses_only_param(x, param)),
+        Value::Object(map) => map.values().all(|x| value_uses_only_param(x, param)),
+        _ => true,
+    }
+}
+
+/// Whether a criterion's conditions reference no `$name` other than `param`
+/// and `$now` (`specs/ont/action-sql.md` R30).
+fn criterion_uses_only_param(crit: &Criterion, param: &str) -> bool {
+    [&crit.all, &crit.any, &crit.none]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .all(|c| {
+            serde_json::to_value(c)
+                .ok()
+                .is_some_and(|v| value_uses_only_param(&v, param))
+        })
+}
+
+fn blocked_entry(name: &str, code: &str, message: impl Into<String>) -> Value {
+    json!({"action_type": name, "code": code, "message": message.into()})
+}
+
+fn blocked_refusal(name: &str, r: &Refusal) -> Value {
+    let message = r
+        .extra
+        .get("message")
+        .or_else(|| r.extra.get("hint"))
+        .or_else(|| r.extra.get("rule"))
+        .and_then(Value::as_str)
+        .unwrap_or(r.code);
+    blocked_entry(name, r.code, message)
+}
+
+/// `action options` on the SQL store directory `ctx.store`.
+pub fn action_options(ctx: &Context, req: &ActionOptionsRequest) -> Result<Answer, Failure> {
+    action_options_sql(ctx, req, &ctx.store)
+}
+
+/// Read-only `action options` on the SQL store core under `dir`
+/// (`specs/ont/action-sql.md` R29 to R32). Writes no row, imports no
+/// `busy.jsonl`, holds no writer lock, and refuses missing or unreadable
+/// objects exactly as `ont get` does.
+pub fn action_options_sql(
+    ctx: &Context,
+    req: &ActionOptionsRequest,
+    dir: &Path,
+) -> Result<Answer, Failure> {
+    action_options_sql_inner(ctx, req, dir)
+        .map_err(|f| crate::usage::attach_command_hint(crate::usage::Command::ActionOptions, f))
+}
+
+fn action_options_sql_inner(
+    ctx: &Context,
+    req: &ActionOptionsRequest,
+    dir: &Path,
+) -> Result<Answer, Failure> {
+    let store = crate::sql::open_read_only(dir)?;
+    let set = store.schema_set().clone();
+    let obj_schema = set.schema_of(&req.id.object_type).cloned();
+    if let Some(schema) = &obj_schema
+        && role_checked(schema)
+    {
+        if let Some(role) = ctx.role.as_deref()
+            && !valid_actor_field(role)
+        {
+            return Err(invalid_actor_field("/role").into());
+        }
+        if let Some(server) = ctx.server_role.as_ref().map(Option::as_deref)
+            && server != ctx.role.as_deref()
+        {
+            return Err(crate::principal::role_not_admitted("not_server_role").into());
+        }
+    }
+    let schema_refs: Vec<&Schema> = obj_schema.iter().collect();
+    let principal = crate::sql::read_principal(ctx, dir, &set, &schema_refs)?;
+    let opened = crate::sql::check_readable_for_options(ctx, &store, &req.id, &principal)?;
+    let Some(schema) = obj_schema else {
+        return Err(Refusal::new(ont_core::Error::Unavailable.code()).into());
+    };
+    if let Some(name) = &req.action_type
+        && !schema.action_types.contains_key(name)
+    {
+        return Err(Refusal::input(
+            "unknown_action",
+            "/action_type",
+            "an installed action type; use action list",
+        )
+        .into());
+    }
+    let identity = ctx.identity()?;
+    check_actor_bounds(ctx, &None, &None)?;
+    let roles_path = dir.join(crate::principal::ROLES_FILE);
+    let roles = RoleResolver::new(&roles_path, &identity.principal, ctx.role.as_deref())
+        .with_server_role(ctx.server_role.as_ref().map(Option::as_deref));
+    let mut source = match opened {
+        Some((domain, snap)) => crate::sql::SqlActionRead::new_with_snapshot(&store, domain, snap),
+        None => crate::sql::SqlActionRead::new(&store),
+    };
+    action_options_bound(
+        ctx,
+        req,
+        &identity,
+        &set,
+        &schema,
+        &principal,
+        &roles,
+        &mut source,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn action_options_bound(
+    ctx: &Context,
+    req: &ActionOptionsRequest,
+    identity: &EngineIdentity,
+    set: &SchemaSet,
+    schema: &Schema,
+    principal: &Principal,
+    roles: &RoleResolver<'_>,
+    source: &mut dyn ActionSource,
+) -> Result<Answer, Failure> {
+    let actor = actor_json(ctx, identity, &None, &None);
+    let id_value = serde_json::to_value(&req.id)
+        .map_err(|_| Failure::Internal(internal!("id_serialize_failed")))?;
+    let (mut open, mut blocked, mut ambiguous) = (Vec::new(), Vec::new(), Vec::new());
+    let action_names: Vec<&String> = match &req.action_type {
+        Some(name) => schema
+            .action_types
+            .get_key_value(name)
+            .map(|(k, _)| k)
+            .into_iter()
+            .collect(),
+        None => schema.action_types.keys().collect(),
+    };
+    let mut eval_one = |name: &str,
+                        at: &ActionType,
+                        action_principal: &Principal|
+     -> Result<Option<(&'static str, Value)>, Failure> {
+        let admits = |required: bool| -> Vec<&str> {
+            at.parameters
+                .iter()
+                .filter(|(_, p)| {
+                    p.required == required
+                        && matches!(&p.ty, PropertyType::Ref(r) if schema.reference_admits(&r.target, &req.id.object_type))
+                })
+                .map(|(k, _)| k.as_str())
+                .collect()
+        };
+        let admitting = admits(true);
+        if admitting.is_empty() {
+            return Ok(req.action_type.as_ref().map(|_| {
+                let opt = admits(false);
+                let msg = if opt.is_empty() {
+                    format!("Action '{name}' has no required reference parameter admitting '{}'.", req.id.object_type)
+                } else {
+                    format!(
+                        "Action '{name}' has no required reference parameter admitting '{}'; optional (not answered here): {}.",
+                        req.id.object_type,
+                        opt.join(", ")
+                    )
+                };
+                ("blocked", blocked_entry(name, "invalid_parameter", msg))
+            }));
+        }
+        if admitting.len() > 1 {
+            return Ok(Some((
+                "ambiguous",
+                json!({"action_type": name, "parameters": admitting}),
+            )));
+        }
+        let p = admitting[0];
+        let missing: Vec<Value> = at
+            .parameters
+            .iter()
+            .filter(|(k, d)| d.required && k.as_str() != p)
+            .map(|(k, d)| json!({"name": k, "type": d.ty}))
+            .collect();
+        let mut params = BTreeMap::from([(p.to_string(), id_value.clone())]);
+        if missing.is_empty() {
+            let params_value = Value::Object(Map::from_iter([(p.to_string(), id_value.clone())]));
+            check_parameters_size(&params_value)?;
+            params = validate_parameters(schema, at, &params_value)?;
+        }
+        let (judgeable, undecided_crits): (Vec<&Criterion>, Vec<&Criterion>) = at
+            .submission_criteria
+            .iter()
+            .partition(|c| criterion_uses_only_param(c, p));
+        let undecided: Vec<String> = undecided_crits.iter().map(|c| c.code.clone()).collect();
+        if !judgeable.is_empty() {
+            let mut snap_at = at.clone();
+            snap_at.submission_criteria = judgeable.iter().copied().cloned().collect();
+            snap_at.rules = Vec::new();
+            let snap = load_snapshot(
+                ctx,
+                set,
+                schema,
+                action_principal,
+                &snap_at,
+                &params,
+                &None,
+                &mut *source,
+            )?;
+            let mut calls = FunctionCalls::default();
+            let (results, _, failed) = eval_criteria(
+                action_principal,
+                set,
+                schema,
+                &snap,
+                &snap_at,
+                &params,
+                &actor,
+                ctx.now,
+                Some(FnRun {
+                    source: &mut *source,
+                    calls: &mut calls,
+                    grants: action_principal.view(),
+                }),
+            )?;
+            if results
+                .iter()
+                .any(|r| r["precondition"] == "rule_value_stale")
+            {
+                return Ok(Some((
+                    "blocked",
+                    blocked_entry(name, "rule_value_stale", "rule_value_stale"),
+                )));
+            }
+            if let Some(crit) = failed.first() {
+                return Ok(Some((
+                    "blocked",
+                    blocked_entry(name, &crit.code, &crit.message),
+                )));
+            }
+        }
+        Ok(Some((
+            "open",
+            json!({"action_type": name, "parameter": p, "missing": missing, "undecided": undecided}),
+        )))
+    };
+    for name in action_names {
+        let Some(at) = schema.action_types.get(name) else {
+            continue;
+        };
+        let action_principal = match admit_action(set, schema, name, roles) {
+            Ok(p) => p,
+            Err(Failure::Refused(r)) if matches!(r.code, "not_granted" | "action_forbidden") => {
+                if req.action_type.is_some() {
+                    blocked.push(blocked_refusal(name, &r));
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        match eval_one(name, at, &action_principal) {
+            Ok(Some(("open", v))) => open.push(v),
+            Ok(Some(("blocked", v))) => blocked.push(v),
+            Ok(Some(("ambiguous", v))) => ambiguous.push(v),
+            Ok(_) => {}
+            Err(Failure::Refused(r)) => blocked.push(blocked_refusal(name, &r)),
+            Err(e) => return Err(e),
+        }
+    }
+    let pins = pins_for(set, &schema.domain);
+    let revision = principal.revision()?;
+    let mut result = json!({
+        "id": req.id,
+        "rules_checked": false,
+        "open": open,
+        "blocked": blocked,
+        "ambiguous": ambiguous
+    });
+    if req.action_type.is_none() {
+        let mut omitted = 0usize;
+        while crate::cli::enveloped_bytes(&pins, revision, result.clone(), ctx.now)
+            > MAX_OPTIONS_BYTES
+        {
+            let popped = ["ambiguous", "blocked", "open"]
+                .into_iter()
+                .find_map(|k| result[k].as_array_mut().and_then(Vec::pop));
+            if popped.is_none() {
+                break;
+            }
+            omitted += 1;
+            result["truncated"] = json!(true);
+            result["omitted"] = json!(omitted);
+            result["hint"] = json!(
+                "Answer exceeded 6000 bytes; ask for one action with \"action_type\" in the request."
+            );
+        }
+    }
+    Ok(Answer::Enveloped {
+        pins,
+        revision,
+        result,
+    })
+}
+
 // Installed schemas remain readable even if a newer admission rule rejects
 // their key declarations. Refuse only the affected action, after authorization.
 pub(crate) fn check_create_keys(
@@ -3847,7 +4185,7 @@ fn apply_found_sql(
         None => return Err(Failure::Internal(internal!("authority_failure"))),
     };
     Ok(Answer::Enveloped {
-        pins: pins_for(&set, &schema.domain),
+        pins: pins_for(store.schema_set(), &schema.domain),
         revision,
         result: json!({"outcome":outcome,"action_id":action_id,"edits":edits,"action_type":req.action_type,"actor_trust":ctx.actor_trust()}),
     })
@@ -4121,7 +4459,7 @@ fn batch_found_sql(
         return Err(Failure::Internal(internal!("authority_failure")));
     }
     Ok(Answer::Enveloped {
-        pins: pins_for(&set, &domain),
+        pins: pins_for(store.schema_set(), &domain),
         revision,
         result: json!({
             "outcome": if replayed { "already_applied" } else { "applied" },
@@ -4935,5 +5273,255 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    fn apply_and_batch_own_domain_replay_skips_other_domain_snapshot() {
+        // spec: specs/ont/action-sql.md#R5
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ont-action-replay-order-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let desk = |version: u64, with_note: bool| {
+            let mut props = serde_json::Map::new();
+            props.insert("text".into(), json!({"type": "string", "required": true}));
+            if with_note {
+                props.insert("note".into(), json!({"type": "string", "required": false}));
+            }
+            serde_json::to_vec(&json!({
+                "format": "ontology-schema/v1",
+                "domain": "desk",
+                "version": version,
+                "namespace": {"instance": "vps://palantirkc", "account": "desk"},
+                "scope_keys": [],
+                "object_types": {
+                    "memo": {
+                        "description": "A memo.",
+                        "owner": "ontology",
+                        "primary_key": {"from": "$action_id"},
+                        "title": "text",
+                        "properties": props
+                    }
+                },
+                "action_types": {
+                    "write_memo": {
+                        "description": "Write a memo.",
+                        "parameters": {"text": {"type": "string", "required": true}},
+                        "submission_criteria": [],
+                        "rules": [{"create_object": "memo", "set": {"text": "$text"}}]
+                    }
+                },
+                "grants": [{
+                    "principal": "agent",
+                    "scope": {},
+                    "read": ["memo"],
+                    "derive": ["memo"],
+                    "actions": ["write_memo"]
+                }]
+            }))
+            .unwrap()
+        };
+        let work_bytes = include_bytes!("../tests/fixtures/action-work.json");
+        {
+            let mut s = ont_sql::Store::open(&dir).unwrap();
+            s.install_schema(
+                work_bytes,
+                &ont_sql::Install {
+                    installed_at: 1,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
+            s.install_schema(
+                &desk(1, false),
+                &ont_sql::Install {
+                    installed_at: 1,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
+        }
+        let ctx = Context::new(dir.join("no-store").join("store.sqlite"), 1000);
+        let identity = ctx.identity().unwrap();
+        let req = ApplyActionRequest {
+            op: None,
+            action_type: "create_tag".into(),
+            domain: None,
+            parameters: json!({"label": "a"}),
+            agent: None,
+            session: None,
+            expected: None,
+            request_id: Some("own-1".into()),
+        };
+        let batch_req = ApplyBatchRequest {
+            op: None,
+            domain: None,
+            request_id: "batch-1".into(),
+            agent: None,
+            session: None,
+            actions: vec![BatchItem {
+                action_type: "create_tag".into(),
+                parameters: json!({"label": "b"}),
+                expected: None,
+                request_id: "i-1".into(),
+            }],
+        };
+        apply_action_sql(&ctx, &req, &dir).unwrap();
+        apply_batch_sql(&ctx, &batch_req, &dir).unwrap();
+        // Open store pinning desk v1, then advance desk to v2 so store.snapshot("desk") is store_busy.
+        let mut stale = crate::sql::open(&dir).unwrap();
+        ont_sql::Store::open(&dir)
+            .unwrap()
+            .install_schema(
+                &desk(2, true),
+                &ont_sql::Install {
+                    installed_at: 2,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
+        let mut found = None;
+        let mut calls = FunctionCalls::default();
+        let ans = apply_found_sql(
+            &ctx, &identity, &req, &dir, &mut stale, &mut found, &mut calls,
+        )
+        .unwrap();
+        match ans {
+            Answer::Enveloped { result, .. } => assert_eq!(result["outcome"], "already_applied"),
+            other => panic!("expected already_applied, got {other:?}"),
+        }
+        let mut batch_found = BatchFound::default();
+        let bans = batch_found_sql(
+            &ctx,
+            &identity,
+            &batch_req,
+            &dir,
+            &mut stale,
+            &mut batch_found,
+        )
+        .unwrap();
+        match bans {
+            Answer::Enveloped { result, .. } => assert_eq!(result["outcome"], "already_applied"),
+            other => panic!("expected already_applied, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ont/action-sql.md#R8
+    #[test]
+    fn apply_and_batch_report_schema_version_from_tx_and_skip_store_commit_unknown_refusal() {
+        use ont_sql::{ActionLogQuery, DomainRead, Install, StoreBackend};
+        assert!(!records_refusal("store_commit_unknown"));
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("ont-action-pin-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _guard = TempDir(dir.clone());
+        let schema_bytes = |version: u64| {
+            let mut v: Value =
+                serde_json::from_slice(include_bytes!("../tests/fixtures/action-work.json"))
+                    .unwrap();
+            v["version"] = json!(version);
+            serde_json::to_vec(&v).unwrap()
+        };
+        let install = |version: u64| {
+            ont_sql::Store::open(&dir)
+                .unwrap()
+                .install_schema(
+                    &schema_bytes(version),
+                    &Install {
+                        installed_at: version,
+                        ..Install::default()
+                    },
+                )
+                .unwrap();
+        };
+        install(1);
+        let mut store = crate::backend::Store::open(&dir).unwrap();
+        assert_eq!(store.schema_set().pin("work").unwrap().version, 1);
+        // Install v2 between open and store.write.
+        install(2);
+        let ctx = Context::new(dir.clone(), 1000);
+        let identity = crate::principal::engine_identity().unwrap();
+        let req = ApplyActionRequest {
+            op: None,
+            action_type: "create_tag".into(),
+            domain: Some("work".into()),
+            parameters: json!({"label": "v2"}),
+            agent: None,
+            session: None,
+            expected: None,
+            request_id: Some("pin-apply-1".into()),
+        };
+        let mut found = None;
+        let mut calls = FunctionCalls::default();
+        let ans = apply_found_sql(
+            &ctx, &identity, &req, &dir, &mut store, &mut found, &mut calls,
+        )
+        .unwrap();
+        match ans {
+            Answer::Enveloped { pins, .. } => assert_eq!(pins["work"].version, 2),
+            other => panic!("{other:?}"),
+        }
+        let query = ActionLogQuery {
+            before_seq: None,
+            inclusive: false,
+            action_id: None,
+            object: None,
+            action_type: None,
+            outcome: None,
+            param_intent_key: None,
+        };
+        let logged = ont_sql::Store::open(&dir)
+            .unwrap()
+            .snapshot("work")
+            .unwrap()
+            .action_log_page(&query, 1)
+            .unwrap();
+        assert_eq!(logged[0].schema_version, 2);
+
+        // Install v3 between open (now cached at v2) and batch store.write.
+        install(3);
+        let breq = ApplyBatchRequest {
+            op: None,
+            domain: Some("work".into()),
+            request_id: "pin-batch-1".into(),
+            agent: None,
+            session: None,
+            actions: vec![BatchItem {
+                action_type: "create_tag".into(),
+                parameters: json!({"label": "v3"}),
+                expected: None,
+                request_id: "i-1".into(),
+            }],
+        };
+        let mut bfound = BatchFound::default();
+        let bans = batch_found_sql(&ctx, &identity, &breq, &dir, &mut store, &mut bfound).unwrap();
+        match bans {
+            Answer::Enveloped { pins, .. } => assert_eq!(pins["work"].version, 3),
+            other => panic!("{other:?}"),
+        }
+        let logged = ont_sql::Store::open(&dir)
+            .unwrap()
+            .snapshot("work")
+            .unwrap()
+            .action_log_page(&query, 1)
+            .unwrap();
+        assert_eq!(logged[0].schema_version, 3);
     }
 }

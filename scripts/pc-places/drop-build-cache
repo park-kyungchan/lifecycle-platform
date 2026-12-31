@@ -1,0 +1,68 @@
+#!/bin/bash
+# One drop of the build files' cache on the PC; one line of its effect in drops.log.
+# Runtime state lives in PC_PLACES_STATE_DIR (or PC_PLACES_DIR; default /var/lib/agent-platform/pc-places-state).
+set -u
+D="$(dirname "$(realpath "$0")")"
+STATE="${PC_PLACES_STATE_DIR:-${PC_PLACES_DIR:-/var/lib/agent-platform/pc-places-state}}"
+mkdir -p -- "$STATE" || exit $?
+DROP_LOCK="$STATE/drop.lock"
+if [ -L "$DROP_LOCK" ]; then
+  echo "pc-places: refusing symlink lock file: $DROP_LOCK" >&2
+  exit 1
+fi
+LOCK_HELD=0
+if [ -n "${PC_PLACES_DROP_LOCK_FD:-}" ] && [[ "$PC_PLACES_DROP_LOCK_FD" =~ ^[0-9]{1,5}$ ]] && [ "$PC_PLACES_DROP_LOCK_FD" -ge 3 ] && [ -f "$DROP_LOCK" ]; then
+  LOCK_STAT="$(stat -c '%d:%i' -- "$DROP_LOCK" 2>/dev/null || true)"
+  FD_STAT="$(stat -L -c '%d:%i' "/proc/self/fd/$PC_PLACES_DROP_LOCK_FD" 2>/dev/null || true)"
+  if [ -n "$LOCK_STAT" ] && [ "$LOCK_STAT" = "$FD_STAT" ]; then
+    if ! flock -n "$PC_PLACES_DROP_LOCK_FD"; then
+      echo "pc-places: drop-build-cache already running (drop.lock held)" >&2
+      exit 75
+    fi
+    LOCK_HELD=1
+  fi
+fi
+if [ "$LOCK_HELD" -eq 0 ]; then
+  exec 9<>"$DROP_LOCK" || exit $?
+  if ! flock -n 9; then
+    echo "pc-places: drop-build-cache already running (drop.lock held)" >&2
+    exit 75
+  fi
+fi
+FREE_FILE="$STATE/windows-free.txt"
+DROPS_LOG="$STATE/drops.log"
+WIN_FREE_CMD="${PC_WIN_FREE_CMD:-${PC_PLACES_READ:-$D/win-free-once}}"
+SLEEP_SECS="${PC_DROP_SLEEP:-12}"
+
+if [ -f "$FREE_FILE" ]; then
+  L="$(tail -n 1 -- "$FREE_FILE" | cut -d' ' -f2)"
+else
+  L="unknown"
+fi
+SSH_RC=0
+OUT="$(timeout 40 ssh -o BatchMode=yes -o ConnectTimeout=8 apcheck@ap-checks nice python3 -I - < "$D/drop-build-cache.py" 2>&1)" || SSH_RC=$?
+o="$(printf '%s\n' "$OUT" | tail -n 1)"
+if [ "$SSH_RC" -ne 0 ]; then
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) ERROR ssh exit $SSH_RC: $o; Windows $L -> unknown MB" >> "$DROPS_LOG"
+  echo "pc-places: drop-build-cache ssh failed (exit $SSH_RC): $o" >&2
+  exit "$SSH_RC"
+fi
+if [ "$SLEEP_SECS" != "0" ]; then
+  sleep "$SLEEP_SECS"
+fi
+READ_RC=0
+if [ -f "$WIN_FREE_CMD" ]; then
+  PC_PLACES_STATE_DIR="$STATE" bash -- "$WIN_FREE_CMD" || READ_RC=$?
+  if [ "$READ_RC" -ne 0 ]; then
+    echo "pc-places: win-free command failed (exit $READ_RC): $WIN_FREE_CMD" >&2
+  fi
+else
+  echo "pc-places: win-free command absent ($WIN_FREE_CMD); skipping post-drop reading" >&2
+fi
+if [ "$READ_RC" -eq 0 ] && [ -f "$FREE_FILE" ]; then
+  AFTER="$(tail -n 1 -- "$FREE_FILE" | cut -d' ' -f2)"
+else
+  AFTER="unknown"
+fi
+echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $o; Windows $L -> $AFTER MB" >> "$DROPS_LOG"
+exit "$READ_RC"

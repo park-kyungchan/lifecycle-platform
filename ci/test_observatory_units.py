@@ -1,4 +1,4 @@
-"""Tests of deploy/ap-observatory-record.{service,timer} and repository lists (specs/ap/observatory.md R22)."""
+"""Tests of deploy/ap-observatory-record.{service,timer} and repository lists (specs/ap/observatory.md R22, R29)."""
 from __future__ import annotations
 
 import json
@@ -12,7 +12,9 @@ EXPECTED_EXEC_START = (
     "ExecStart=/usr/bin/python3 -I -B "
     "/root/workspace/platforms/lifecycle-platform/scripts/ap-observatory-record "
     "run --state /var/lib/agent-platform/observatory "
-    "--out /var/lib/agent-platform/observatory/record.json"
+    "--out /var/lib/agent-platform/observatory/record.json "
+    "--timer-rest 3300 "
+    "--explanations /opt/observatory/current/sources.json"
 )
 EXPECTED_CONFINEMENT = (
     "NoNewPrivileges=yes",
@@ -36,6 +38,7 @@ def _lines(path: Path) -> list[str]:
 
 class ObservatoryUnitsTest(unittest.TestCase):
     # spec: specs/ap/observatory.md#R22
+    # spec: specs/ap/observatory.md#R29
     def test_service_unit_matches_contract_and_pc_memory_confinement(self) -> None:
         svc = _lines(DEPLOY / "ap-observatory-record.service")
         pc_svc = _lines(DEPLOY / "ap-pc-memory.service")
@@ -44,6 +47,7 @@ class ObservatoryUnitsTest(unittest.TestCase):
         self.assertIn("[Service]", svc)
         self.assertIn("Type=oneshot", svc)
         self.assertIn(EXPECTED_EXEC_START, svc)
+        self.assertNotIn("--levels", "\n".join(svc))
         self.assertIn("Slice=agents.slice", svc)
         self.assertIn("Nice=19", svc)
         self.assertIn("IOSchedulingClass=idle", svc)
@@ -85,6 +89,7 @@ class ObservatoryUnitsTest(unittest.TestCase):
         self.assertIn("WantedBy=timers.target", tmr)
 
     # spec: specs/ap/observatory.md#R22
+    # spec: specs/ap/observatory.md#R29
     def test_repository_lists_name_observatory_units_and_files(self) -> None:
         roles_md = (REPO_ROOT / "specs" / "ap" / "roles.md").read_text(encoding="utf-8")
         self.assertIn("`ap-observatory-record` `verifier`", roles_md)
@@ -103,6 +108,7 @@ class ObservatoryUnitsTest(unittest.TestCase):
 
         obs_md = (REPO_ROOT / "specs" / "ap" / "observatory.md").read_text(encoding="utf-8")
         self.assertIn("minute 4", obs_md)
+        self.assertIn("--timer-rest 3300", obs_md)
         self.assertIn("ap watch", obs_md)
         self.assertIn("specs/ap/watch.md", obs_md)
 
@@ -111,6 +117,9 @@ class ObservatoryUnitsTest(unittest.TestCase):
         self.assertIn("`ap-observatory-record.timer`", readme)
         self.assertIn("`ap-observatory-record` `verifier`", readme)
         self.assertIn("OnCalendar=*-*-* *:04/5:00 UTC", readme)
+        self.assertIn("--timer-rest 3300", readme)
+        self.assertIn("--explanations /opt/observatory/current/sources.json", readme)
+        self.assertNotIn("--levels /var/lib/agent-platform/watch/ci-levels.json", readme)
         self.assertIn("Undo: `systemctl disable --now ap-observatory-record.timer`", readme)
 
         cpu_readme = (REPO_ROOT / "host" / "deployments" / "cpu-ceiling" / "README.md").read_text(encoding="utf-8")

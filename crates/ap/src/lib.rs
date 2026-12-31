@@ -2,6 +2,8 @@
 
 pub mod host;
 
+pub mod calls;
+
 pub mod review;
 
 pub mod run;
@@ -31,6 +33,8 @@ pub mod status;
 pub mod explain;
 
 pub mod policy;
+
+pub mod programs;
 
 pub mod watch;
 

@@ -43,6 +43,18 @@
       "secret_scanning": "enabled",
       "secret_scanning_push_protection": "enabled",
       "actions_secrets": []
+    },
+    {
+      "repository": "park-kyungchan/studio",
+      "actions": {
+        "enabled": true,
+        "allowed_actions": "selected",
+        "sha_pinning_required": true,
+        "selected_actions": {"github_owned_allowed": true, "verified_allowed": false, "patterns_allowed": []}
+      },
+      "secret_scanning": "enabled",
+      "secret_scanning_push_protection": "enabled",
+      "actions_secrets": []
     }
   ],
   "visibility": {
@@ -51,7 +63,7 @@
     "park-kyungchan/bible-commentary-station": "public",
     "park-kyungchan/academy-platform": "private",
     "park-kyungchan/phone-harness-workspace": "private",
-    "park-kyungchan/studio": "private",
-    "park-kyungchan/kcpalantir-dashboard": "private"
+    "park-kyungchan/studio": "public",
+    "park-kyungchan/kcpalantir-dashboard": "public"
   }
 }

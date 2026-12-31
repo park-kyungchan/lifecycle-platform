@@ -626,6 +626,24 @@ class TestClaudeBatchRunner(unittest.TestCase):
         self.assertEqual(clean_out["finish_reasons"], {"end_turn": 1})
         self.assertEqual(clean_out["cut"], 0)
 
+    def test_claude_collect_ignores_results_url_host(self) -> None:
+        import http.server, threading
+        cl, tgt_hits, srv_hits = load_claude(), [], []
+        row = json.dumps({"custom_id": "a", "result": {"type": "succeeded", "message": {"model": "claude-haiku-5-5", "usage": {"input_tokens": 10, "output_tokens": 5}}}}).encode() + b"\n"
+        def serve(fn):
+            s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), type("H", (http.server.BaseHTTPRequestHandler,), {"log_message": lambda *a: None, "do_GET": fn}))
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+            self.addCleanup(lambda: (s.shutdown(), s.server_close()))
+            return s
+        tgt = serve(lambda r: (tgt_hits.append(r.path), r.send_response(200), r.end_headers(), r.wfile.write(b"{}")))
+        batch = json.dumps({"processing_status": "ended", "results_url": f"http://127.0.0.1:{tgt.server_port}/steal"}).encode()
+        srv = serve(lambda r: (srv_hits.append(r.path), r.send_response(200), r.end_headers(), r.wfile.write(row if r.path.endswith("/results") else batch)))
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(cl, "API_BASE", f"http://127.0.0.1:{srv.server_port}/v1"):
+            buf, args = io.StringIO(), cl.build_parser().parse_args(["collect", "--batch-id", "msgbatch_r", "--out", str(self.base / "r.jsonl")])
+            with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                args.func(args)
+        self.assertEqual((int(ctx.exception.code), tgt_hits, srv_hits, json.loads(buf.getvalue())["counts"]["succeeded"]), (0, [], ["/v1/messages/batches/msgbatch_r", "/v1/messages/batches/msgbatch_r/results"], 1))
+
 
 class TestClaudeGrantPreflight(unittest.TestCase):
     NOW = "2026-12-08T12:00:00Z"
@@ -872,7 +890,7 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         mod = load_claude()
         seen: list[list[dict]] = []
 
-        def ok_post(method, url, key, body=None, timeout=60):
+        def ok_post(method, url, key, body=None, timeout=60, phase=None):
             self.assertEqual(method, "POST")
             seen.append(self.ledger_rows())
             return 200, json.dumps({"id": "msgbatch_t1", "processing_status": "in_progress"}).encode("utf-8")
@@ -903,18 +921,37 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         self.assertAlmostEqual(spend["month_total_usd"], round(self.estimate, 4), places=4)
         self.assertAlmostEqual(mod.unsettled_usd_since(rows, mod.parse_utc_time(self.READ)), rsv["reserved_usd"])
 
-        # A refused POST (SystemExit) and an error each release their reservation and re-raise.
-        def refused_post(method, url, key, body=None, timeout=60):
+        # A 4xx POST and a key-read refusal release their reservation; 5xx and errors keep it.
+        def refused_post(method, url, key, body=None, timeout=60, phase=None):
             seen.append(self.ledger_rows())
-            mod.fail("api_http_error", "HTTP 500", exit_code=3)
+            return 400, b"bad"
 
         with mock.patch.object(mod, "api_request", side_effect=refused_post):
             code, out = self.run_in_process(mod, dry_run=False)
         self.assertEqual((code, out["code"]), (3, "api_http_error"))
         self.assertEqual(len(seen[-1]), 3)
-        with mock.patch.object(mod, "api_request", side_effect=RuntimeError("boom")):
-            with self.assertRaises(RuntimeError):
-                self.run_in_process(mod, dry_run=False)
+        with mock.patch.object(mod, "api_request", return_value=(500, b"boom")):
+            code, out = self.run_in_process(mod, dry_run=False)
+        self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
+        self.assertIn("resolve", out["detail"])
+        import http.server
+        import threading
+
+        class DropAfterReadHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.close_connection = True
+
+        drop_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DropAfterReadHandler)
+        threading.Thread(target=drop_srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{drop_srv.server_port}/v1"):
+                code, out = self.run_in_process(mod, dry_run=False)
+        finally:
+            drop_srv.shutdown()
+            drop_srv.server_close()
+        self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
         # A key read refusal after the reservation releases it too; nothing is posted.
         os.chmod(self.key_file, 0o644)
         post = mock.Mock()
@@ -924,15 +961,20 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         post.assert_not_called()
 
         rows = self.ledger_rows()
-        self.assertEqual(len(rows), 2 + 3 * 2)
-        for rsv_row, release in zip(rows[2::2], rows[3::2]):
+        self.assertEqual(len(rows), 2 + 4 * 2 - 2)
+        for rsv_row in (rows[2], rows[4], rows[5], rows[6]):
             self.assertNotIn("batch_id", rsv_row)
+        for rsv_row, release in ((rows[2], rows[3]), (rows[6], rows[7])):
             self.assertEqual(set(release), {"reservation_id", "released_at"})
             self.assertEqual(release["reservation_id"], rsv_row["reservation_id"])
-        self.assertEqual(len({r["reservation_id"] for r in rows}), 4)
-        # Released reservations count nowhere; the stops and the grant see only the posted batch.
-        self.assertEqual(mod.summarize_spend(rows, "2026-12", "2026-12-08"), spend)
-        self.assertAlmostEqual(mod.unsettled_usd_since(rows, mod.parse_utc_time(self.READ)), rsv["reserved_usd"])
+        released_rids = {r["reservation_id"] for r in rows if r.get("released_at")}
+        self.assertEqual(released_rids, {rows[2]["reservation_id"], rows[6]["reservation_id"]})
+        self.assertEqual(len({r["reservation_id"] for r in rows}), 5)
+        # Posted batch + 2 kept ambiguous reservations count; released 400 and key-read count nowhere.
+        kept = mod.summarize_spend(rows, "2026-12", "2026-12-08")
+        self.assertAlmostEqual(kept["month_total_usd"], round(3 * self.estimate, 4), places=4)
+        self.assertAlmostEqual(kept["day_total_usd"], round(3 * self.estimate, 4), places=4)
+        self.assertAlmostEqual(mod.unsettled_usd_since(rows, mod.parse_utc_time(self.READ)), 3 * rsv["reserved_usd"])
 
     # spec: specs/ap/batch-runners.md#R12
     def test_refusal_posts_nothing(self) -> None:
@@ -1038,6 +1080,330 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         self.assertEqual((code, out.get("code")), (2, "budget_floor"), out)
         self.assertEqual((key_reads, posts), ([], []))
         self.assertEqual([r["reservation_id"] for r in self.ledger_rows()], ["rsv-other"])
+
+    # spec: specs/ap/batch-runners.md#R12
+    def test_lost_answer_keeps_reservation_concurrent_cap_and_old_ledger(self) -> None:
+        import http.server
+        import threading
+
+        mod = load_claude()
+        mode: dict = {"kind": "drop", "created": []}
+        self.set_row(self.row(left="60.00"))
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_GET(self):
+                if mode.get("get_status") is not None:
+                    self.send_response(mode["get_status"]); self.end_headers()
+                    self.wfile.write(mode.get("get_body", b"{}"))
+                    return
+                path = self.path.split("?", 1)[0]
+                if path.startswith("/v1/messages/batches/"):
+                    want = path.rsplit("/", 1)[-1]
+                    hit = next((b for b in mode["created"] if b["id"] == want), None)
+                    self.send_response(200 if hit else 404); self.end_headers()
+                    self.wfile.write(json.dumps(hit or {"error": "not_found"}).encode("utf-8"))
+                    return
+                self.send_response(200); self.end_headers()
+                self.wfile.write(json.dumps({"data": mode["created"]}).encode("utf-8"))
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                k = mode["kind"]
+                if k == "drop":
+                    mode["created"].append({"id": "msgbatch_lost", "created_at": self.headers.get("X-Fake-At", "2026-12-08T12:00:01Z")})
+                    self.connection.close()
+                    return
+                status, body = (k, b'{"error":"e"}') if k in (400, 500) else (
+                    (200, b"not-json") if k == "badjson" else (200, json.dumps({"id": f"msgbatch_{len(mode['created']) + 1}"}).encode("utf-8"))
+                )
+                if k == "ok": mode["created"].append({"id": f"msgbatch_{len(mode['created']) + 1}"})
+                self.send_response(status); self.end_headers(); self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{srv.server_port}/v1"):
+                for kind, want_code, kept in (
+                    ("drop", "batch_submit_unknown", True), (500, "batch_submit_unknown", True),
+                    ("badjson", "batch_submit_unknown", True), (400, "api_http_error", False),
+                ):
+                    mode["kind"] = kind
+                    code, out = self.run_in_process(mod, dry_run=False)
+                    self.assertEqual((code, out["code"]), (3, want_code), kind)
+                    if kept:
+                        self.assertIn("list", out["detail"])
+                        self.assertIn("resolve --reservation-id", out["detail"])
+                        self.assertIn("--batch-id", out["detail"])
+                        self.assertNotIn("--release", out["detail"])
+                rows = self.ledger_rows()
+                spend = mod.summarize_spend(rows, "2026-12", "2026-12-08")
+                self.assertAlmostEqual(spend["month_reserved_usd"], round(3 * self.estimate, 4), places=4)
+                self.assertAlmostEqual(spend["day_total_usd"], round(3 * self.estimate, 4), places=4)
+
+                # list + resolve --batch-id attach (with prior collect) and refuse owned/older batches.
+                def call(fn, ns, now=None):
+                    buf = io.StringIO()
+                    env = self.env() if now is None else {**self.env(), "AP_BATCH_NOW": now}
+                    with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                        fn(ns)
+                    return ctx.exception.code, json.loads(buf.getvalue())
+
+                _, open_rsv = mod.reconcile_ledger(rows)
+                r_drop, r_500, r_bad = sorted(open_rsv, key=lambda k: [r.get("reservation_id") for r in rows].index(k))
+                listed = call(mod.cmd_list, argparse.Namespace(limit=10))
+                self.assertEqual(listed[0], 0)
+                self.assertEqual(listed[1]["batches"], [{"id": "msgbatch_lost", "created_at": "2026-12-08T12:00:01Z"}])
+                self.assertEqual(
+                    [r["reservation_id"] for r in listed[1]["open_reservations"]],
+                    sorted([r_drop, r_500, r_bad]),
+                )
+                for item in listed[1]["open_reservations"]:
+                    self.assertEqual(set(item), {"reservation_id", "started_at", "reserved_usd"})
+                self.assertIn("resolve --reservation-id", listed[1]["hint"])
+                self.assertIn("--batch-id", listed[1]["hint"])
+                self.assertNotIn("--release", listed[1]["hint"])
+                # --release is an unknown option.
+                rel_proc = subprocess.run(
+                    [sys.executable, "-I", "-B", str(CLAUDE_BIN), "resolve", "--reservation-id", r_drop, "--batch-id", "msgbatch_lost", "--release"],
+                    capture_output=True, text=True, env=self.env(), check=False,
+                )
+                self.assertEqual(rel_proc.returncode, 2)
+                self.assertIn("unrecognized arguments: --release", rel_proc.stderr)
+                # resolve --batch-id refuses an unknown batch id before modifying the ledger.
+                self.assertEqual(
+                    call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="msgbatch_missing"))[1]["code"],
+                    "batch_not_found",
+                )
+                # Finding sequence: answer lost -> collect (no reservation_id/started_at) -> resolve --batch-id.
+                mod.append_ledger(self.ledger, {"batch_id": "msgbatch_lost", "settled_usd": 0.0001, "settled_at": self.NOW})
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="msgbatch_lost"))[1]["action"], "attached")
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_drop, batch_id="x"))[1]["code"], "reservation_not_open")
+                # Refuses a batch owned by another reservation or carrying its own started_at.
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="msgbatch_lost"))[1]["code"], "batch_has_owner")
+                mod.append_ledger(self.ledger, {"batch_id": "msgbatch_started", "job": "drift", "started_at": "2026-12-08T12:00:00Z", "reserved_usd": 1.0})
+                mode["created"].extend([
+                    {"id": "msgbatch_started", "created_at": "2026-12-08T12:00:00Z"},
+                    {"id": "msgbatch_old", "created_at": "2026-12-08T11:54:59Z"},
+                    {"id": "msgbatch_nocreated"},
+                    {"id": "msgbatch_badcreated", "created_at": "not-a-time"},
+                ])
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id="msgbatch_started"))[1]["code"], "batch_has_owner")
+                for bad_id in ("msgbatch_old", "msgbatch_nocreated", "msgbatch_badcreated"):
+                    self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=r_500, batch_id=bad_id))[1]["code"], "batch_older", bad_id)
+                after = mod.summarize_spend(self.ledger_rows(), "2026-12", "2026-12-08")
+                self.assertAlmostEqual(after["month_settled_usd"], 0.0001, places=4)
+                self.assertAlmostEqual(after["month_reserved_usd"], round(2 * self.estimate + 1.0, 4), places=4)
+                self.assertAlmostEqual(after["day_total_usd"], round(0.0001 + 2 * self.estimate + 1.0, 4), places=4)
+                self.assertAlmostEqual(after["by_job_usd"]["evals"], round(0.0001 + 2 * self.estimate, 4), places=4)
+                # Isolated finding sequence: answer lost -> collect -> resolve --batch-id counts settled once in month, day, job.
+                self.ledger.unlink()
+                mode["kind"], mode["created"] = "drop", []
+                code, out = self.run_in_process(mod, dry_run=False)
+                self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
+                lost_rid = self.ledger_rows()[0]["reservation_id"]
+                mod.append_ledger(self.ledger, {"batch_id": "msgbatch_lost", "settled_usd": 0.0001, "settled_at": self.NOW})
+                self.assertEqual(call(mod.cmd_resolve, argparse.Namespace(reservation_id=lost_rid, batch_id="msgbatch_lost"))[1]["action"], "attached")
+                iso = mod.summarize_spend(self.ledger_rows(), "2026-12", "2026-12-08")
+                self.assertEqual(
+                    (iso["month_settled_usd"], iso["month_reserved_usd"], iso["month_total_usd"], iso["day_total_usd"], iso["by_job_usd"]),
+                    (0.0001, 0.0, 0.0001, 0.0001, {"evals": 0.0001}),
+                )
+
+                # Two concurrent submits with day_cap allowing only one: one succeeds, one is refused.
+                self.ledger.unlink()
+                pol = json.loads(self.policy.read_text(encoding="utf-8"))
+                pol["api"]["day_cap_usd"] = round(self.estimate * 1.5, 6)
+                self.policy.write_text(json.dumps(pol), encoding="utf-8")
+                mode["kind"], mode["created"] = "ok", []
+                barrier, orig_lock, results, seen_t = threading.Barrier(2), mod.locked_ledger, [], set()
+
+                @contextlib.contextmanager
+                def synced_lock(path):
+                    tid = threading.get_ident()
+                    if tid not in seen_t:
+                        seen_t.add(tid); barrier.wait(timeout=5)
+                    with orig_lock(path) as led: yield led
+
+                def worker():
+                    with self.assertRaises(SystemExit): mod.cmd_submit(self.args(False))
+
+                with mock.patch.dict(os.environ, self.env()), mock.patch.object(mod, "emit", side_effect=lambda o, c=0: (results.append((c, o)), sys.exit(c))), mock.patch.object(mod, "locked_ledger", synced_lock):
+                    ts = [threading.Thread(target=worker) for _ in range(2)]
+                    for th in ts: th.start()
+                    for th in ts: th.join()
+                self.assertEqual(sorted(c for c, _ in results), [0, 2])
+                self.assertEqual({o["code"] for c, o in results if c == 2}, {"day_cap_exceeded"})
+                self.assertEqual(len(mode["created"]), 1)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+        # Old ledger rows (with/without batch_id, no reservation_id) keep their sums; open reservations add in.
+        old = [
+            {"batch_id": "b1", "job": "drift", "started_at": "2026-12-01T00:00:00Z", "reserved_usd": 4.0},
+            {"batch_id": "b1", "settled_usd": 1.25, "settled_at": "2026-12-01T01:00:00Z"},
+            {"batch_id": "b2", "job": "evals", "started_at": "2026-12-08T00:00:00Z", "reserved_usd": 2.5},
+            {"job": "legacy-no-id", "started_at": "2026-12-08T00:00:00Z", "reserved_usd": 99.0},
+        ]
+        s_old = mod.summarize_spend(old, "2026-12", "2026-12-08")
+        self.assertEqual((s_old["month_settled_usd"], s_old["month_reserved_usd"], s_old["day_total_usd"]), (1.25, 2.5, 2.5))
+        s_open = mod.summarize_spend(old + [{"reservation_id": "rsv-o", "job": "evals", "started_at": "2026-12-08T02:00:00Z", "reserved_usd": 0.5}], "2026-12", "2026-12-08")
+        self.assertEqual((s_open["month_settled_usd"], s_open["month_reserved_usd"], s_open["day_total_usd"]), (1.25, 3.0, 3.0))
+
+    # spec: specs/ap/batch-runners.md#R12
+    def test_submit_connect_step_releases_and_post_send_keeps(self) -> None:
+        import errno
+        import http.client
+        import http.server
+        import socket
+        import ssl
+        import threading
+
+        mod = load_claude()
+        self.set_row(self.row(left="60.00"))
+
+        # Lone surrogate in custom_id: fails during step (1) body encoding with no reservation at all.
+        surrogate_req = self.base / "surrogate.jsonl"
+        surrogate_req.write_text(
+            '{"custom_id": "\\ud800", "params": {"model": "claude-haiku-5-5", "max_tokens": 100, "messages": [{"role": "user", "content": "Hi"}]}}\n',
+            encoding="utf-8",
+        )
+        orig_req = self.req
+        self.req = surrogate_req
+        try:
+            code, out = self.run_in_process(mod, dry_run=False)
+        finally:
+            self.req = orig_req
+        self.assertEqual((code, out["code"]), (2, "requests_invalid_json"))
+        self.assertFalse(self.ledger.exists())
+
+        # Closed port on 127.0.0.1: connection refused in step (3) releases the reservation.
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+        sock.close()
+        with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{closed_port}/v1"):
+            code, out = self.run_in_process(mod, dry_run=False)
+        self.assertEqual((code, out["code"]), (3, "api_network_error"))
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # Unresolvable name (patched resolver): step (3) failure releases the reservation.
+        with mock.patch.object(socket, "getaddrinfo", side_effect=socket.gaierror(socket.EAI_NONAME, "no host")):
+            with mock.patch.object(mod, "API_BASE", "http://no-such-host.invalid/v1"):
+                code, out = self.run_in_process(mod, dry_run=False)
+        self.assertEqual((code, out["code"]), (3, "api_network_error"))
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # Connect timeout, unreachable network, and failed TLS handshake in HTTPSConnection.connect(): all release.
+        for label, err in (
+            ("timeout", TimeoutError("connect timed out")),
+            ("unreachable", OSError(errno.ENETUNREACH, "Network is unreachable")),
+            ("handshake", ssl.SSLError("TLS handshake failed")),
+        ):
+            with mock.patch.object(http.client.HTTPSConnection, "connect", side_effect=err):
+                with mock.patch.object(mod, "API_BASE", "https://api.example.invalid/v1"):
+                    code, out = self.run_in_process(mod, dry_run=False)
+            self.assertEqual((code, out["code"]), (3, "api_network_error"), label)
+            self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {}, label)
+
+        # KeyboardInterrupt before the POST begins: releases the reservation.
+        post = mock.Mock(side_effect=AssertionError("posted"))
+        with mock.patch.object(mod, "read_key_file", side_effect=KeyboardInterrupt), mock.patch.object(mod, "api_request", post):
+            with mock.patch.dict(os.environ, self.env()), self.assertRaises(KeyboardInterrupt):
+                mod.cmd_submit(self.args(False))
+        post.assert_not_called()
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # KeyboardInterrupt during connect() (step 3): releases the reservation and re-raises.
+        with mock.patch.object(http.client.HTTPSConnection, "connect", side_effect=KeyboardInterrupt):
+            with mock.patch.object(mod, "API_BASE", "https://api.example.invalid/v1"):
+                with mock.patch.dict(os.environ, self.env()), self.assertRaises(KeyboardInterrupt):
+                    mod.cmd_submit(self.args(False))
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # Proxy with a bad port before connect(): releases the reservation.
+        with mock.patch.dict(os.environ, {**self.env(), "HTTPS_PROXY": "http://proxy.example:80a0"}):
+            with mock.patch.object(mod, "API_BASE", "https://api.example.invalid/v1"):
+                code, out = self.run_in_process(mod, dry_run=False)
+        self.assertEqual((code, out["code"]), (3, "api_network_error"))
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # KeyboardInterrupt while building the TLS context before connect(): releases and re-raises.
+        with mock.patch.object(http.client, "_create_https_context", side_effect=KeyboardInterrupt):
+            with mock.patch.object(mod, "API_BASE", "https://api.example.invalid/v1"):
+                with mock.patch.dict(os.environ, self.env()), self.assertRaises(KeyboardInterrupt):
+                    mod.cmd_submit(self.args(False))
+        self.assertEqual(mod.reconcile_ledger(self.ledger_rows())[1], {})
+
+        # Body without an id (after step 4 succeeded): keeps the reservation.
+        class NoIdHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+
+        noid_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), NoIdHandler)
+        threading.Thread(target=noid_srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{noid_srv.server_port}/v1"):
+                code, out = self.run_in_process(mod, dry_run=False)
+        finally:
+            noid_srv.shutdown()
+            noid_srv.server_close()
+        self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
+        self.assertEqual(len(mod.reconcile_ledger(self.ledger_rows())[1]), 1)
+
+        # Timeout after the request was read: keeps the reservation with end-of-day/month hint.
+        release_server = threading.Event()
+
+        class SlowHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                release_server.wait(timeout=2)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{srv.server_port}/v1"), mock.patch.object(mod, "POST_TIMEOUT_SECONDS", 0.1):
+                code, out = self.run_in_process(mod, dry_run=False)
+        finally:
+            release_server.set()
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual((code, out["code"]), (3, "batch_submit_unknown"))
+        self.assertIn("2026-12-08", out["detail"])
+        self.assertIn("2026-12", out["detail"])
+        self.assertEqual(len(mod.reconcile_ledger(self.ledger_rows())[1]), 2)
+
+    def test_submit_refuses_redirect_and_keeps_reservation(self) -> None:
+        import http.server, threading
+        mod = load_claude()
+        hits: list[str] = []
+
+        class Target(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_GET(self): hits.append(self.path); self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+            do_POST = do_GET
+
+        tgt = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
+        threading.Thread(target=tgt.serve_forever, daemon=True).start()
+
+        class Redir(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(302); self.send_header("Location", f"http://127.0.0.1:{tgt.server_port}/steal"); self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redir)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(mod, "API_BASE", f"http://127.0.0.1:{srv.server_port}/v1"):
+                code, out = self.run_in_process(mod, dry_run=False)
+        finally:
+            srv.shutdown(); srv.server_close(); tgt.shutdown(); tgt.server_close()
+        self.assertEqual((code, out["code"], hits), (3, "batch_submit_unknown", []))
+        self.assertIn("HTTP 302", out["detail"])
+        self.assertEqual(len(mod.reconcile_ledger(self.ledger_rows())[1]), 1)
 
 
 class TestVertexBatchRunner(unittest.TestCase):
@@ -1166,12 +1532,34 @@ class TestVertexBatchRunner(unittest.TestCase):
         ont_path.write_text(script, encoding="utf-8")
         ont_path.chmod(0o755)
 
+    def write_watch_log(self, until_90_krw: int = 200000, at: str | None = None, closes_now: list[str] | None = None) -> Path:
+        wl = self.base / "watch.log"
+        row = {
+            "at": at or self.NOW,
+            "credit_krw": 403070,
+            "until_90_krw": until_90_krw,
+            "left_billed": 150000,
+            "not_billed_yet": 0,
+            "used_pct": 60.0,
+            "card_krw": 0,
+            "closes_now": closes_now or [],
+            "vertex_batches": "allowed",
+            "ledger_unread": 0,
+            "ledger_unpriced": 0,
+        }
+        wl.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        return wl
+
     def vertex_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        wl = self.base / "watch.log"
+        if not wl.exists():
+            self.write_watch_log()
         merged = {
             "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '')}",
             "AP_POLICY_FILE": str(self.policy),
             "AP_VERTEX_PRICES": str(self.prices),
             "AP_VERTEX_BATCH_LEDGER": str(self.ledger),
+            "AP_CLOUD_COST_WATCH_LOG": str(wl),
             "AP_BATCH_NOW": self.NOW,
             "VERTEX_BATCH_LOCATION": "",
             "VERTEX_PROJECT": "",
@@ -2981,6 +3369,68 @@ class TestVertexBatchRunner(unittest.TestCase):
             {"status": "failed", "key": f"vertex-over-reserve-{rid4}", "code": "ont_unavailable"},
         )
 
+    def test_http_json_and_submit_refuse_redirect(self) -> None:
+        import http.server, threading
+        vx = load_vertex()
+        hits: list[str] = []
+
+        class Target(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_GET(self): hits.append(self.path); self.send_response(200); self.end_headers(); self.wfile.write(b"{}")
+            do_POST = do_GET
+
+        tgt = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Target)
+        threading.Thread(target=tgt.serve_forever, daemon=True).start()
+
+        class Redir(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a): pass
+            def do_GET(self):
+                self.send_response(302); self.send_header("Location", f"http://127.0.0.1:{tgt.server_port}/steal"); self.end_headers()
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.do_GET()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Redir)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_port}/v1"
+            self.assertEqual(vx.http_json("GET", url, "tok", "proj")[0], 302)
+            req = self.request_file(lines=[{"request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}}])
+            env = self.vertex_env()
+            real_http = vx.http_json
+            with mock.patch.dict(os.environ, env), mock.patch.object(vx, "adc_token", lambda: "fake-tok"), \
+                 mock.patch.object(vx, "vertex_endpoint", lambda _loc: url), \
+                 mock.patch.object(vx, "http_json", side_effect=lambda m, u, *a, **kw: real_http(m, u, *a, **kw) if "batchPredictionJobs" in u else (200, b"{}")):
+                buf = io.StringIO()
+                args = vx.build_parser().parse_args(["submit", "--model", "gemini-helium", "--requests", str(req)])
+                with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                    args.func(args)
+            self.assertEqual((int(ctx.exception.code), json.loads(buf.getvalue())["code"]), (3, "vertex_batch_submit_failed"))
+            self.assertIn("HTTP 302", json.loads(buf.getvalue())["detail"])
+            rows = [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([r["event"] for r in rows], ["reserve"])
+            self.assertEqual(hits, [])
+        finally:
+            srv.shutdown(); srv.server_close(); tgt.shutdown(); tgt.server_close()
+
+    def test_invalid_location_refused_before_request(self) -> None:
+        vx, req, calls, bad = load_vertex(), self.request_file(), [], "evil.example#"
+        bad_job = f"projects/p/locations/{bad}/batchPredictionJobs/1"
+        cases = [
+            (["status", "--job", bad_job], {}), (["collect", "--job", bad_job, "--out", f"{req}.o"], {}),
+            (["--location", bad, "status", "--job", "batchPredictionJobs/1"], {}), (["status", "--job", "batchPredictionJobs/1"], {"VERTEX_BATCH_LOCATION": bad}),
+            (["--location", bad, "submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run"], {}),
+            (["submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run"], {"VERTEX_BATCH_LOCATION": bad}),
+        ]
+        for argv, extra in cases:
+            with mock.patch.dict(os.environ, {**self.vertex_env(), **extra}), mock.patch.object(vx, "adc_token", side_effect=AssertionError("token")), \
+                 mock.patch.object(vx, "http_json", side_effect=lambda *a, **kw: calls.append(a[1])):
+                buf, args = io.StringIO(), vx.build_parser().parse_args(argv)
+                with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                    args.func(args)
+            self.assertEqual((int(ctx.exception.code), json.loads(buf.getvalue())["code"]), (2, "invalid_location"), argv)
+        self.assertEqual(calls, [])
+
 
 class TestBatchInputScan(unittest.TestCase):
     NOW = "2026-12-13T12:00:00Z"
@@ -3077,11 +3527,33 @@ class TestBatchInputScan(unittest.TestCase):
         ont_path.chmod(0o755)
 
     def _vertex_env(self, offline: bool = False) -> dict[str, str]:
+        wl = self.base / "watch.log"
+        if not wl.exists():
+            wl.write_text(
+                json.dumps(
+                    {
+                        "at": self.NOW,
+                        "credit_krw": 403070,
+                        "until_90_krw": 200000,
+                        "left_billed": 150000,
+                        "not_billed_yet": 0,
+                        "used_pct": 60.0,
+                        "card_krw": 0,
+                        "closes_now": [],
+                        "vertex_batches": "allowed",
+                        "ledger_unread": 0,
+                        "ledger_unpriced": 0,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
         return {
             "PATH": str(self.empty_bin) if offline else f"{self.bin_dir}:{os.environ.get('PATH', '')}",
             "AP_POLICY_FILE": str(self.policy),
             "AP_VERTEX_PRICES": str(self.prices),
             "AP_VERTEX_BATCH_LEDGER": str(self.vertex_ledger),
+            "AP_CLOUD_COST_WATCH_LOG": str(wl),
             "AP_BATCH_NOW": self.NOW,
             "VERTEX_BATCH_LOCATION": "",
             "VERTEX_PROJECT": "",
@@ -3448,6 +3920,497 @@ class TestBatchInputScan(unittest.TestCase):
             "scripts/ap-batch-claude",
         ):
             self.assertIn(phrase, h3)
+
+
+class TestVertexTranscribeAndRule61(unittest.TestCase):
+    """Offline tests for shared Rule 6.1 (F2/F4) and ap-batch-vertex transcribe (F1/F3/F4/F5)."""
+
+    NOW = "2026-12-27T12:30:00Z"
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.bin_dir = self.base / "bin"
+        self.bin_dir.mkdir()
+        self.policy = self.base / "policy.json"
+        self.prices = self.base / "prices.tsv"
+        self.ledger = self.base / "vertex-ledger.jsonl"
+        self.watch_log = self.base / "watch.log"
+        self.policy.write_text(
+            json.dumps(
+                {
+                    "batch": {
+                        "vertex": {
+                            "models": ["gemini-helium", "gemini-4-neon", "gemini-embedding-001"],
+                            "day_cap_usd": 25,
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.prices.write_text(
+            "gemini-helium@global\tinput\t1.5\n"
+            "gemini-helium@global\toutput\t7.5\n"
+            "gemini-helium@global\tcache_read\t0.15\n",
+            encoding="utf-8",
+        )
+        self.write_watch_log()
+        self.write_fake_ont()
+
+    def write_watch_log(self, until_90_krw: int = 68592, at: str | None = None, closes_now: list[str] | None = None) -> None:
+        self.watch_log.write_text(
+            json.dumps(
+                {
+                    "at": at or self.NOW,
+                    "credit_krw": 403070,
+                    "until_90_krw": until_90_krw,
+                    "left_billed": 118142,
+                    "not_billed_yet": 9244,
+                    "used_pct": 73.0,
+                    "card_krw": 0,
+                    "closes_now": closes_now or [],
+                    "vertex_batches": "allowed",
+                    "ledger_unread": 0,
+                    "ledger_unpriced": 0,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    def write_fake_ont(self) -> None:
+        pools = {
+            "gcp-gdp-monthly": {
+                "remaining_pct": 50,
+                "remaining_units": "KRW-150000 of 300000",
+                "notes": "source: billing_export gcp_billing_export_v1_T through 2026-12-27 10:00:00+00",
+                "updated_at": "2026-12-27T11:00:00Z",
+            },
+            "gcp-free-trial": {
+                "remaining_pct": 75,
+                "remaining_units": "KRW-300000 of 400000",
+                "notes": "source: billing_export gcp_billing_export_v1_T through 2026-12-27 10:00:00+00",
+                "updated_at": "2026-12-27T11:00:00Z",
+                "expires_at": "2027-03-09T00:00:00Z",
+            },
+        }
+        pf = self.base / "pools.json"
+        pf.write_text(json.dumps(pools), encoding="utf-8")
+        ont = self.bin_dir / "ont"
+        ont.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"pools = json.load(open({str(pf)!r}, encoding='utf-8'))\n"
+            "k = ((json.loads(sys.stdin.read() or '{}').get('id') or {}).get('native_key'))\n"
+            "r = pools.get(k)\n"
+            "f = {a: {'kind': 'value', 'value': b} for a, b in r.items()}\n"
+            "print(json.dumps({'status': 'ok', 'result': {'objects': [{'head': 'r1', 'observations': [{'revision': 'r1', 'fields': f}]}]}}))\n",
+            encoding="utf-8",
+        )
+        ont.chmod(0o755)
+
+    def env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        e = {
+            "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '')}",
+            "AP_POLICY_FILE": str(self.policy),
+            "AP_VERTEX_PRICES": str(self.prices),
+            "AP_VERTEX_BATCH_LEDGER": str(self.ledger),
+            "AP_CLOUD_COST_WATCH_LOG": str(self.watch_log),
+            "AP_BATCH_NOW": self.NOW,
+        }
+        if extra:
+            e.update(extra)
+        return e
+
+    # spec: specs/ap/batch-runners.md#R17
+    def test_transcribe_cli_guardrails_and_dry_run(self) -> None:
+        out_md = self.base / "out.md"
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://example.com/v", "--duration", "200", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual((rc, out["code"]), (2, "invalid_url"))
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=33eOel6132A", "--duration", "107", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual((rc, out["code"]), (2, "video_too_short"))
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=33eOel6132A", "--duration", "107", "--out", str(out_md), "--allow-short", "--dry-run"], env=self.env())
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out["chunks"], [[0, 107]])
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "4000", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual((rc, out["code"]), (2, "video_too_long"))
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "204", "--model", "gemini-3-flash-preview", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual((rc, out["code"]), (2, "unsupported_model"))
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "1200", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out["chunks"], [[0, 600], [600, 1200]])
+        for k in ("prompt_version", "fps", "resolution", "chunk_seconds", "covered_seconds"):
+            self.assertIn(k, out)
+        self.assertFalse(self.ledger.exists())
+
+    # spec: specs/ap/batch-runners.md#R16
+    def test_rule_61_watch_log_stale_closed_floor_and_per_rid_delta(self) -> None:
+        out_md = self.base / "out.md"
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "204", "--out", str(out_md), "--dry-run"], env=self.env({"AP_CLOUD_COST_WATCH_LOG": str(self.base / "nope.log")}))
+        self.assertEqual((rc, out["code"]), (2, "balance_unknown"))
+        self.assertIn("watch", str(out.get("detail", "")).lower())
+        self.write_watch_log(at="2026-12-27T09:00:00Z")
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "204", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual((rc, out["code"]), (2, "balance_unknown"))
+        self.write_watch_log(closes_now=["gcp-free-trial"])
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "204", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual((rc, out["code"]), (2, "gate_closed"))
+        self.write_watch_log(until_90_krw=30100)
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "204", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual((rc, out["code"]), (2, "reserve_floor_exceeded"))
+        # Per-rid delta: reserved 400_000 BEFORE watch.at, settled 100_000 AFTER watch.at (delta -450 KRW, NOT +150 KRW)
+        self.write_watch_log(until_90_krw=30600, at="2026-12-27T12:00:00Z")
+        rows = [
+            {"event": "reserve", "at": "2026-12-27T11:50:00Z", "rid": "r-old", "model": "gemini-helium", "usd_micros": 400000, "priced": True},
+            {"event": "settle", "at": "2026-12-27T12:10:00Z", "rid": "r-old", "model": "gemini-helium", "usd_micros": 100000, "priced": True},
+            {"event": "reserve", "at": "2026-12-27T12:05:00Z", "rid": "r-rel", "model": "gemini-helium", "usd_micros": 5000000, "priced": True},
+            {"event": "release", "at": "2026-12-27T12:06:00Z", "rid": "r-rel", "reason": "vertex_http_429"},
+        ]
+        self.ledger.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "204", "--out", str(out_md), "--dry-run"], env=self.env())
+        self.assertEqual(rc, 0, out)
+        # Settle with usd_micros: null falls back to reserve amount
+        mod = load_vertex()
+        null_rows = [
+            {"event": "reserve", "at": "2026-12-27T12:05:00Z", "rid": "r-null", "model": "gemini-helium", "usd_micros": 2000000, "priced": True},
+            {"event": "settle", "at": "2026-12-27T12:10:00Z", "rid": "r-null", "model": "gemini-helium", "usd_micros": None, "priced": False},
+        ]
+        self.assertEqual(mod.ledger_committed_by_rid(null_rows)["r-null"], 2000000)
+
+    # spec: specs/ap/batch-runners.md#R17
+    def test_transcribe_offsets_100pct_pricing_split_unknown_settle_and_orphans(self) -> None:
+        mod = load_vertex()
+        self.ledger.write_text(
+            json.dumps({
+                "event": "reserve",
+                "at": "2026-12-27T10:00:00Z",
+                "rid": "orphan-1",
+                "source": "ap-yt-transcribe",
+                "model": "gemini-helium",
+                "location": "global",
+                "requests": 1,
+                "usd_micros": 300000,
+                "priced": True,
+            }) + "\n",
+            encoding="utf-8",
+        )
+        seen_payloads: list[dict] = []
+
+        def fake_http(method, url, token, project, body=None, content_type="application/json", timeout=120):
+            seen_payloads.append(body)
+            vm = body["contents"][0]["parts"][0]["videoMetadata"]
+            s = int(vm["startOffset"].rstrip("s"))
+            e = int(vm["endOffset"].rstrip("s"))
+            if (s, e) == (0, 300):
+                return 200, json.dumps({
+                    "candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": f"[{s//60:02d}:{s%60:02d}] cut"}]}}],
+                    "usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 500, "thoughtsTokenCount": 100},
+                }).encode("utf-8")
+            text = (
+                f"[{s//60:02d}:{s%60:02d}] Spoken start.\n\n"
+                f"[VISUAL @ {s//60:02d}:{s%60:02d}] Slide text.\n\n"
+                f"[{e//60:02d}:{e%60:02d}] End of clip"
+            )
+            return 200, json.dumps({
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": text}]}}],
+                "usageMetadata": {"promptTokenCount": 10000, "candidatesTokenCount": 2000, "thoughtsTokenCount": 3000},
+            }).encode("utf-8")
+
+        out_md = self.base / "merged.md"
+        outdir = self.base / "chunks"
+        old_env = dict(os.environ)
+        os.environ.update(self.env())
+        try:
+            args = mod.build_parser().parse_args([
+                "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ",
+                "--duration", "300", "--chunk-sec", "300", "--concurrency", "1",
+                "--out", str(out_md), "--outdir", str(outdir),
+            ])
+            buf = io.StringIO()
+            with mock.patch.object(mod, "adc_token", return_value="fake-tok"), \
+                 mock.patch.object(mod, "http_json", side_effect=fake_http), \
+                 mock.patch.object(sys, "stdout", buf):
+                with self.assertRaises(SystemExit) as cm:
+                    mod.cmd_transcribe(args)
+                self.assertEqual(cm.exception.code, 0, buf.getvalue())
+            res = json.loads(buf.getvalue())
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+
+        self.assertEqual(len(seen_payloads), 3)
+        for p in seen_payloads:
+            vm = p["contents"][0]["parts"][0]["videoMetadata"]
+            self.assertIn("startOffset", vm)
+            self.assertIn("endOffset", vm)
+            self.assertEqual(p["generationConfig"]["temperature"], 1.0)
+        self.assertTrue((outdir / "0-150.md").is_file())
+        self.assertTrue((outdir / "150-300.md").is_file())
+        for k in ("prompt_version", "fps", "resolution", "chunk_seconds", "covered_seconds"):
+            self.assertIn(k, res)
+        self.assertEqual(res["covered_seconds"], "300")
+        self.assertEqual(res["usd_micros"], 111000)
+        lrows = [json.loads(l) for l in self.ledger.read_text(encoding="utf-8").splitlines() if l.strip()]
+        orphan_settles = [r for r in lrows if r.get("event") == "settle" and r.get("rid") == "orphan-1"]
+        self.assertEqual(len(orphan_settles), 1)
+        self.assertEqual(orphan_settles[0]["outcome"], "unknown")
+        self.assertEqual(orphan_settles[0]["usd_micros"], 300000)
+
+        def boom_http(method, url, token, project, body=None, content_type="application/json", timeout=120):
+            return 503, b"unavailable"
+
+        out_md2 = self.base / "merged2.md"
+        outdir2 = self.base / "chunks2"
+        os.environ.update(self.env())
+        try:
+            args2 = mod.build_parser().parse_args([
+                "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ",
+                "--duration", "200", "--out", str(out_md2), "--outdir", str(outdir2),
+            ])
+            buf2 = io.StringIO()
+            with mock.patch.object(mod, "adc_token", return_value="fake-tok"), \
+                 mock.patch.object(mod, "http_json", side_effect=boom_http), \
+                 mock.patch.object(sys, "stdout", buf2):
+                with self.assertRaises(SystemExit) as cm2:
+                    mod.cmd_transcribe(args2)
+                self.assertNotEqual(cm2.exception.code, 0)
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+        lrows2 = [json.loads(l) for l in self.ledger.read_text(encoding="utf-8").splitlines() if l.strip()]
+        unk = [r for r in lrows2 if r.get("event") == "settle" and r.get("outcome") == "unknown" and r.get("rid") != "orphan-1"]
+        self.assertEqual(len(unk), 1)
+        self.assertGreater(unk[0]["usd_micros"], 0)
+
+    # spec: specs/ap/batch-runners.md#R17
+    def test_transcribe_timestamp_range_check_and_429_release(self) -> None:
+        mod = load_vertex()
+        ok, err = mod.check_chunk_timestamps("[05:00] ok\n\n[VISUAL @ 05:30] slide\n\n[09:59] End of clip", 300, 600)
+        self.assertTrue(ok, err)
+        bad, err = mod.check_chunk_timestamps("[00:10] wrong offset\n\n[09:59] End of clip", 300, 600)
+        self.assertFalse(bad)
+        self.assertIn("out of range", err)
+
+        def rate_limit_http(method, url, token, project, body=None, content_type="application/json", timeout=120):
+            return 429, b"rate limited"
+
+        old_env = dict(os.environ)
+        os.environ.update(self.env())
+        try:
+            args = mod.build_parser().parse_args([
+                "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ",
+                "--duration", "200", "--out", str(self.base / "rl.md"), "--outdir", str(self.base / "rl_chunks"),
+            ])
+            buf = io.StringIO()
+            with mock.patch.object(mod, "adc_token", return_value="fake-tok"), \
+                 mock.patch.object(mod, "http_json", side_effect=rate_limit_http), \
+                 mock.patch.object(sys, "stdout", buf):
+                with self.assertRaises(SystemExit) as cm:
+                    mod.cmd_transcribe(args)
+                self.assertNotEqual(cm.exception.code, 0)
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+        lrows = [json.loads(l) for l in self.ledger.read_text(encoding="utf-8").splitlines() if l.strip()]
+        rels = [r for r in lrows if r.get("event") == "release"]
+        self.assertEqual(len(rels), 1)
+        self.assertEqual(rels[0]["reason"], "vertex_http_429")
+
+    # spec: specs/ap/batch-runners.md#R16
+    def test_default_watch_log_path_matches_ap_cloud_cost(self) -> None:
+        mod = load_vertex()
+        self.assertEqual(mod.DEFAULT_WATCH_LOG_PATH, "/var/lib/agent-platform/cloud-cost/watch.log")
+        self.assertIn("ap-cloud-cost.timer", mod.WATCH_RESTART_HINT)
+        self.assertIn("scripts/cloud-cost/watch.py", mod.WATCH_RESTART_HINT)
+        self.assertNotIn("ws-opus56-brain", mod.DEFAULT_WATCH_LOG_PATH)
+        self.assertNotIn("cloud-cost-gate.timer", mod.WATCH_RESTART_HINT)
+
+    # spec: specs/ap/batch-runners.md#R17
+    def test_transcribe_missing_usage_metadata_settles_unknown_no_split(self) -> None:
+        mod = load_vertex()
+        bad_bodies = (
+            "{}",
+            json.dumps({"usageMetadata": {}}),
+            json.dumps({"usageMetadata": "bad"}),
+            json.dumps({"usageMetadata": {"promptTokenCount": True}}),
+            json.dumps({"usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": "x"}}),
+        )
+        for idx, raw_body in enumerate(bad_bodies):
+            with self.subTest(case=idx):
+                self.ledger.unlink(missing_ok=True)
+                calls: list[int] = []
+
+                def bad_http(method, url, token, project, body=None, content_type="application/json", timeout=120, _b=raw_body):
+                    calls.append(1)
+                    return 200, _b.encode("utf-8")
+
+                old_env = dict(os.environ)
+                os.environ.update(self.env())
+                try:
+                    args = mod.build_parser().parse_args([
+                        "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ",
+                        "--duration", "300", "--chunk-sec", "300", "--concurrency", "1",
+                        "--out", str(self.base / f"u{idx}.md"), "--outdir", str(self.base / f"u{idx}_chunks"),
+                    ])
+                    buf = io.StringIO()
+                    with mock.patch.object(mod, "adc_token", return_value="fake-tok"), \
+                         mock.patch.object(mod, "http_json", side_effect=bad_http), \
+                         mock.patch.object(sys, "stdout", buf):
+                        with self.assertRaises(SystemExit) as cm:
+                            mod.cmd_transcribe(args)
+                        self.assertEqual(cm.exception.code, 3, buf.getvalue())
+                finally:
+                    os.environ.clear()
+                    os.environ.update(old_env)
+                self.assertEqual(len(calls), 1, "must not split/retry on missing usageMetadata")
+                rows = [json.loads(l) for l in self.ledger.read_text(encoding="utf-8").splitlines() if l.strip()]
+                reserves = [r for r in rows if r.get("event") == "reserve"]
+                settles = [r for r in rows if r.get("event") == "settle"]
+                self.assertEqual((len(reserves), len(settles)), (1, 1))
+                self.assertEqual(settles[0].get("outcome"), "unknown")
+                self.assertEqual(settles[0]["usd_micros"], reserves[0]["usd_micros"])
+                self.assertGreater(settles[0]["usd_micros"], 0)
+
+    # spec: specs/ap/batch-runners.md#R16
+    def test_rule_61_fail_closed_edge_snapshots_floor_override_and_submit(self) -> None:
+        base_snap = {
+            "at": self.NOW,
+            "credit_krw": 403070,
+            "until_90_krw": 200000,
+            "left_billed": 150000,
+            "not_billed_yet": 0,
+            "used_pct": 60.0,
+            "card_krw": 0,
+            "closes_now": [],
+            "vertex_batches": "allowed",
+            "ledger_unread": 0,
+            "ledger_unpriced": 0,
+        }
+        bad_snaps = [
+            ("future_at", {**base_snap, "at": "2027-01-01T00:00:00Z"}),
+            ("missing_closes_now", {k: v for k, v in base_snap.items() if k != "closes_now"}),
+            ("null_closes_now", {**base_snap, "closes_now": None}),
+            ("string_closes_now", {**base_snap, "closes_now": "gcp-free-trial"}),
+            ("projected_true", {**base_snap, "projected": True}),
+            ("ledger_unread_pos", {**base_snap, "ledger_unread": 1}),
+            ("missing_ledger_unread", {k: v for k, v in base_snap.items() if k != "ledger_unread"}),
+            ("ledger_unpriced_pos", {**base_snap, "ledger_unpriced": 1}),
+            ("missing_ledger_unpriced", {k: v for k, v in base_snap.items() if k != "ledger_unpriced"}),
+        ]
+        req_file = self.base / "reqs.jsonl"
+        req_file.write_text(json.dumps({"request": {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}}) + "\n", encoding="utf-8")
+        out_md = self.base / "fc.md"
+        for label, snap in bad_snaps:
+            with self.subTest(snap=label):
+                self.watch_log.write_text(json.dumps(snap) + "\n", encoding="utf-8")
+                rc, out = run_cmd([str(VERTEX_BIN), "transcribe", "--url", "https://www.youtube.com/watch?v=VLlPJOjxvGQ", "--duration", "200", "--out", str(out_md), "--dry-run"], env=self.env())
+                self.assertEqual((rc, out["code"]), (2, "balance_unknown"), (label, out))
+                rc_s, out_s = run_cmd([str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(req_file), "--dry-run"], env=self.env())
+                self.assertEqual((rc_s, out_s["code"]), (2, "balance_unknown"), (label, out_s))
+
+        # submit R16 refusals: gate_closed and reserve_floor_exceeded
+        self.watch_log.write_text(json.dumps({**base_snap, "closes_now": ["90"]}) + "\n", encoding="utf-8")
+        rc_s, out_s = run_cmd([str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(req_file), "--dry-run"], env=self.env())
+        self.assertEqual((rc_s, out_s["code"]), (2, "gate_closed"), out_s)
+        self.watch_log.write_text(json.dumps({**base_snap, "until_90_krw": 30020}) + "\n", encoding="utf-8")
+        rc_s, out_s = run_cmd([str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(req_file), "--dry-run"], env=self.env())
+        self.assertEqual((rc_s, out_s["code"]), (2, "reserve_floor_exceeded"), out_s)
+
+        # AP_CLOUD_COST_RESERVE_FLOOR_KRW cannot lower/disable the 30,000 KRW floor, and invalid values fail closed.
+        self.watch_log.write_text(json.dumps(base_snap) + "\n", encoding="utf-8")
+        for bad_floor in ("0", "10000", "-5", "abc"):
+            with self.subTest(floor=bad_floor):
+                rc_f, out_f = run_cmd(
+                    [str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(req_file), "--dry-run"],
+                    env=self.env({"AP_CLOUD_COST_RESERVE_FLOOR_KRW": bad_floor}),
+                )
+                self.assertEqual((rc_f, out_f["code"]), (2, "floor_invalid"), (bad_floor, out_f))
+        # Raising the floor above 30,000 KRW is honored.
+        self.watch_log.write_text(json.dumps({**base_snap, "until_90_krw": 45000}) + "\n", encoding="utf-8")
+        rc_hi, out_hi = run_cmd(
+            [str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(req_file), "--dry-run"],
+            env=self.env({"AP_CLOUD_COST_RESERVE_FLOOR_KRW": "50000"}),
+        )
+        self.assertEqual((rc_hi, out_hi["code"]), (2, "reserve_floor_exceeded"), out_hi)
+
+    # spec: specs/ap/batch-runners.md#R17
+    def test_transcribe_chunk_cache_checks_full_key(self) -> None:
+        mod = load_vertex()
+        calls: list[str] = []
+
+        def fake_http(method, url, token, project, body=None, content_type="application/json", timeout=120):
+            uri = body["contents"][0]["parts"][0]["fileData"]["fileUri"]
+            res = body["generationConfig"]["mediaResolution"]
+            tag = f"{uri}:{res}"
+            calls.append(tag)
+            text = f"[00:00] {tag}\n\n[03:20] End of clip"
+            return 200, json.dumps({
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": text}]}}],
+                "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 50, "thoughtsTokenCount": 10},
+            }).encode("utf-8")
+
+        def run_one(vid: str, resolution: str, out_name: str, outdir: Path) -> str:
+            old_env = dict(os.environ)
+            os.environ.update(self.env())
+            out_path = self.base / out_name
+            try:
+                args = mod.build_parser().parse_args([
+                    "transcribe", "--url", f"https://www.youtube.com/watch?v={vid}",
+                    "--duration", "200", "--resolution", resolution,
+                    "--out", str(out_path), "--outdir", str(outdir),
+                ])
+                buf = io.StringIO()
+                with mock.patch.object(mod, "adc_token", return_value="fake-tok"), \
+                     mock.patch.object(mod, "http_json", side_effect=fake_http), \
+                     mock.patch.object(sys, "stdout", buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        mod.cmd_transcribe(args)
+                    self.assertEqual(cm.exception.code, 0, buf.getvalue())
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+            return out_path.read_text(encoding="utf-8")
+
+        shared = self.base / "shared_chunks"
+        t_a = run_one("AAAAAAAAAAA", "medium", "a.md", shared)
+        self.assertIn("AAAAAAAAAAA:MEDIA_RESOLUTION_MEDIUM", t_a)
+        self.assertEqual(len(calls), 1)
+        # Same inputs hit cache (0 new calls).
+        t_a2 = run_one("AAAAAAAAAAA", "medium", "a2.md", shared)
+        self.assertEqual(t_a2, t_a)
+        self.assertEqual(len(calls), 1)
+        # Different video sharing --outdir must NOT reuse video A's cache.
+        t_b = run_one("BBBBBBBBBBB", "medium", "b.md", shared)
+        self.assertIn("BBBBBBBBBBB:MEDIA_RESOLUTION_MEDIUM", t_b)
+        self.assertEqual(len(calls), 2)
+        # Different resolution for same video must NOT reuse medium cache.
+        t_b_hi = run_one("BBBBBBBBBBB", "high", "b_hi.md", shared)
+        self.assertIn("BBBBBBBBBBB:MEDIA_RESOLUTION_HIGH", t_b_hi)
+        self.assertEqual(len(calls), 3)
+        # Legacy chunk without .meta.json must NOT be trusted.
+        legacy = self.base / "legacy_chunks"
+        legacy.mkdir()
+        (legacy / "0-200.md").write_text("[00:00] stale legacy\n\n[03:20] End of clip\n", encoding="utf-8")
+        t_leg = run_one("CCCCCCCCCCC", "medium", "leg.md", legacy)
+        self.assertIn("CCCCCCCCCCC:MEDIA_RESOLUTION_MEDIUM", t_leg)
+        self.assertEqual(len(calls), 4)
+
+    # spec: specs/ap/batch-runners.md#R17
+    def test_transcribe_estimate_has_audio_floor_and_resolution_scaling(self) -> None:
+        from decimal import Decimal
+        mod = load_vertex()
+        price_row = {"input": Decimal("1.5"), "output": Decimal("7.5")}
+        est_in_tiny, est_micros_tiny = mod.estimate_transcribe_micros(600, 0.001, 1, price_row, "medium")
+        self.assertGreaterEqual(est_in_tiny, 600 * 64 + 1000)
+        self.assertGreater(est_micros_tiny, 50000)
+        low_in, _ = mod.estimate_transcribe_micros(600, 0.2, 1, price_row, "low")
+        med_in, _ = mod.estimate_transcribe_micros(600, 0.2, 1, price_row, "medium")
+        hi_in, _ = mod.estimate_transcribe_micros(600, 0.2, 1, price_row, "high")
+        self.assertGreaterEqual(hi_in, med_in)
+        self.assertGreaterEqual(med_in, low_in)
+        self.assertGreater(hi_in, low_in)
 
 
 if __name__ == "__main__":

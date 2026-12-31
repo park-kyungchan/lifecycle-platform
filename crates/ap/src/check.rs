@@ -34,7 +34,7 @@ const PROBE: &str = r#"e=$(if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >
 /// The only variables of this process that a `tailscale` child gets (R7): not `LANG` or `LC_*`, which
 /// the ssh client's default `SendEnv` would send to the PC, nor an agent socket.
 pub(crate) const TAILSCALE_ENV: [&str; 4] = ["PATH", "HOME", "USER", "LOGNAME"];
-const DEFAULT_TIMEOUT: u64 = 2_700;
+const DEFAULT_TIMEOUT: u64 = 2_580;
 const MAX_TIMEOUT: u64 = 14_400;
 /// How long a call that waits for the PC pauses between two looks at it (R4).
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
@@ -784,9 +784,12 @@ pub(crate) fn command_scope(command: &[String]) -> &'static str {
             command.get(1).map(String::as_str),
             Some("all" | "test" | "python" | "lint" | "content" | "rust" | "engine")
         )
-        && !command
-            .iter()
-            .any(|w| matches!(w.as_str(), "--test" | "-k" | "-p" | "--filter" | "--shard"))
+        && !command.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "--test" | "-k" | "-p" | "--filter" | "--shard" | "--part"
+            )
+        })
     {
         return "resolved";
     }
@@ -837,7 +840,15 @@ pub(crate) fn cloud_only_env(raw: Option<&OsStr>) -> Result<bool, Failure> {
 }
 /// `[--cloud-only] <dir> [--timeout <seconds>] [--reason <text>] [--no-wait] [--here] [--cloud-only] [-- <command> [<arg>...]]` (R1, R52).
 pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
-    let usage = || fail("usage", "args", Value::Null);
+    let usage = || {
+        fail(
+            "usage",
+            "args",
+            json!(
+                "ap check [--cloud-only] <dir> [--timeout <seconds>] [--reason <text>] [--no-wait] [--here] [-- <command> [<arg>...]]"
+            ),
+        )
+    };
     let env_cloud_only = cloud_only_env(std::env::var_os("AP_CHECK_CLOUD_ONLY").as_deref())?;
     let mut rest = argv;
     let mut cloud_only_flag = false;
@@ -849,25 +860,26 @@ pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
     if first.as_bytes().starts_with(b"-") {
         return Err(usage());
     }
-    let dir = (first.to_str())
-        .filter(|d| d.starts_with('/'))
-        .ok_or_else(|| invalid_input("dir"))?;
-    let mut timeout = DEFAULT_TIMEOUT;
-    if rest.first().is_some_and(|a| a == "--timeout") {
-        let [_, value, more @ ..] = rest else {
-            return Err(usage());
-        };
-        timeout = (value.to_str())
-            .filter(|v| (1..=5).contains(&v.len()) && v.bytes().all(|c| c.is_ascii_digit()))
-            .and_then(|v| v.parse().ok())
-            .filter(|t| (1..=MAX_TIMEOUT).contains(t))
-            .ok_or_else(|| invalid_input("timeout"))?;
-        rest = more;
-    }
+    let dir = first.to_str().ok_or_else(|| invalid_input("dir"))?;
+    let mut timeout: Option<u64> = None;
     let mut reason = None;
     let (mut no_wait, mut here) = (false, false);
     while let Some(opt) = rest.first() {
-        if opt == "--reason" {
+        if opt == "--timeout" {
+            if timeout.is_some() {
+                return Err(usage());
+            }
+            let [_, value, more @ ..] = rest else {
+                return Err(usage());
+            };
+            let parsed = (value.to_str())
+                .filter(|v| (1..=5).contains(&v.len()) && v.bytes().all(|c| c.is_ascii_digit()))
+                .and_then(|v| v.parse().ok())
+                .filter(|t| (1..=MAX_TIMEOUT).contains(t))
+                .ok_or_else(|| invalid_input("timeout"))?;
+            timeout = Some(parsed);
+            rest = more;
+        } else if opt == "--reason" {
             // At most once: a second `--reason` is refused by its field, with or without a value.
             if reason.is_some() {
                 return Err(invalid_input("reason"));
@@ -914,6 +926,7 @@ pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
             .ok_or_else(|| invalid_input("command"))?,
         _ => return Err(usage()),
     };
+    let mut timeout = timeout.unwrap_or(DEFAULT_TIMEOUT);
     // A stage's own cap, lock wait included (R10): `AP_CHECK_MAX_SECONDS`, a whole number of seconds
     // from 1; unset, empty or any other text changes nothing.
     if let Some(cap) = std::env::var("AP_CHECK_MAX_SECONDS")
@@ -1162,9 +1175,35 @@ pub(crate) fn code(status: ExitStatus) -> i32 {
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
-/// Kills `root`'s process group and any further group led by a living descendant found through
-/// `/proc/<pid>/stat` (never this process's own group), reading again until no new living
-/// descendant appears, at most 8 times. If `/proc` cannot be read, kills only `root`'s group.
+/// Returns further process groups (never 0, `own`, or `root`) holding a living descendant in
+/// `tree` whose leader is in `tree` or absent from `present` (confirmed dead or zombie). A leader
+/// listed in `present` outside `tree`—including one whose `stat` could not be read for any reason
+/// other than `NotFound` or failed to parse—is spared.
+fn groups_to_kill(
+    tree: &BTreeSet<u32>,
+    present: &BTreeSet<u32>,
+    procs: &[(u32, u32, u32)],
+    own: u32,
+    root: u32,
+) -> BTreeSet<u32> {
+    procs
+        .iter()
+        .filter(|&&(pid, _, g)| {
+            tree.contains(&pid)
+                && (tree.contains(&g) || !present.contains(&g))
+                && g > 0
+                && g != own
+                && g != root
+        })
+        .map(|&(_, _, g)| g)
+        .collect()
+}
+/// Kills `root`'s process group and any further group (never 0 or this process's own) containing
+/// a living descendant found through `/proc/<pid>/stat` whose leader is in `tree` or confirmed
+/// dead/zombie (absent from `/proc`, `NotFound` reading `stat`, or state `Z`). A leader listed in
+/// `/proc` whose `stat` fails to read for any other reason, or fails to parse, counts as present
+/// and its group is spared. Reads again until no new living descendant appears, at most 8 times;
+/// if `/proc` cannot be read, kills only `root`'s group.
 fn kill_tree(ctx: &Ctx, root: u32) {
     let own = rustix::process::getpgrp().as_raw_nonzero().get() as u32;
     if root == 0 || root == own {
@@ -1178,20 +1217,47 @@ fn kill_tree(ctx: &Ctx, root: u32) {
             }
             break;
         };
-        let procs: Vec<(u32, u32, u32)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let s = e.file_name().into_string().ok()?;
-                let pid = s
-                    .bytes()
-                    .all(|b| b.is_ascii_digit())
-                    .then(|| s.parse().ok())??;
-                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-                let mut f = stat.rsplit_once(')')?.1.split_whitespace();
-                let (st, ppid, pgrp) = (f.next()?, f.next()?, f.next()?);
-                (st != "Z").then(|| Some((pid, ppid.parse().ok()?, pgrp.parse().ok()?)))?
-            })
-            .collect();
+        let mut present = BTreeSet::new();
+        let mut procs: Vec<(u32, u32, u32)> = Vec::new();
+        for e in entries.flatten() {
+            let Ok(s) = e.file_name().into_string() else {
+                continue;
+            };
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(pid) = s.parse::<u32>() else {
+                continue;
+            };
+            match fs::read(format!("/proc/{pid}/stat")) {
+                Ok(stat_bytes) => {
+                    let stat = String::from_utf8_lossy(&stat_bytes);
+                    let parsed = stat.rsplit_once(')').and_then(|(_, rest)| {
+                        let mut f = rest.split_whitespace();
+                        let (st, ppid, pgrp) = (f.next()?, f.next()?, f.next()?);
+                        if st == "Z" {
+                            Some(None)
+                        } else {
+                            Some(Some((ppid.parse().ok()?, pgrp.parse().ok()?)))
+                        }
+                    });
+                    match parsed {
+                        Some(None) => {}
+                        Some(Some((ppid, pgrp))) => {
+                            present.insert(pid);
+                            procs.push((pid, ppid, pgrp));
+                        }
+                        None => {
+                            present.insert(pid);
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    present.insert(pid);
+                }
+            }
+        }
         let mut found_new = false;
         while procs.iter().fold(false, |a, &(p, pp, _)| {
             a | (tree.contains(&pp) && tree.insert(p))
@@ -1201,18 +1267,42 @@ fn kill_tree(ctx: &Ctx, root: u32) {
         if killed_root && !found_new {
             break;
         }
-        let groups: BTreeSet<u32> = procs
-            .iter()
-            .filter(|&&(pid, _, g)| {
-                tree.contains(&pid) && tree.contains(&g) && g > 0 && g != own && g != root
-            })
-            .map(|&(_, _, g)| g)
-            .collect();
+        let groups = groups_to_kill(&tree, &present, &procs, own, root);
         ctx.kill_group(root);
         killed_root = true;
         for pgid in groups {
             ctx.kill_group(pgid);
         }
+    }
+}
+#[cfg(test)]
+mod kill_tree_tests {
+    use super::*;
+    #[test]
+    fn groups_to_kill_spares_unreadable_and_outside_leaders() {
+        let own = 10;
+        let root = 20;
+        let tree = BTreeSet::from([root, 21, 22, 23, 24, 25]);
+        // 30: present but not in procs (unreadable stat) -> spared
+        // 40: present and in procs outside tree -> spared
+        // 50: absent from present (confirmed dead/zombie) -> killed
+        // 22: in tree -> killed
+        let present = BTreeSet::from([own, root, 21, 22, 23, 24, 25, 30, 40]);
+        let procs = vec![
+            (21, root, 30),
+            (22, root, 22),
+            (23, root, 40),
+            (24, root, 50),
+            (25, root, own),
+            (40, 1, 40),
+        ];
+        assert_eq!(
+            groups_to_kill(&tree, &present, &procs, own, root),
+            BTreeSet::from([22, 50])
+        );
+        // g == 0 and g == root are never returned.
+        let special = vec![(21, root, 0), (22, root, root)];
+        assert!(groups_to_kill(&tree, &present, &special, own, root).is_empty());
     }
 }
 /// Waits for `child` until `deadline`; at it, kills the child's process group and returns None.
@@ -1578,6 +1668,8 @@ pub enum Place {
     },
     Cloud {
         probe: Probe,
+        /// The PC's probe readings when the PC answered before fallback to `cloud` (R15).
+        pc_probe: Option<Probe>,
         head: Option<String>,
         reason: &'static str,
     },
@@ -1897,6 +1989,7 @@ fn place_after_pc_detailed(
         (
             Place::Cloud {
                 probe: mut cloud_probe,
+                pc_probe: _,
                 head,
                 reason,
             },
@@ -1906,6 +1999,7 @@ fn place_after_pc_detailed(
             (
                 Place::Cloud {
                     probe: cloud_probe,
+                    pc_probe: probe,
                     head,
                     reason,
                 },
@@ -1925,8 +2019,8 @@ enum Unsynced {
     Refused(String),
 }
 /// Brings the engine of a worker to this host's (R19): under the deliver lock (not waited for), the
-/// reviewed-attempt gated push of `specs/ap/deliver.md` R62, R63 and R69 once, under the timer's limits
-/// (R41, no Lead `by`), then one probe, whose answer names the worktree's engine.
+/// plain copy of `specs/ap/deliver.md` R62 and R63 once (guarded by the local reviewed-attempt gate),
+/// then one probe, whose answer names the worktree's engine.
 fn sync_engine(
     s: &mut impl System,
     env: &[(String, String)],
@@ -1951,12 +2045,7 @@ fn sync_engine(
             store_req: p.store_req,
             env,
             scratch: p.scratch,
-            by: &json!("timer:ap-check"),
-            reason: &Value::Null,
-            default_repo: p.repository,
-            enforce_timer_limits: true,
             expected_pin: p.pin,
-            close_dead_first: true,
         },
     );
     drop(deliver_lock);
@@ -2873,18 +2962,6 @@ fn place_cloud<S: System>(
         }
     }
     let already_up = |st: &str| matches!(st, "RUNNING" | "PROVISIONING" | "STAGING");
-    // Do not wake a stopped/stopping VM when timer limits over all `cloud` host attempts suppress
-    // an automatic push (R4, R19): waking it would only fail suppressed.
-    if !already_up(&desc.status)
-        && let Some(pin) = p.pin
-        && let Some(limit_code) =
-            crate::deliver::remote_pin_suppressed(s, p.store_req, "cloud", pin)
-    {
-        note(&format!(
-            "check: cloud engine sync refused (pre_wake: {limit_code})"
-        ));
-        return (Place::Here("cloud_engine_differs", None), None);
-    }
     while desc.status == "STOPPING" {
         let now = s.now();
         if now >= wait_end {
@@ -3107,6 +3184,7 @@ fn place_cloud<S: System>(
     } else {
         Place::Cloud {
             probe: ans.probe,
+            pc_probe: None,
             head: ans.head,
             reason: pc_reason,
         }
@@ -3539,6 +3617,7 @@ fn here_once(call: &Call, tree: &Tree, lock: &str, deadline: Instant, collect: b
 }
 
 const STAGE_LOCK: &str = "lock";
+const STAGE_LOCKED_SWEEP_AGE: Duration = Duration::from_secs(15 * 60);
 const STAGE_SWEEP_AGE: Duration = Duration::from_secs(6 * 3600);
 const STAGE_UNLOCKED_SWEEP_AGE: Duration = Duration::from_secs(25 * 3600);
 const STAGE_SWEEP_LIMIT: usize = 50;
@@ -3646,8 +3725,9 @@ fn try_lock_existing_stage(path: &Path) -> Option<Option<File>> {
 }
 
 /// Removes left `ap-check.<uuid>`, `ap-check.<pid>.<n>`, and `ap-stage.<uuid>` staging
-/// directories older than 6 hours (25 hours for `ap-stage.<uuid>` without a `lock` file), owned by
-/// the effective user, not links, and unlocked or without a `lock` file (R51).
+/// directories owned by the effective user and not links: older than 15 minutes when `lock`
+/// exists and can be flocked, else without a `lock` file older than 6 hours (25 hours for
+/// `ap-stage.<uuid>`) (R51).
 pub(crate) fn sweep_left_stages(ctx: &Ctx, temp: &Path) {
     use std::os::unix::fs::MetadataExt;
     let Ok(entries) = fs::read_dir(temp) else {
@@ -3679,13 +3759,17 @@ pub(crate) fn sweep_left_stages(ctx: &Ctx, temp: &Path) {
         let Ok(age) = now.duration_since(modified) else {
             continue;
         };
-        if age <= STAGE_SWEEP_AGE {
+        if age <= STAGE_LOCKED_SWEEP_AGE {
             continue;
         }
         let Some(lock) = try_lock_existing_stage(&path) else {
             continue;
         };
-        if kind == StageKind::Run && lock.is_none() && age <= STAGE_UNLOCKED_SWEEP_AGE {
+        let unlocked_age = match kind {
+            StageKind::Check => STAGE_SWEEP_AGE,
+            StageKind::Run => STAGE_UNLOCKED_SWEEP_AGE,
+        };
+        if lock.is_none() && age <= unlocked_age {
             continue;
         }
         let _lock = lock;
@@ -3772,12 +3856,6 @@ pub(crate) fn payload(
     fs::create_dir(&parts).map_err(|_| "stage")?;
     let dir = tree.dir.as_str();
     fs::write(parts.join("head"), &tree.head).map_err(|_| "stage")?;
-    let known = pc_head
-        .filter(|h| git(ctx, dir, &["cat-file", "-e", &format!("{h}^{{commit}}")]).is_some());
-    let needed = match known {
-        Some(h) => git(ctx, dir, &["merge-base", "--is-ancestor", "HEAD", h]).is_none(),
-        None => true,
-    };
     let mut members = vec![
         "head",
         "index-info",
@@ -3785,6 +3863,23 @@ pub(crate) fn payload(
         "global-excludes",
         "tree.tar",
     ];
+    if let Some(base) = git(
+        ctx,
+        dir,
+        &["merge-base", "refs/remotes/origin/main", "HEAD"],
+    )
+    .and_then(line)
+    .filter(|b| hex40(b))
+    {
+        fs::write(parts.join("base"), base).map_err(|_| "stage")?;
+        members.push("base");
+    }
+    let known = pc_head
+        .filter(|h| git(ctx, dir, &["cat-file", "-e", &format!("{h}^{{commit}}")]).is_some());
+    let needed = match known {
+        Some(h) => git(ctx, dir, &["merge-base", "--is-ancestor", "HEAD", h]).is_none(),
+        None => true,
+    };
     if needed {
         let file = parts.join("head.bundle");
         let file = file.to_str().ok_or("stage")?;
@@ -3858,6 +3953,7 @@ pub(crate) fn payload(
     if !tar(words) {
         return Err("tar");
     }
+    let _ = fs::remove_dir_all(&parts);
     Ok(out)
 }
 
@@ -3867,7 +3963,6 @@ pub(crate) fn payload(
 pub struct Filter {
     marker: Vec<u8>,
     pending: Vec<u8>,
-    done: bool,
     pub status: Option<i32>,
     pub min_wsl_available_mb: Option<u64>,
     pub queue_timeout: bool,
@@ -3877,65 +3972,74 @@ impl Filter {
         Filter {
             marker: format!("\0ap-check {nonce} ").into_bytes(),
             pending: vec![],
-            done: false,
             status: None,
             min_wsl_available_mb: None,
             queue_timeout: false,
         }
     }
     /// The bytes to pass on now; a tail that may begin the status line is held back.
+    /// Keeps scanning to EOF so only the last matching trailer decides the result.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
-        if self.done {
-            return vec![];
-        }
         self.pending.extend_from_slice(chunk);
         let m = self.marker.len();
-        if let Some(i) = self.pending.windows(m).position(|w| w == self.marker) {
-            let emit = self.pending[..i].to_vec();
-            let tail = &self.pending[i + m..];
-            if let Some(nl) = tail.iter().position(|b| *b == b'\n') {
-                if &tail[..nl] == b"queue_timeout -" {
-                    self.queue_timeout = true;
-                    self.done = true;
-                    self.pending.clear();
-                    return emit;
-                }
-                let fields = std::str::from_utf8(&tail[..nl])
-                    .ok()
-                    .and_then(|s| s.split_once(' '))
-                    .and_then(|(status, low)| {
-                        let status = status
-                            .parse::<i32>()
+        let mut emit = Vec::new();
+        loop {
+            if let Some(i) = self.pending.windows(m).position(|w| w == self.marker) {
+                emit.extend_from_slice(&self.pending[..i]);
+                let tail = &self.pending[i + m..];
+                if let Some(nl) = tail.iter().position(|b| *b == b'\n') {
+                    if &tail[..nl] == b"queue_timeout -" {
+                        self.queue_timeout = true;
+                        self.status = None;
+                        self.min_wsl_available_mb = None;
+                    } else {
+                        let fields = std::str::from_utf8(&tail[..nl])
                             .ok()
-                            .filter(|s| (0..=255).contains(s))?;
-                        let low = match low {
-                            "-" => None,
-                            mb if !mb.is_empty() && mb.bytes().all(|c| c.is_ascii_digit()) => {
-                                Some(mb.parse::<u64>().ok()?)
-                            }
-                            _ => return None,
-                        };
-                        Some((status, low))
-                    });
-                self.status = fields.map(|f| f.0);
-                self.min_wsl_available_mb = fields.and_then(|f| f.1);
-                self.done = true;
-                self.pending.clear();
-            } else {
+                            .and_then(|s| s.split_once(' '))
+                            .and_then(|(status, low)| {
+                                let status = status
+                                    .parse::<i32>()
+                                    .ok()
+                                    .filter(|s| (0..=255).contains(s))?;
+                                let low = match low {
+                                    "-" => None,
+                                    mb if !mb.is_empty()
+                                        && mb.bytes().all(|c| c.is_ascii_digit()) =>
+                                    {
+                                        Some(mb.parse::<u64>().ok()?)
+                                    }
+                                    _ => return None,
+                                };
+                                Some((status, low))
+                            });
+                        self.queue_timeout = false;
+                        self.status = fields.map(|f| f.0);
+                        self.min_wsl_available_mb = fields.and_then(|f| f.1);
+                    }
+                    self.pending.drain(..i + m + nl + 1);
+                    continue;
+                }
                 self.pending.drain(..i);
+                return emit;
             }
+            let most = (m - 1).min(self.pending.len());
+            let keep = (1..=most)
+                .rev()
+                .find(|k| self.pending.ends_with(&self.marker[..*k]))
+                .unwrap_or(0);
+            let cut = self.pending.len() - keep;
+            emit.extend(self.pending.drain(..cut));
             return emit;
         }
-        let most = (m - 1).min(self.pending.len());
-        let keep = (1..=most)
-            .rev()
-            .find(|k| self.pending.ends_with(&self.marker[..*k]))
-            .unwrap_or(0);
-        let cut = self.pending.len() - keep;
-        self.pending.drain(..cut).collect()
     }
     /// At the end of the stream: what was held back, unless it was the status line.
+    /// An unterminated final trailer fails closed instead of leaving an earlier one standing.
     pub fn finish(&mut self) -> Vec<u8> {
+        if self.pending.starts_with(&self.marker) {
+            self.status = None;
+            self.min_wsl_available_mb = None;
+            self.queue_timeout = false;
+        }
         std::mem::take(&mut self.pending)
     }
 }
@@ -4463,6 +4567,26 @@ fn skipped_ids(rest: &[u8]) -> Named {
     }
 }
 
+const DEFAULT_POLICY_FILE: &str = "/etc/agent-platform/policy.json";
+
+/// Returns `path` as a UTF-8 string when it is present, non-empty, and differs from the default policy path.
+fn non_default_policy_path(path: Option<&Path>) -> Option<String> {
+    path.map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty() && p != DEFAULT_POLICY_FILE)
+}
+
+/// Serializes the PC's probe readings preserved across a cloud fallback (R15).
+fn probe_json(p: &Probe) -> Value {
+    json!({
+        "cpus": p.cpus,
+        "load": p.load_value(),
+        "wsl_available_mb": p.wsl_mb,
+        "windows_available_mb": p.windows_mb,
+        "windows_unknown": p.windows_unknown,
+        "available_mb": p.available_mb(),
+    })
+}
+
 /// The record line (R15); a write that fails is said on standard error and changes no exit status.
 /// A row the door appends for a call the PC ran has `door`: the stage's run record and the head
 /// the stage sent, its `run` and `head_reported`.
@@ -4481,6 +4605,8 @@ fn record(
     call: &Call,
     exit: i32,
     probe: Option<&Probe>,
+    pc_probe: Option<&Probe>,
+    policy_file: Option<&Path>,
     min_wsl_available_mb: Option<u64>,
     lock_wait: Option<f64>,
     failed: Option<Vec<String>>,
@@ -4510,6 +4636,14 @@ fn record(
         "lock_wait_seconds": lock_wait,
         "failed_tests": failed,
     });
+    if host == "cloud"
+        && let Some(pc) = pc_probe
+    {
+        line["pc_probe"] = probe_json(pc);
+    }
+    if let Some(pf) = non_default_policy_path(policy_file) {
+        line["policy_file"] = json!(pf);
+    }
     if let Some(cloud_reason) = cloud_reason {
         line["cloud_reason"] = json!(cloud_reason);
     }
@@ -4547,6 +4681,8 @@ pub(crate) struct Reported<'a> {
     /// What the door's probe read for the `check` request that gave the call, None where it was
     /// not probed or the probe did not answer.
     pub probe: Option<&'a Probe>,
+    /// The policy file the door actually loaded (`System::policy_file`), None when using default.
+    pub policy_file: Option<&'a Path>,
 }
 /// The row of a call the door left to the stage, appended by the door from the stage's report (R15):
 /// host `local`, or `not_run` when the command did not start, what the door's probe read,
@@ -4582,6 +4718,9 @@ pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
         "run": r.run,
         "reported_by": "stage",
     });
+    if let Some(pf) = non_default_policy_path(r.policy_file) {
+        line["policy_file"] = json!(pf);
+    }
     if let Some(cloud_reason) = r.cloud_reason {
         line["cloud_reason"] = json!(cloud_reason);
     }
@@ -4640,18 +4779,18 @@ pub fn parse_valid_w3c_traceparent(raw: &str) -> Option<String> {
     Some(raw.to_owned())
 }
 
-/// Builds the POSIX environment prefix for the remote PC `bash -c` command (`check.rs:3195`).
+/// Builds the POSIX environment prefix for the remote PC `bash -c` command (`check.rs:4332`).
 /// Prepends validated 55-byte lowercase hex `TRACEPARENT` when present.
 pub fn format_pc_env_prefix(pc: &Pc, traceparent: Option<&str>) -> String {
     let valid_tp = traceparent.and_then(parse_valid_w3c_traceparent);
     match valid_tp {
         Some(tp) => format!(
-            "TRACEPARENT={tp} AP_MAX_SLOTS={} AP_CARGO_JOBS={} AP_SLOT_WAIT_SECONDS={}",
-            pc.max_slots, pc.cargo_jobs, pc.slot_wait_seconds
+            "TRACEPARENT={tp} AP_MAX_SLOTS={} AP_CARGO_JOBS={} AP_SLOT_WAIT_SECONDS={} AP_MIN_AVAILABLE_MB={}",
+            pc.max_slots, pc.cargo_jobs, pc.slot_wait_seconds, pc.min_available_mb
         ),
         None => format!(
-            "AP_MAX_SLOTS={} AP_CARGO_JOBS={} AP_SLOT_WAIT_SECONDS={}",
-            pc.max_slots, pc.cargo_jobs, pc.slot_wait_seconds
+            "AP_MAX_SLOTS={} AP_CARGO_JOBS={} AP_SLOT_WAIT_SECONDS={} AP_MIN_AVAILABLE_MB={}",
+            pc.max_slots, pc.cargo_jobs, pc.slot_wait_seconds, pc.min_available_mb
         ),
     }
 }
@@ -4899,6 +5038,7 @@ pub(crate) fn for_door(
         Ok(t) => t,
         Err(f) => return (Ended::Here(f.code), None, None),
     };
+    let policy_file = policy.clone();
     let configured = match policy::policy(&PolicyAt(policy))
         .and_then(|v| v.map_or(Ok(None), |v| all_hosts(&v)))
     {
@@ -4955,6 +5095,8 @@ pub(crate) fn for_door(
                             call,
                             exit,
                             probe,
+                            None,
+                            policy_file.as_deref(),
                             low,
                             None,
                             failed,
@@ -5009,6 +5151,8 @@ pub(crate) fn for_door(
                             exit,
                             Some(&probe),
                             None,
+                            policy_file.as_deref(),
+                            None,
                             None,
                             Some(failed),
                             Some(door),
@@ -5021,6 +5165,7 @@ pub(crate) fn for_door(
         }
         Place::Cloud {
             probe,
+            pc_probe,
             head,
             reason: pc_reason,
         } => {
@@ -5044,6 +5189,8 @@ pub(crate) fn for_door(
                             call,
                             exit,
                             Some(&probe),
+                            pc_probe.as_ref(),
+                            policy_file.as_deref(),
                             low,
                             None,
                             failed,
@@ -5075,6 +5222,8 @@ pub(crate) fn for_door(
                             call,
                             exit,
                             Some(&probe),
+                            pc_probe.as_ref(),
+                            policy_file.as_deref(),
                             None,
                             None,
                             Some(failed),
@@ -5515,98 +5664,133 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         say_not_run(reason, false);
         ("not_run", Some(reason), 75, None, None)
     };
-    let (probe, low, cloud_reason, (host, reason, exit, lock_wait, failed)) = match &configured {
-        _ if call.here => (None, None, None, local("here_asked")),
-        None => (None, None, None, local("no_pc_in_policy")),
-        Some(configured) => {
-            let pin = worktree_engine(&ctx, &tree.dir);
-            let store_req = json!({});
-            let scratch = ctx.temp_dir();
-            let placement = Placement {
-                key: &key,
-                pin: pin.as_deref(),
-                repository: &tree.repository,
-                store_req: &store_req,
-                deadline,
-                scratch: &scratch,
-            };
-            let (placed, cloud_reason, ran) =
-                place_and_run(&ctx, configured, &placement, &call, &tree);
-            match placed {
-                Place::Here(reason, probe) => (probe, None, cloud_reason, fallback(reason)),
-                Place::Pc { probe, .. } => match ran.unwrap_or(Err(PcErr::Lost)) {
-                    Ok((exit, low, _, failed)) => {
-                        let reason = (exit == 124).then_some("pc_cmd_timeout");
-                        (Some(probe), low, None, ("pc", reason, exit, None, failed))
+    let (probe, pc_probe, low, cloud_reason, (host, reason, exit, lock_wait, failed)) =
+        match &configured {
+            _ if call.here => (None, None, None, None, local("here_asked")),
+            None => (None, None, None, None, local("no_pc_in_policy")),
+            Some(configured) => {
+                let pin = worktree_engine(&ctx, &tree.dir);
+                let store_req = json!({});
+                let scratch = ctx.temp_dir();
+                let placement = Placement {
+                    key: &key,
+                    pin: pin.as_deref(),
+                    repository: &tree.repository,
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                };
+                let (placed, cloud_reason, ran) =
+                    place_and_run(&ctx, configured, &placement, &call, &tree);
+                match placed {
+                    Place::Here(reason, probe) => {
+                        (probe, None, None, cloud_reason, fallback(reason))
                     }
-                    Err(PcErr::Lost) => (Some(probe), None, cloud_reason, fallback("pc_lost")),
-                    Err(PcErr::QueueTimeout) => (
-                        Some(probe),
-                        None,
-                        cloud_reason,
-                        fallback("pc_queue_timeout"),
-                    ),
-                    Err(PcErr::Dropped { exit, failed }) => {
-                        ctx.say(&format!(
-                            "check: pc: pc_ssh_dropped ({} failed tests seen)",
-                            failed.len()
-                        ));
-                        (
+                    Place::Pc { probe, .. } => match ran.unwrap_or(Err(PcErr::Lost)) {
+                        Ok((exit, low, _, failed)) => {
+                            let reason = (exit == 124).then_some("pc_cmd_timeout");
+                            (
+                                Some(probe),
+                                None,
+                                low,
+                                None,
+                                ("pc", reason, exit, None, failed),
+                            )
+                        }
+                        Err(PcErr::Lost) => {
+                            (Some(probe), None, None, cloud_reason, fallback("pc_lost"))
+                        }
+                        Err(PcErr::QueueTimeout) => (
                             Some(probe),
                             None,
                             None,
-                            ("pc", Some("pc_ssh_dropped"), exit, None, Some(failed)),
-                        )
-                    }
-                },
-                Place::Cloud {
-                    probe,
-                    head,
-                    reason: pc_reason,
-                } => {
-                    if let Some(cloud) = &configured.cloud {
-                        let cloud_pc = cloud.as_pc();
-                        say(&on_host_line("cloud", &probe));
-                        match on_pc(
-                            &ctx,
-                            &cloud_pc,
-                            &call,
-                            &tree,
-                            &key,
-                            head.as_deref(),
-                            deadline,
-                        ) {
-                            Ok((exit, low, _, failed)) => (
+                            cloud_reason,
+                            fallback("pc_queue_timeout"),
+                        ),
+                        Err(PcErr::Dropped { exit, failed }) => {
+                            ctx.say(&format!(
+                                "check: pc: pc_ssh_dropped ({} failed tests seen)",
+                                failed.len()
+                            ));
+                            (
                                 Some(probe),
-                                low,
                                 None,
-                                ("cloud", Some(pc_reason), exit, None, failed),
-                            ),
-                            Err(PcErr::Lost) => (Some(probe), None, None, fallback("cloud_lost")),
-                            Err(PcErr::QueueTimeout) => {
-                                (Some(probe), None, None, fallback("cloud_queue_timeout"))
-                            }
-                            Err(PcErr::Dropped { exit, failed }) => {
-                                ctx.say(&format!(
-                                    "check: cloud: cloud_ssh_dropped ({} failed tests seen)",
-                                    failed.len()
-                                ));
-                                (
-                                    Some(probe),
-                                    None,
-                                    None,
-                                    ("cloud", Some("cloud_ssh_dropped"), exit, None, Some(failed)),
-                                )
-                            }
+                                None,
+                                None,
+                                ("pc", Some("pc_ssh_dropped"), exit, None, Some(failed)),
+                            )
                         }
-                    } else {
-                        (Some(probe), None, None, fallback("cloud_unreachable"))
+                    },
+                    Place::Cloud {
+                        probe,
+                        pc_probe,
+                        head,
+                        reason: pc_reason,
+                    } => {
+                        if let Some(cloud) = &configured.cloud {
+                            let cloud_pc = cloud.as_pc();
+                            say(&on_host_line("cloud", &probe));
+                            match on_pc(
+                                &ctx,
+                                &cloud_pc,
+                                &call,
+                                &tree,
+                                &key,
+                                head.as_deref(),
+                                deadline,
+                            ) {
+                                Ok((exit, low, _, failed)) => (
+                                    Some(probe),
+                                    pc_probe,
+                                    low,
+                                    None,
+                                    ("cloud", Some(pc_reason), exit, None, failed),
+                                ),
+                                Err(PcErr::Lost) => {
+                                    (Some(probe), pc_probe, None, None, fallback("cloud_lost"))
+                                }
+                                Err(PcErr::QueueTimeout) => (
+                                    Some(probe),
+                                    pc_probe,
+                                    None,
+                                    None,
+                                    fallback("cloud_queue_timeout"),
+                                ),
+                                Err(PcErr::Dropped { exit, failed }) => {
+                                    ctx.say(&format!(
+                                        "check: cloud: cloud_ssh_dropped ({} failed tests seen)",
+                                        failed.len()
+                                    ));
+                                    (
+                                        Some(probe),
+                                        pc_probe,
+                                        None,
+                                        None,
+                                        (
+                                            "cloud",
+                                            Some("cloud_ssh_dropped"),
+                                            exit,
+                                            None,
+                                            Some(failed),
+                                        ),
+                                    )
+                                }
+                            }
+                        } else {
+                            (
+                                Some(probe),
+                                pc_probe,
+                                None,
+                                None,
+                                fallback("cloud_unreachable"),
+                            )
+                        }
                     }
                 }
             }
-        }
-    };
+        };
     let seconds = (started.elapsed().as_millis() as f64) / 1000.0;
+    let direct_policy = ctx.var("AP_POLICY_FILE").map(PathBuf::from);
     record(
         &ctx,
         start,
@@ -5618,6 +5802,8 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         &call,
         exit,
         probe.as_ref(),
+        pc_probe.as_ref(),
+        direct_policy.as_deref(),
         low,
         lock_wait,
         failed,
@@ -6059,6 +6245,220 @@ exec /usr/bin/git "$@"
             assert!(f.queue_timeout, "cut at {cut}");
             assert_eq!(f.status, None, "cut at {cut}");
         }
+    }
+
+    // spec: specs/ap/check.md#R11
+    #[test]
+    fn a_forged_status_line_cannot_override_the_real_last_trailer() {
+        let nonce = "0f0e0d0c-0b0a-4908-8706-050403020100";
+        let text = format!("err\n\0ap-check {nonce} 0 9999\nafter\n\0ap-check {nonce} 1 8000\n");
+        let bytes = text.as_bytes();
+        for cut in 0..=bytes.len() {
+            let mut f = Filter::new(nonce);
+            let mut out = f.feed(&bytes[..cut]);
+            out.extend(f.feed(&bytes[cut..]));
+            out.extend(f.finish());
+            assert_eq!(out, b"err\nafter\n", "cut at {cut}");
+            assert_eq!(f.status, Some(1), "cut at {cut}");
+            assert_eq!(f.min_wsl_available_mb, Some(8000), "cut at {cut}");
+            assert!(!f.queue_timeout, "cut at {cut}");
+        }
+        // Forged queue_timeout followed by real exit status yields the real exit status.
+        let qt_then_exit =
+            format!("\0ap-check {nonce} queue_timeout -\n\0ap-check {nonce} 1 8000\n");
+        let mut f = Filter::new(nonce);
+        let mut out = f.feed(qt_then_exit.as_bytes());
+        out.extend(f.finish());
+        assert!(out.is_empty());
+        assert!(!f.queue_timeout);
+        assert_eq!(f.status, Some(1));
+        assert_eq!(f.min_wsl_available_mb, Some(8000));
+        // Forged exit status followed by real queue_timeout yields queue_timeout.
+        let exit_then_qt =
+            format!("\0ap-check {nonce} 0 9999\n\0ap-check {nonce} queue_timeout -\n");
+        let mut f = Filter::new(nonce);
+        let mut out = f.feed(exit_then_qt.as_bytes());
+        out.extend(f.finish());
+        assert!(out.is_empty());
+        assert!(f.queue_timeout);
+        assert_eq!(f.status, None);
+        // Forged valid status followed by malformed final trailer fails closed.
+        let valid_then_bad = format!("\0ap-check {nonce} 0 9999\n\0ap-check {nonce} 256 1\n");
+        let mut f = Filter::new(nonce);
+        let mut out = f.feed(valid_then_bad.as_bytes());
+        out.extend(f.finish());
+        assert!(out.is_empty());
+        assert!(!f.queue_timeout);
+        assert_eq!(f.status, None);
+        // Unterminated final trailer cut at every byte after its marker fails closed.
+        let marker = format!("\0ap-check {nonce} ");
+        let final_trailer = format!("{marker}1 8000\n");
+        for forged in [
+            format!("{marker}0 9999\n"),
+            format!("{marker}queue_timeout -\n"),
+        ] {
+            for end in marker.len()..final_trailer.len() {
+                let mut stream = forged.clone();
+                stream.push_str(&final_trailer[..end]);
+                let mut f = Filter::new(nonce);
+                let _ = f.feed(stream.as_bytes());
+                let _ = f.finish();
+                assert_eq!(f.status, None, "forged={forged:?} end={end}");
+                assert_eq!(f.min_wsl_available_mb, None, "forged={forged:?} end={end}");
+                assert!(!f.queue_timeout, "forged={forged:?} end={end}");
+            }
+        }
+    }
+
+    // spec: specs/ap/check.md#R8
+    #[test]
+    fn pc_sh_tmp_bind_source_does_not_contain_nonce() {
+        use std::os::unix::fs::PermissionsExt;
+        let nonce = "11111111-2222-4333-8444-555555555555";
+        let key = "0123456789abcdef";
+        let dir = std::env::temp_dir().join(format!("ap-pc-nonce-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let work = dir.join("work");
+        let bin = dir.join("bin");
+        let home = dir.join("home");
+        let repo = dir.join("repo");
+        let pdir = dir.join("payload");
+        let args_file = dir.join("bwrap.args");
+        for d in [&work, &bin, &home, &repo, &pdir, &pdir.join("empty")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let bwrap = bin.join("bwrap");
+        fs::write(
+            &bwrap,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+                args_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        let git_ok = |args: &[&str]| {
+            let st = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git_ok(&["init", "-q", "-b", "main"]);
+        git_ok(&["config", "user.email", "test@example.invalid"]);
+        git_ok(&["config", "user.name", "Test"]);
+        git_ok(&["commit", "-q", "--allow-empty", "-m", "init"]);
+        let head = String::from_utf8(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        fs::write(pdir.join("head"), head).unwrap();
+        git_ok(&[
+            "bundle",
+            "create",
+            pdir.join("head.bundle").to_str().unwrap(),
+            "HEAD",
+        ]);
+        for name in ["exclude", "global-excludes", "index-info"] {
+            fs::write(pdir.join(name), "").unwrap();
+        }
+        assert!(
+            Command::new("tar")
+                .current_dir(&pdir)
+                .args(["-cf", "tree.tar", "-C", "empty", "."])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("tar")
+                .current_dir(&pdir)
+                .args([
+                    "-cf",
+                    "payload.tar",
+                    "head",
+                    "head.bundle",
+                    "exclude",
+                    "global-excludes",
+                    "index-info",
+                    "tree.tar",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let payload = fs::File::open(pdir.join("payload.tar")).unwrap();
+        let out = Command::new("bash")
+            .args([
+                "-c",
+                PC_SCRIPT,
+                "ap-check",
+                work.to_str().unwrap(),
+                key,
+                nonce,
+                "60",
+                "true",
+            ])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .stdin(payload)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "pc.sh failed: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let args_text = fs::read_to_string(&args_file).unwrap();
+        let args: Vec<&str> = args_text.lines().collect();
+        let tmp_bind = args
+            .windows(3)
+            .find(|w| w[0] == "--bind" && w[2] == "/tmp")
+            .map(|w| w[1])
+            .expect("pc.sh must bind a source directory to /tmp");
+        assert!(
+            !tmp_bind.contains(nonce),
+            "bound /tmp source must not contain nonce: {tmp_bind}"
+        );
+        assert!(
+            !args.iter().any(|a| a.contains(nonce)),
+            "no bwrap argument may contain nonce: {args:?}"
+        );
+        let repo_dir = work.join("repos").join(key);
+        let tree_dir = work.join("trees").join(key);
+        assert!(
+            !repo_dir.join("FETCH_HEAD").exists(),
+            "repo FETCH_HEAD must not exist after pc.sh run"
+        );
+        let mut stack = vec![repo_dir, tree_dir];
+        let nonce_bytes = nonce.as_bytes();
+        while let Some(cur) = stack.pop() {
+            for entry in fs::read_dir(&cur).unwrap() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Ok(bytes) = fs::read(&p) {
+                    assert!(
+                        !bytes.windows(nonce_bytes.len()).any(|w| w == nonce_bytes),
+                        "sandbox-visible file contains nonce: {}",
+                        p.display()
+                    );
+                }
+            }
+        }
+        assert!(
+            !std::path::Path::new(tmp_bind).exists(),
+            "random tmp dir must be cleaned up after exit: {tmp_bind}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // spec: specs/ap/check.md#R2
@@ -6599,10 +6999,7 @@ exec /usr/bin/git "$@"
         local_ont_bytes: Vec<u8>,
         local_ont_pin: String,
         accepted_review: bool,
-        prior_cloud_attempts: Vec<Value>,
         start_install_hosts: Vec<String>,
-        start_install_params: Vec<Value>,
-        close_install_outcomes: Vec<String>,
         open_finding_params: Vec<Value>,
         /// The `credit_pool` rows `ont get` answers, by native key (R35); any other is `unavailable`.
         credit_pools: BTreeMap<String, Value>,
@@ -6654,10 +7051,7 @@ exec /usr/bin/git "$@"
                 local_ont_bytes: b"fake-ont-binary".to_vec(),
                 local_ont_pin: pin.to_owned(),
                 accepted_review: true,
-                prior_cloud_attempts: vec![],
                 start_install_hosts: vec![],
-                start_install_params: vec![],
-                close_install_outcomes: vec![],
                 open_finding_params: vec![],
                 credit_pools: BTreeMap::new(),
                 held_hosts: std::collections::BTreeSet::new(),
@@ -6801,36 +7195,29 @@ exec /usr/bin/git "$@"
                 }
                 if argv.first().map(String::as_str) == Some("search") {
                     let clauses = input.pointer("/where/all").and_then(Value::as_array);
-                    let is_running = clauses.is_some_and(|a| {
-                        a.iter().any(|c| c == &json!({"eq": ["status", "running"]}))
-                    });
                     let has_commit = clauses.is_some_and(|a| {
                         a.iter()
                             .any(|c| c.pointer("/eq/0").and_then(Value::as_str) == Some("commit"))
                     });
                     let mut objects = vec![];
-                    if !is_running {
-                        if !has_commit {
-                            // Timer-limit search over all attempts of target `/usr/local/bin/ont`.
-                            objects.extend(self.prior_cloud_attempts.clone());
-                        } else if self.accepted_review {
-                            objects.push(json!({
-                                "id": crate::host::id("install", "local-1"),
-                                "head": {
-                                    "fields": {
-                                        "host": {"value": crate::host::id("host", "local")},
-                                        "status": {"value": "closed"},
-                                        "outcome": {"value": "installed"},
-                                        "started_at": {"value": "2026-12-09T01:00:00Z"},
-                                        "closed_at": {"value": "2026-12-09T01:01:00Z"},
-                                        "head": {"value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-                                        "review": {"value": crate::host::id("review", "rev-1")},
-                                        "reviews": {"value": [crate::host::id("review", "rev-1")]},
-                                        "repository": {"value": "park-kyungchan/lifecycle-platform"},
-                                    }
+                    if has_commit && self.accepted_review {
+                        objects.push(json!({
+                            "id": crate::host::id("install", "local-1"),
+                            "head": {
+                                "fields": {
+                                    "host": {"value": crate::host::id("host", "local")},
+                                    "status": {"value": "closed"},
+                                    "outcome": {"value": "installed"},
+                                    "commit": {"value": self.local_ont_pin},
+                                    "started_at": {"value": "2026-12-09T01:00:00Z"},
+                                    "closed_at": {"value": "2026-12-09T01:01:00Z"},
+                                    "head": {"value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                                    "review": {"value": crate::host::id("review", "rev-1")},
+                                    "reviews": {"value": [crate::host::id("review", "rev-1")]},
+                                    "repository": {"value": "park-kyungchan/lifecycle-platform"},
                                 }
-                            }));
-                        }
+                            }
+                        }));
                     }
                     let body = json!({
                         "status": "ok",
@@ -6858,7 +7245,6 @@ exec /usr/bin/git "$@"
                         {
                             self.start_install_hosts.push(h.to_owned());
                         }
-                        self.start_install_params.push(input["parameters"].clone());
                         let body = json!({
                             "status": "ok",
                             "result": {
@@ -6879,11 +7265,6 @@ exec /usr/bin/git "$@"
                         });
                     }
                     if action_type == "close_install" {
-                        if let Some(o) =
-                            input.pointer("/parameters/outcome").and_then(Value::as_str)
-                        {
-                            self.close_install_outcomes.push(o.to_owned());
-                        }
                         let body =
                             json!({"status": "ok", "result": {"outcome": "applied", "edits": []}})
                                 .to_string()
@@ -7241,14 +7622,17 @@ exec /usr/bin/git "$@"
                 0,
                 format!("SHA256 {}\nVERSION ont 0.1.0 {OLD}\n", "a".repeat(64)),
             ),
-            (0, "RESULT installed ok -\n".into()),
+            (0, "RESULT installed ok\n".into()),
             pc_probe(8192, NEW),
         ]);
         let (place, said, waited) = placed_within(&mut sys, 180, 2700);
         assert!(matches!(place, Place::Pc { .. }), "{place:?}");
         assert_eq!((said, waited), (vec![], 0));
-        assert_eq!(sys.start_install_hosts, ["pc"]);
-        assert_eq!(sys.close_install_outcomes, ["installed"]);
+        assert!(sys.start_install_hosts.is_empty());
+        assert!(sys.launches.iter().any(|(a, _)| {
+            a.get(1).map(String::as_str) == Some("ssh")
+                && a.iter().any(|w| w.contains("ap-deliver-pc "))
+        }));
     }
 
     // spec: specs/ap/check.md#R44
@@ -7309,14 +7693,14 @@ exec /usr/bin/git "$@"
                 0,
                 format!("SHA256 {}\nVERSION ont 0.1.0 {OLD}\n", "a".repeat(64)),
             ),
+            (1, "RESULT failed_restored sha256_mismatch\n".into()),
             pc_probe(8192, NEW),
         ]);
-        sys.accepted_review = false;
         let (place, said, waited) = placed_within(&mut sys, 180, 2700);
         assert_eq!(on_cloud_for(&place), Some("pc_engine_differs"), "{place:?}");
         assert_eq!(
             said,
-            ["check: pc engine sync refused (not_accepted: no_local_installed_attempt)"]
+            ["check: pc engine sync refused (failed_restored: sha256_mismatch)"]
         );
         assert_eq!(waited, 0);
         assert!(sys.start_install_hosts.is_empty());
@@ -7384,6 +7768,7 @@ exec /usr/bin/git "$@"
                     windows_mb: None,
                     windows_unknown: None,
                 },
+                pc_probe: None,
                 head: Some(head.into()),
                 reason: "pc_unreachable",
             }
@@ -7567,9 +7952,8 @@ exec /usr/bin/git "$@"
 
     // spec: specs/ap/check.md#R19
     // spec: specs/ap/deliver.md#R63
-    // spec: specs/ap/deliver.md#R69
     #[test]
-    fn cloud_engine_differs_runs_gated_push_then_places_or_falls_back_when_unaccepted() {
+    fn cloud_engine_differs_runs_plain_copy_then_places_or_falls_back_on_failure() {
         let scratch = std::env::temp_dir();
         let store_req = json!({});
         let old_pin = "0000000000000000000000000000000000000001";
@@ -7577,7 +7961,7 @@ exec /usr/bin/git "$@"
         let head = "2222222222222222222222222222222222222222";
         let hosts = FakeCloudSys::hosts_with_cloud(240);
 
-        // 1. Accepted local install -> gated push succeeds (host "cloud") -> re-probe matches -> Place::Cloud.
+        // 1. Plain copy succeeds (no install attempt) -> re-probe matches -> Place::Cloud.
         let mut sys = FakeCloudSys::new(new_pin);
         // Probe 1: old engine on cloud.
         sys.ssh_replies.push_back((
@@ -7590,10 +7974,8 @@ exec /usr/bin/git "$@"
             format!("SHA256 {}\nVERSION ont 0.1.0 {old_pin}\n", "a".repeat(64)),
         ));
         // deliver::PC_INSTALL_SCRIPT: reports installed.
-        sys.ssh_replies.push_back((
-            0,
-            "RESULT installed ok /home/apcheck/.cargo/bin/ont.before-aaaaaaaaaaaa\n".into(),
-        ));
+        sys.ssh_replies
+            .push_back((0, "RESULT installed ok\n".into()));
         // Re-probe: now reports new_pin!
         sys.ssh_replies.push_back((
             0,
@@ -7622,16 +8004,19 @@ exec /usr/bin/git "$@"
                     windows_mb: None,
                     windows_unknown: None,
                 },
+                pc_probe: None,
                 head: Some(head.into()),
                 reason: "pc_unreachable",
             }
         );
-        assert_eq!(sys.start_install_hosts, vec!["cloud"]);
-        assert_eq!(sys.close_install_outcomes, vec!["installed"]);
+        assert!(sys.start_install_hosts.is_empty());
+        assert!(sys.launches.iter().any(|(a, _)| {
+            a.get(1).map(String::as_str) == Some("ssh")
+                && a.iter().any(|w| w.contains("ap-deliver-pc "))
+        }));
 
-        // 2. No accepted local install -> review gate refuses push -> cloud_engine_differs with probe kept.
+        // 2. Push fails (sha256 mismatch) -> cloud_engine_differs with probe kept.
         let mut sys = FakeCloudSys::new(new_pin);
-        sys.accepted_review = false;
         sys.ssh_replies.push_back((
             0,
             format!("12 0.20 25165824 \nont 0.1.0 {old_pin}\n{head}\n"),
@@ -7640,6 +8025,8 @@ exec /usr/bin/git "$@"
             0,
             format!("SHA256 {}\nVERSION ont 0.1.0 {old_pin}\n", "a".repeat(64)),
         ));
+        sys.ssh_replies
+            .push_back((1, "RESULT failed_restored sha256_mismatch\n".into()));
         let deadline = sys.now() + Duration::from_secs(2700);
         let placed = place_hosts(
             &mut sys,
@@ -7970,217 +8357,6 @@ exec /usr/bin/git "$@"
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // spec: specs/ap/check.md#R4
-    // spec: specs/ap/check.md#R19
-    // Review N1 failing input B (reused from /tmp/gce-r2-repro.patch): after a cloud push at
-    // `new_pin` ends `failed_restored`, repeated calls with the PC off and VM stopped must
-    // NOT wake the VM (zero `gcloud start`/`resume` calls) and return `cloud_engine_differs`.
-    #[test]
-    fn cloud_suppressed_pin_never_wakes_stopped_vm_failing_input_b() {
-        let scratch = std::env::temp_dir();
-        let store_req = json!({});
-        let old_pin = "0000000000000000000000000000000000000001";
-        let new_pin = "1111111111111111111111111111111111111111";
-        let hosts = FakeCloudSys::hosts_with_cloud(240);
-        let mut sys = FakeCloudSys::new(new_pin);
-        sys.gcloud_describe = Ok(describe_json("TERMINATED", None, None));
-        sys.prior_cloud_attempts.push(json!({
-            "id": crate::host::id("install", "cloud-prev-fail"),
-            "head": {"fields": {
-                "host": {"value": crate::host::id("host", "cloud")},
-                "kind": {"value": "forward"},
-                "commit": {"value": new_pin},
-                "status": {"value": "closed"},
-                "outcome": {"value": "failed_restored"},
-                "started_at": {"value": "2026-12-09T02:00:00Z"},
-            }}
-        }));
-        let mut starts = 0usize;
-        for _ in 0..48 {
-            let before = sys.calls.len();
-            let deadline = sys.now() + Duration::from_secs(2700);
-            let p = place_hosts(
-                &mut sys,
-                &hosts,
-                &Placement {
-                    key: "0123456789abcdef",
-                    pin: Some(new_pin),
-                    repository: "park-kyungchan/lifecycle-platform",
-                    store_req: &store_req,
-                    deadline,
-                    scratch: &scratch,
-                },
-            );
-            assert_eq!(p, Place::Here("cloud_engine_differs", None));
-            starts += sys.calls[before..]
-                .iter()
-                .filter(|(prog, a)| {
-                    prog == "gcloud"
-                        && matches!(a.get(2).map(String::as_str), Some("start" | "resume"))
-                })
-                .count();
-            sys.clock += Duration::from_secs(900);
-            sys.wall += Duration::from_secs(900);
-        }
-        assert_eq!(starts, 0, "suppressed pin must never wake the stopped VM");
-
-        // Also holds when SUSPENDED (no gcloud resume).
-        sys.gcloud_describe = Ok(describe_json("SUSPENDED", None, None));
-        let before = sys.calls.len();
-        let deadline = sys.now() + Duration::from_secs(2700);
-        assert_eq!(
-            place_hosts(
-                &mut sys,
-                &hosts,
-                &Placement {
-                    key: "0123456789abcdef",
-                    pin: Some(new_pin),
-                    repository: "park-kyungchan/lifecycle-platform",
-                    store_req: &store_req,
-                    deadline,
-                    scratch: &scratch,
-                },
-            ),
-            Place::Here("cloud_engine_differs", None)
-        );
-        assert!(
-            sys.calls[before..].iter().all(|(prog, a)| {
-                prog != "gcloud"
-                    || !matches!(a.get(2).map(String::as_str), Some("start" | "resume"))
-            }),
-            "suppressed pin must not resume a SUSPENDED VM"
-        );
-
-        // Moving the worktree to a different pin (`old_pin`) while the newest ended cloud attempt
-        // failed (`failed_restored`) must ALSO skip waking the stopped VM (timer limits over all
-        // host attempts, R4/R19).
-        sys.gcloud_describe = Ok(describe_json("TERMINATED", None, None));
-        let before = sys.calls.len();
-        let mut notes = vec![];
-        let deadline = sys.now() + Duration::from_secs(2700);
-        assert_eq!(
-            place_hosts_noted(
-                &mut sys,
-                &hosts,
-                &Placement {
-                    key: "0123456789abcdef",
-                    pin: Some(old_pin),
-                    repository: "park-kyungchan/lifecycle-platform",
-                    store_req: &store_req,
-                    deadline,
-                    scratch: &scratch,
-                },
-                &mut |line| notes.push(line.to_owned()),
-            ),
-            Place::Here("cloud_engine_differs", None)
-        );
-        assert!(
-            sys.calls[before..].iter().all(|(prog, a)| {
-                prog != "gcloud"
-                    || !matches!(a.get(2).map(String::as_str), Some("start" | "resume"))
-            }),
-            "moved pin must not wake stopped VM while host is suppressed"
-        );
-        assert_eq!(
-            notes,
-            vec!["check: cloud engine sync refused (pre_wake: suppressed)"]
-        );
-
-        // `held_by_rollback` on the host also skips waking a stopped VM without starting it.
-        sys.prior_cloud_attempts.push(json!({
-            "id": crate::host::id("install", "cloud-rollback"),
-            "head": {"fields": {
-                "host": {"value": crate::host::id("host", "cloud")},
-                "kind": {"value": "rollback"},
-                "commit": {"value": old_pin},
-                "status": {"value": "closed"},
-                "outcome": {"value": "installed"},
-                "started_at": {"value": "2026-12-09T02:30:00Z"},
-            }}
-        }));
-        let before = sys.calls.len();
-        let mut notes = vec![];
-        let deadline = sys.now() + Duration::from_secs(2700);
-        assert_eq!(
-            place_hosts_noted(
-                &mut sys,
-                &hosts,
-                &Placement {
-                    key: "0123456789abcdef",
-                    pin: Some(new_pin),
-                    repository: "park-kyungchan/lifecycle-platform",
-                    store_req: &store_req,
-                    deadline,
-                    scratch: &scratch,
-                },
-                &mut |line| notes.push(line.to_owned()),
-            ),
-            Place::Here("cloud_engine_differs", None)
-        );
-        assert!(
-            sys.calls[before..].iter().all(|(prog, a)| {
-                prog != "gcloud"
-                    || !matches!(a.get(2).map(String::as_str), Some("start" | "resume"))
-            }),
-            "held_by_rollback must not wake stopped VM"
-        );
-        assert_eq!(
-            notes,
-            vec!["check: cloud engine sync refused (pre_wake: held_by_rollback)"]
-        );
-
-        // Once a newer `installed` attempt for `new_pin` clears suppression, `new_pin` wakes again
-        // (because the VM is already at `new_pin`) and a brand-new pin wakes normally too.
-        sys.prior_cloud_attempts.push(json!({
-            "id": crate::host::id("install", "cloud-lead-ok"),
-            "head": {"fields": {
-                "host": {"value": crate::host::id("host", "cloud")},
-                "kind": {"value": "forward"},
-                "commit": {"value": new_pin},
-                "status": {"value": "closed"},
-                "outcome": {"value": "installed"},
-                "started_at": {"value": "2026-12-09T03:00:00Z"},
-            }}
-        }));
-        sys.ssh_replies
-            .push_back((0, format!("12 0.15 25165824 \nont 0.1.0 {new_pin}\n")));
-        let deadline = sys.now() + Duration::from_secs(2700);
-        assert!(matches!(
-            place_hosts(
-                &mut sys,
-                &hosts,
-                &Placement {
-                    key: "0123456789abcdef",
-                    pin: Some(new_pin),
-                    repository: "park-kyungchan/lifecycle-platform",
-                    store_req: &store_req,
-                    deadline,
-                    scratch: &scratch,
-                },
-            ),
-            Place::Cloud { .. }
-        ));
-        let next_pin = "2222222222222222222222222222222222222222";
-        sys.ssh_replies
-            .push_back((0, format!("12 0.15 25165824 \nont 0.1.0 {next_pin}\n")));
-        let deadline = sys.now() + Duration::from_secs(2700);
-        assert!(matches!(
-            place_hosts(
-                &mut sys,
-                &hosts,
-                &Placement {
-                    key: "0123456789abcdef",
-                    pin: Some(next_pin),
-                    repository: "park-kyungchan/lifecycle-platform",
-                    store_req: &store_req,
-                    deadline,
-                    scratch: &scratch,
-                },
-            ),
-            Place::Cloud { .. }
-        ));
-    }
-
     // spec: specs/ap/deliver.md#R62
     // spec: specs/ap/check.md#R19
     #[test]
@@ -8233,95 +8409,6 @@ exec /usr/bin/git "$@"
             sys.calls
         );
         drop(held);
-    }
-
-    // spec: specs/ap/deliver.md#R41
-    // spec: specs/ap/deliver.md#R62
-    // spec: specs/ap/check.md#R19
-    #[test]
-    fn cloud_engine_push_enforces_timer_limits_and_uses_timer_by() {
-        let scratch = std::env::temp_dir();
-        let store_req = json!({});
-        let old_pin = "0000000000000000000000000000000000000001";
-        let new_pin = "1111111111111111111111111111111111111111";
-        let hosts = FakeCloudSys::hosts_with_cloud(240);
-
-        // 1. A prior cloud `failed_restored` attempt suppresses automatic ap check pushes.
-        let mut sys = FakeCloudSys::new(new_pin);
-        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
-        sys.prior_cloud_attempts.push(json!({
-            "id": crate::host::id("install", "cloud-prev-fail"),
-            "head": {
-                "fields": {
-                    "host": {"value": crate::host::id("host", "cloud")},
-                    "kind": {"value": "forward"},
-                    "commit": {"value": new_pin},
-                    "status": {"value": "closed"},
-                    "outcome": {"value": "failed_restored"},
-                    "started_at": {"value": "2026-12-09T02:00:00Z"},
-                }
-            }
-        }));
-        sys.ssh_replies
-            .push_back((0, format!("12 0.20 25165824 \nont 0.1.0 {old_pin}\n")));
-        sys.ssh_replies.push_back((
-            0,
-            format!("SHA256 {}\nVERSION ont 0.1.0 {old_pin}\n", "a".repeat(64)),
-        ));
-        let deadline = sys.now() + Duration::from_secs(2700);
-        let placed = place_hosts(
-            &mut sys,
-            &hosts,
-            &Placement {
-                key: "0123456789abcdef",
-                pin: Some(new_pin),
-                repository: "park-kyungchan/lifecycle-platform",
-                store_req: &store_req,
-                deadline,
-                scratch: &scratch,
-            },
-        );
-        assert!(matches!(
-            placed,
-            Place::Here("cloud_engine_differs", Some(_))
-        ));
-        assert!(
-            sys.start_install_hosts.is_empty(),
-            "suppressed push must not start a new install attempt"
-        );
-
-        // 2. When not suppressed, start_install uses automatic `timer:ap-check` `by` (no Lead override).
-        let mut sys = FakeCloudSys::new(new_pin);
-        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
-        sys.ssh_replies
-            .push_back((0, format!("12 0.20 25165824 \nont 0.1.0 {old_pin}\n")));
-        sys.ssh_replies.push_back((
-            0,
-            format!("SHA256 {}\nVERSION ont 0.1.0 {old_pin}\n", "a".repeat(64)),
-        ));
-        sys.ssh_replies.push_back((
-            0,
-            "RESULT installed ok /home/apcheck/.cargo/bin/ont.before-aaaaaaaaaaaa\n".into(),
-        ));
-        sys.ssh_replies
-            .push_back((0, format!("12 0.20 25165824 \nont 0.1.0 {new_pin}\n")));
-        let deadline = sys.now() + Duration::from_secs(2700);
-        let placed = place_hosts(
-            &mut sys,
-            &hosts,
-            &Placement {
-                key: "0123456789abcdef",
-                pin: Some(new_pin),
-                repository: "park-kyungchan/lifecycle-platform",
-                store_req: &store_req,
-                deadline,
-                scratch: &scratch,
-            },
-        );
-        assert!(matches!(placed, Place::Cloud { .. }), "{placed:?}");
-        assert_eq!(sys.start_install_params.len(), 1);
-        assert_eq!(sys.start_install_params[0]["by"], "timer:ap-check");
-        assert!(sys.start_install_params[0].get("reason").is_none());
     }
 
     // spec: specs/ap/check.md#R4
@@ -8934,13 +9021,14 @@ exec /usr/bin/git "$@"
         let new_pin = "1111111111111111111111111111111111111111";
         let hosts = FakeCloudSys::hosts_with_cloud(60);
 
-        // 1. Review gate refusal -> `not_accepted: no_local_installed_attempt`.
+        // 1. Failed push -> `failed_restored: sha256_mismatch`.
         let mut sys = FakeCloudSys::new(new_pin);
         sys.gcloud_describe = Ok(describe_json("RUNNING", None, None));
-        sys.accepted_review = false;
         sys.ssh_replies
             .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {old_pin}\n")));
         sys.ssh_replies.push_back((0, "ABSENT\n".into()));
+        sys.ssh_replies
+            .push_back((1, "RESULT failed_restored sha256_mismatch\n".into()));
         let mut notes = vec![];
         let deadline = sys.now() + Duration::from_secs(2700);
         let placed = place_hosts_noted(
@@ -8962,7 +9050,7 @@ exec /usr/bin/git "$@"
         ));
         assert_eq!(
             notes,
-            vec!["check: cloud engine sync refused (not_accepted: no_local_installed_attempt)"]
+            vec!["check: cloud engine sync refused (failed_restored: sha256_mismatch)"]
         );
 
         // 2. Deliver lock busy -> `deliver_lock_busy`.
@@ -9011,7 +9099,6 @@ exec /usr/bin/git "$@"
         // 3. Push installed, but re-probe still sees no `ont` -> `reprobe_mismatch`.
         let mut sys = FakeCloudSys::new(new_pin);
         sys.gcloud_describe = Ok(describe_json("RUNNING", None, None));
-        sys.accepted_review = true;
         sys.ssh_replies
             .push_back((0, "12 0.10 25165824 \n\n".into())); // initial probe: no ont
         sys.ssh_replies.push_back((0, "ABSENT\n".into())); // push probe
@@ -9430,112 +9517,6 @@ exec /usr/bin/git "$@"
 
     // spec: specs/ap/check.md#R4
     // spec: specs/ap/check.md#R19
-    // Review R1 finding 3: pre-wake suppression applies ONLY when a push would be needed. When
-    // the newest ended cloud attempt left the VM at the requested pin (e.g. `failed_restored` to
-    // P1 after a failed push of P2), the stopped VM must still wake and run without pushing.
-    #[test]
-    fn cloud_prewake_allows_wake_when_newest_ended_attempt_left_vm_at_pin() {
-        let scratch = std::env::temp_dir();
-        let store_req = json!({});
-        let p1 = "1111111111111111111111111111111111111111";
-        let p2 = "2222222222222222222222222222222222222222";
-        let hosts = FakeCloudSys::hosts_with_cloud(240);
-
-        // 1. Cloud attempts: installed P1 (02:00Z), then failed_restored P2 (from P1, to P1, 03:00Z).
-        // Worktree is back at P1 -> VM already holds P1, so it MUST wake and place on cloud.
-        let mut sys = FakeCloudSys::new(p1);
-        sys.gcloud_describe_seq
-            .push_back(Ok(describe_json("TERMINATED", None, None)));
-        sys.gcloud_describe = Ok(describe_json("RUNNING", Some("2026-12-09T04:00:00Z"), None));
-        sys.prior_cloud_attempts.push(json!({
-            "id": crate::host::id("install", "c1"),
-            "head": {"fields": {
-                "host": {"value": crate::host::id("host", "cloud")},
-                "kind": {"value": "forward"},
-                "commit": {"value": p1},
-                "status": {"value": "closed"},
-                "outcome": {"value": "installed"},
-                "started_at": {"value": "2026-12-09T02:00:00Z"},
-            }}
-        }));
-        sys.prior_cloud_attempts.push(json!({
-            "id": crate::host::id("install", "c2"),
-            "head": {"fields": {
-                "host": {"value": crate::host::id("host", "cloud")},
-                "kind": {"value": "forward"},
-                "commit": {"value": p2},
-                "from": {"value": p1},
-                "status": {"value": "closed"},
-                "outcome": {"value": "failed_restored"},
-                "to": {"value": p1},
-                "started_at": {"value": "2026-12-09T03:00:00Z"},
-            }}
-        }));
-        sys.ssh_replies
-            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {p1}\n")));
-        let mut notes = vec![];
-        let deadline = sys.now() + Duration::from_secs(2700);
-        let placed = place_hosts_noted(
-            &mut sys,
-            &hosts,
-            &Placement {
-                key: "0123456789abcdef",
-                pin: Some(p1),
-                repository: "park-kyungchan/lifecycle-platform",
-                store_req: &store_req,
-                deadline,
-                scratch: &scratch,
-            },
-            &mut |line| notes.push(line.to_owned()),
-        );
-        assert!(matches!(placed, Place::Cloud { .. }), "{placed:?}");
-        assert!(
-            sys.calls
-                .iter()
-                .any(|(prog, a)| prog == "gcloud" && a.get(2).map(String::as_str) == Some("start")),
-            "stopped VM already at P1 must wake"
-        );
-        assert!(
-            sys.start_install_hosts.is_empty(),
-            "no push should be attempted when VM already holds P1"
-        );
-        assert!(notes.is_empty(), "unexpected notes: {notes:?}");
-
-        // 2. With the exact same history, requesting P2 (which WOULD need a push) still skips
-        // waking the stopped VM with `pre_wake: suppressed`.
-        sys.gcloud_describe_seq
-            .push_back(Ok(describe_json("TERMINATED", None, None)));
-        let before = sys.calls.len();
-        let mut notes2 = vec![];
-        let deadline = sys.now() + Duration::from_secs(2700);
-        let placed2 = place_hosts_noted(
-            &mut sys,
-            &hosts,
-            &Placement {
-                key: "0123456789abcdef",
-                pin: Some(p2),
-                repository: "park-kyungchan/lifecycle-platform",
-                store_req: &store_req,
-                deadline,
-                scratch: &scratch,
-            },
-            &mut |line| notes2.push(line.to_owned()),
-        );
-        assert_eq!(placed2, Place::Here("cloud_engine_differs", None));
-        assert!(
-            sys.calls[before..]
-                .iter()
-                .all(|(prog, a)| prog != "gcloud" || a.get(2).map(String::as_str) != Some("start")),
-            "requesting P2 must stay suppressed before wake"
-        );
-        assert_eq!(
-            notes2,
-            vec!["check: cloud engine sync refused (pre_wake: suppressed)"]
-        );
-    }
-
-    // spec: specs/ap/check.md#R4
-    // spec: specs/ap/check.md#R19
     // Review R1 finding 4: every `cloud_unreachable` fallback emits one stderr note naming the
     // stage (`ping`, `probe`, `push`, `reprobe`) and seconds since wake.
     #[test]
@@ -9791,6 +9772,19 @@ exec /usr/bin/git "$@"
             command_scope(&s(&["./check", "python", "--jobs", "4"])),
             "resolved"
         );
+        assert_eq!(
+            command_scope(&s(&["./check", "python", "--part", "1/2"])),
+            "filtered"
+        );
+        assert_eq!(
+            command_scope(&s(&["./check", "python", "--jobs", "4", "--part", "1/2"])),
+            "filtered"
+        );
+        assert_eq!(
+            command_scope(&s(&["./check", "python", "--part", "1/2", "--jobs", "4"])),
+            "filtered"
+        );
+        assert_eq!(command_scope(&s(&["./check", "shell"])), "filtered");
         assert_eq!(command_scope(&s(&["./check", "lint"])), "resolved");
         assert_eq!(
             command_scope(&s(&["./check", "test", "--shard", "check"])),
@@ -9820,6 +9814,11 @@ exec /usr/bin/git "$@"
         let filtered = json!({"repository": repo, "head": head, "dirty": false, "scope": "filtered", "exit": 0}).to_string();
         assert_eq!(
             verify_ready_in_log(&filtered, repo, head),
+            Err("no_clean_passing_check")
+        );
+        let part_row = json!({"repository": repo, "head": head, "dirty": false, "scope": command_scope(&s(&["./check", "python", "--part", "1/2"])), "exit": 0}).to_string();
+        assert_eq!(
+            verify_ready_in_log(&part_row, repo, head),
             Err("no_clean_passing_check")
         );
         let bad_hr = json!({"repository": repo, "head": head, "head_reported": 123, "dirty": false, "scope": "full", "exit": 0}).to_string();
@@ -10233,6 +10232,210 @@ exec /usr/bin/git "$@"
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // spec: specs/ap/check.md#R51
+    #[test]
+    fn r51_sweep_uses_15_minute_age_for_free_locks() {
+        use rustix::fs::{FlockOperation, flock};
+
+        let dir = std::env::temp_dir().join(format!(
+            "ap-check-sweep-15m-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let m5 = SystemTime::now() - Duration::from_secs(5 * 60);
+        let m16 = SystemTime::now() - Duration::from_secs(16 * 60);
+        let h26 = SystemTime::now() - Duration::from_secs(26 * 3600);
+        let set_mtime = |path: &Path, at: SystemTime| {
+            File::open(path).unwrap().set_modified(at).unwrap();
+        };
+
+        let mut held_files = Vec::new();
+        let mut make = |name: &str, with_lock: bool, hold: bool, at: SystemTime| {
+            let p = dir.join(name);
+            fs::create_dir(&p).unwrap();
+            if with_lock {
+                let f = File::create(p.join(STAGE_LOCK)).unwrap();
+                if hold {
+                    flock(&f, FlockOperation::NonBlockingLockExclusive).unwrap();
+                    held_files.push(f);
+                }
+            }
+            set_mtime(&p, at);
+            p
+        };
+
+        let mut gone = Vec::new();
+        let mut kept = Vec::new();
+        // Free lock, 16m: swept for both kinds.
+        gone.push(make(
+            "ap-check.10000000-0000-0000-0000-000000000001",
+            true,
+            false,
+            m16,
+        ));
+        gone.push(make(
+            "ap-stage.10000000-0000-0000-0000-000000000002",
+            true,
+            false,
+            m16,
+        ));
+        // Free lock, 5m: stays for both kinds.
+        kept.push(make(
+            "ap-check.10000000-0000-0000-0000-000000000003",
+            true,
+            false,
+            m5,
+        ));
+        kept.push(make(
+            "ap-stage.10000000-0000-0000-0000-000000000004",
+            true,
+            false,
+            m5,
+        ));
+        // Held lock, 16m and 26h: stays at any age for both kinds.
+        kept.push(make(
+            "ap-check.10000000-0000-0000-0000-000000000005",
+            true,
+            true,
+            m16,
+        ));
+        kept.push(make(
+            "ap-stage.10000000-0000-0000-0000-000000000006",
+            true,
+            true,
+            m16,
+        ));
+        kept.push(make(
+            "ap-check.10000000-0000-0000-0000-000000000007",
+            true,
+            true,
+            h26,
+        ));
+        kept.push(make(
+            "ap-stage.10000000-0000-0000-0000-000000000008",
+            true,
+            true,
+            h26,
+        ));
+        // No lock file, 16m: stays for both kinds.
+        kept.push(make(
+            "ap-check.10000000-0000-0000-0000-000000000009",
+            false,
+            false,
+            m16,
+        ));
+        kept.push(make(
+            "ap-stage.10000000-0000-0000-0000-00000000000a",
+            false,
+            false,
+            m16,
+        ));
+
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Io for Capture {
+            fn out(&self, _bytes: &[u8]) {}
+            fn err(&self, bytes: &[u8]) {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+            }
+        }
+        let ctx = Ctx::of(Arc::new(vec![]), Arc::new(Capture(err_buf.clone())));
+        sweep_left_stages(&ctx, &dir);
+
+        let text = String::from_utf8(err_buf.lock().unwrap().clone()).unwrap();
+        assert_eq!(text, "check: swept 2 left staging directories\n");
+        for p in &gone {
+            assert!(!p.exists(), "should be swept: {}", p.display());
+        }
+        for p in &kept {
+            assert!(p.exists(), "should stay: {}", p.display());
+        }
+
+        drop(held_files);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ap/check.md#R51
+    #[test]
+    fn r51_payload_removes_parts_after_tar() {
+        let base = std::env::temp_dir().join(format!(
+            "ap-check-payload-parts-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "t"]);
+        fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let head = String::from_utf8(
+            Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let tree = Tree {
+            dir: repo.to_str().unwrap().to_owned(),
+            head,
+            repository: "example/repo".to_owned(),
+            dirty: false,
+            worktree_tree: None,
+        };
+        let stage = create_locked_stage(base.join("stage")).unwrap();
+        let ctx = Ctx::own();
+        let out = payload(&ctx, &tree, None, &stage.0).expect("payload succeeds");
+        assert_eq!(out, stage.0.join("payload.tar"));
+        assert!(out.is_file(), "payload.tar must exist");
+        assert!(!stage.0.join("p").exists(), "parts dir p/ must be removed");
+
+        let listing = String::from_utf8(
+            Command::new("tar")
+                .arg("-tf")
+                .arg(&out)
+                .output()
+                .expect("tar -tf")
+                .stdout,
+        )
+        .unwrap();
+        let members: Vec<&str> = listing.lines().collect();
+        for name in [
+            "head",
+            "index-info",
+            "exclude",
+            "global-excludes",
+            "tree.tar",
+            "head.bundle",
+        ] {
+            assert!(members.contains(&name), "missing {name} in {members:?}");
+        }
+
+        drop(stage);
+        let _ = fs::remove_dir_all(&base);
+    }
+
     // spec: specs/ap/check.md#R4
     #[test]
     fn probe_holds_no_word_of_powershell() {
@@ -10296,5 +10499,378 @@ exec /usr/bin/git "$@"
             "must not ping or ssh PC: {:?}",
             sys.launches
         );
+    }
+
+    fn temp_log_ctx(log_path: &Path, policy_file: Option<&str>) -> Ctx {
+        struct Sink;
+        impl Io for Sink {
+            fn out(&self, _bytes: &[u8]) {}
+            fn err(&self, _bytes: &[u8]) {}
+        }
+        let mut vars = vec![(
+            "AP_CHECKS_LOG".to_owned(),
+            log_path.to_string_lossy().into_owned(),
+        )];
+        if let Some(pf) = policy_file {
+            vars.push(("AP_POLICY_FILE".to_owned(), pf.to_owned()));
+        }
+        Ctx::of(Arc::new(vars), Arc::new(Sink))
+    }
+
+    fn sample_tree_call() -> (Tree, Call) {
+        (
+            Tree {
+                dir: "/tmp/repo".into(),
+                repository: "example/repo".into(),
+                head: "a".repeat(40),
+                dirty: false,
+                worktree_tree: None,
+            },
+            Call {
+                dir: "/tmp/repo".into(),
+                timeout: 60,
+                command: vec!["true".into()],
+                here: false,
+                no_wait: false,
+                cloud_only: false,
+                reason: None,
+            },
+        )
+    }
+
+    fn sample_reported(end: SystemTime, policy_file: Option<&'static Path>) -> Reported<'static> {
+        Reported {
+            end,
+            seconds: 0.25,
+            reason: "here_asked",
+            cloud_reason: None,
+            dir: "/tmp/repo",
+            head: Some("a".repeat(40)),
+            repository: Some("example/repo".into()),
+            command: &[],
+            exit: Some(0),
+            lock_wait: None,
+            run: "/tmp/run.json",
+            head_reported: None,
+            probe: None,
+            policy_file,
+        }
+    }
+
+    // spec: specs/ap/check.md#R15
+    #[test]
+    fn r15_default_policy_omits_policy_file() {
+        let root = std::env::temp_dir().join(format!(
+            "ap-check-r15-default-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let log = root.join("checks.jsonl");
+        let (tree, call) = sample_tree_call();
+        let now = SystemTime::now();
+        for pf in [None, Some(""), Some("/etc/agent-platform/policy.json")] {
+            let ctx = temp_log_ctx(&log, None);
+            let policy_path = pf.map(Path::new);
+            record(
+                &ctx,
+                now,
+                0.1,
+                "local",
+                Some("here_asked"),
+                None,
+                &tree,
+                &call,
+                0,
+                None,
+                None,
+                policy_path,
+                None,
+                None,
+                None,
+                None,
+            );
+            record_reported(&ctx, &sample_reported(now, policy_path));
+        }
+        let rows: Vec<Value> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(rows.len(), 6);
+        for row in &rows {
+            assert!(row.get("policy_file").is_none(), "{row}");
+        }
+    }
+
+    // spec: specs/ap/check.md#R15
+    #[test]
+    fn r15_non_default_policy_file_recorded() {
+        let root = std::env::temp_dir().join(format!(
+            "ap-check-r15-nondefault-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let log = root.join("checks.jsonl");
+        // Leave AP_POLICY_FILE unset in ctx to prove record/record_reported read the passed policy path.
+        let ctx = temp_log_ctx(&log, None);
+        let policy_path = Some(Path::new("/tmp/custom-policy.json"));
+        let (tree, call) = sample_tree_call();
+        let now = SystemTime::now();
+        record(
+            &ctx,
+            now,
+            0.1,
+            "local",
+            Some("here_asked"),
+            None,
+            &tree,
+            &call,
+            0,
+            None,
+            None,
+            policy_path,
+            None,
+            None,
+            None,
+            None,
+        );
+        record_reported(&ctx, &sample_reported(now, policy_path));
+        let rows: Vec<Value> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row["policy_file"], "/tmp/custom-policy.json", "{row}");
+        }
+    }
+
+    // spec: specs/ap/check.md#R15
+    #[test]
+    fn r15_cloud_fallback_preserves_pc_probe() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let hosts = FakeCloudSys::hosts_with_cloud(30);
+        let mut sys = FakeCloudSys::new("1111111111111111111111111111111111111111");
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies
+            .push_back((0, "12 0.25 25165824 \n\n".into()));
+        let pc_p = Probe {
+            cpus: 22,
+            load: "0.50".into(),
+            wsl_mb: 12000,
+            windows_mb: Some(1200),
+            windows_unknown: None,
+        };
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let (placed, _) = place_after_pc_detailed(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: None,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            ("pc_memory_low", Some(pc_p.clone())),
+            &mut |_| {},
+        );
+        let Place::Cloud {
+            probe: cloud_p,
+            pc_probe,
+            reason,
+            ..
+        } = placed
+        else {
+            panic!("expected Place::Cloud, got {placed:?}");
+        };
+        assert_eq!(reason, "pc_memory_low");
+        assert_eq!(cloud_p.cpus, 12);
+        assert_eq!(pc_probe.as_ref(), Some(&pc_p));
+
+        let root = std::env::temp_dir().join(format!(
+            "ap-check-r15-pcprobe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let log = root.join("checks.jsonl");
+        let ctx = temp_log_ctx(&log, None);
+        let (tree, call) = sample_tree_call();
+        let now = SystemTime::now();
+        record(
+            &ctx,
+            now,
+            0.5,
+            "cloud",
+            Some(reason),
+            None,
+            &tree,
+            &call,
+            0,
+            Some(&cloud_p),
+            pc_probe.as_ref(),
+            None,
+            Some(20000),
+            None,
+            Some(vec![]),
+            None,
+        );
+        // Non-cloud rows must never emit pc_probe even if Some is passed.
+        record(
+            &ctx,
+            now,
+            0.5,
+            "local",
+            Some("here_asked"),
+            None,
+            &tree,
+            &call,
+            0,
+            Some(&cloud_p),
+            pc_probe.as_ref(),
+            None,
+            None,
+            None,
+            Some(vec![]),
+            None,
+        );
+        let rows: Vec<Value> = fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["pc_cpus"], 12);
+        assert_eq!(rows[0]["pc_available_mb"], 24576);
+        assert_eq!(rows[0]["pc_windows_available_mb"], Value::Null);
+        assert_eq!(
+            rows[0]["pc_probe"],
+            json!({
+                "cpus": 22,
+                "load": 0.5,
+                "wsl_available_mb": 12000,
+                "windows_available_mb": 1200,
+                "windows_unknown": Value::Null,
+                "available_mb": 12000,
+            })
+        );
+        assert!(rows[1].get("pc_probe").is_none(), "{}", rows[1]);
+    }
+
+    // spec: specs/ap/check.md#R15
+    #[test]
+    fn r15_cloud_only_and_pc_unreachable_omit_pc_probe() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let hosts = FakeCloudSys::hosts_with_cloud(30);
+        let cloud = hosts.cloud.as_ref().unwrap();
+
+        let mut sys = FakeCloudSys::new("1111111111111111111111111111111111111111");
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies
+            .push_back((0, "12 0.25 25165824 \n\n".into()));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let p_only = place_cloud_only_noted(
+            &mut sys,
+            cloud,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: None,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            &mut |_| {},
+        );
+        let Place::Cloud {
+            probe: cloud_p,
+            pc_probe: pc_only,
+            ..
+        } = p_only
+        else {
+            panic!("expected Place::Cloud for cloud_only, got {p_only:?}");
+        };
+        assert_eq!(pc_only, None);
+
+        let mut sys = FakeCloudSys::new("1111111111111111111111111111111111111111");
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies
+            .push_back((0, "12 0.25 25165824 \n\n".into()));
+        let deadline = sys.now() + Duration::from_secs(2700);
+        let (p_unreach, _) = place_after_pc_detailed(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: None,
+                repository: "o/r",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            ("pc_unreachable", None),
+            &mut |_| {},
+        );
+        let Place::Cloud {
+            pc_probe: pc_unreach,
+            ..
+        } = p_unreach
+        else {
+            panic!("expected Place::Cloud for pc_unreachable, got {p_unreach:?}");
+        };
+        assert_eq!(pc_unreach, None);
+
+        let root = std::env::temp_dir().join(format!(
+            "ap-check-r15-nopcprobe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let log = root.join("checks.jsonl");
+        let ctx = temp_log_ctx(&log, None);
+        let (tree, call) = sample_tree_call();
+        record(
+            &ctx,
+            SystemTime::now(),
+            0.5,
+            "cloud",
+            Some("pc_unreachable"),
+            None,
+            &tree,
+            &call,
+            0,
+            Some(&cloud_p),
+            pc_unreach.as_ref(),
+            None,
+            Some(20000),
+            None,
+            Some(vec![]),
+            None,
+        );
+        let row: Value = serde_json::from_str(fs::read_to_string(&log).unwrap().trim()).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(row.get("pc_probe").is_none(), "{row}");
     }
 }

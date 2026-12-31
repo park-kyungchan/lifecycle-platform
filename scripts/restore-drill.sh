@@ -3,19 +3,30 @@
 #
 # Takes the newest <domain>-*.sqlite.gpg (AP_DRILL_DOMAIN, default work) from the rclone remote named in AP_BACKUP_CONFIG
 # (default /etc/agent-platform/backup.json); for a store whose marker names PostgreSQL the newest pg-hot-*.dump.gpg, or
-# pg-<database>-*.dump.gpg when the marker's database is not `corpus`, which is restored by `ap-pg restore` into a
-# scratch database that belongs to postgres, closed to the role of the work. It sweeps any stale ap-restore-drill.* directories
+# pg-<database>-*.dump.gpg when the marker's database is not `corpus`, failing remote_backup_old when the newest remote
+# copy is older than 26 hours, remote_backup_future when its stamp lies more than 1 hour in the future, or
+# remote_stamp_invalid when its stamp cannot be parsed. On PostgreSQL the dump is restored
+# by `ap-pg restore` into a scratch database (owned by ont_engine for `corpus`, by postgres and closed to ont_engine for
+# a private database). It sweeps any stale ap-restore-drill.* directories
 # under AP_DRILL_SHM_BASE (default /dev/shm) left by a prior killed run, fetches the decryption key
 # from Google Secret Manager (default secret vps-store-backup-key-2026-12 in project
 # project-7a7ef156-6ea9-43dd-a46) into an ephemeral 0700 directory under AP_DRILL_SHM_BASE (removed
 # on every exit and by ExecStopPost for the unit), decrypts and verifies:
 #   1. SHA-256 12-hex prefix matches the remote backup filename,
 #   2. PRAGMA integrity_check returns exactly "ok",
-#   3. row counts of heads, history, and action_log are readable,
-#   4. compares SHA-256 and row counts with the newest local plain backup when one exists,
+#   3. on SQLite, row counts of heads, history, and action_log are readable; on PostgreSQL, every table (relkind r or p)
+#      outside pg_catalog, information_schema, pg_toast (and public for hot dumps) is counted in the scratch database,
+#   4. on SQLite, compares SHA-256 and row counts with the newest local plain backup when one exists; on PostgreSQL,
+#      compares the restored table counts both ways with <database>.counts.json from the dump tar (failing
+#      restored_counts_differ, dump_counts_missing or dump_counts_invalid) and fills local_counts from it,
 #   5. when the store's archive directory (backup.json member `archive`; absent, /var/lib/agent-platform/store-archive
 #      for the default store and none for another) holds an archived row: reads one row back from the newest
-#      segment, decompressed whole; a segment it cannot read fails the drill (archive_read_failed).
+#      segment, decompressed whole; a segment it cannot read fails the drill (archive_read_failed),
+#   6. with AP_DRILL_ONLY=live-copy (domain `work` and database `corpus` on PostgreSQL only; ExecStartPost= of ap-live-copy.service), runs only checks,
+#      /dev/shm directory, ephemeral key import, stream verification of the newest live-copy-*.tar.gz.gpg from
+#      <remote>:vps-live-copy-enc (remote size/MD5, filename SHA-256 prefix, RESTORE.txt, archive-state/log.jsonl
+#      and host-state/ without unpacking to disk), cleanup, and one JSON line (no eval_run; failing live_copy_old
+#      when >26 hours old or live_copy_unreadable). Without AP_DRILL_ONLY, skips the live copy; any other value is refused.
 # Cleans up /dev/shm, then records one eval_run (suite backup-restore-drill, effort deterministic)
 # through `ont action apply` (action record_eval_run, role from ONT_ROLE, default measure) in the store of the settings,
 # or in the one that AP_DRILL_RECORD_STORE names: the store of the Academy has no such action.
@@ -31,6 +42,14 @@
 # AP_DRILL_LOCK_WAIT seconds for it (default 300), then fails with drill_running; lock_unavailable when it cannot be opened.
 set -euo pipefail
 umask 077
+
+only=""
+if [ -n "${AP_DRILL_ONLY+x}" ]; then
+  case "$AP_DRILL_ONLY" in
+    live-copy) only=live-copy ;;
+    *) echo "refuse: AP_DRILL_ONLY is invalid" >&2; exit 2 ;;
+  esac
+fi
 
 cfg=${AP_BACKUP_CONFIG-/etc/agent-platform/backup.json}
 secret=${AP_DRILL_SECRET:-vps-store-backup-key-2026-12}
@@ -56,6 +75,10 @@ fi
 [ -n "$shm_base" ] && [[ "$shm_base" = /* ]] && [ -d "$shm_base" ] || { echo "refuse: AP_DRILL_SHM_BASE is invalid" >&2; exit 2; }
 
 [[ "$domain" =~ ^[a-z][a-z0-9_]{0,63}$ ]] || { echo "refuse: AP_DRILL_DOMAIN is invalid" >&2; exit 2; }
+if [ "$only" = live-copy ] && [ "$domain" != work ]; then
+  echo "refuse: AP_DRILL_ONLY=live-copy requires AP_DRILL_DOMAIN=work" >&2
+  exit 2
+fi
 
 # Validate backup.json (same contract as scripts/backup-store.sh); remote is required for a drill.
 mapfile -t cfgv < <(python3 -I -c '
@@ -183,7 +206,11 @@ pg_kind=hot; pg_dumps=$pg_dir/dumps; drill_db=rehearse_drill_
 if [ "$store_backend" = postgresql ] && [ "$pg_database" != corpus ]; then
   pg_kind=$pg_database; pg_dumps=$pg_dir/dumps-$pg_database; drill_db=rehearse_drill_${pg_database}_
 fi
-if [ "$store_backend" = postgresql ] && [ "${#ap_pg_cmd[@]}" -eq 0 ]; then
+if [ "$only" = live-copy ] && [ "$store_backend" = postgresql ] && [ "$pg_database" != corpus ]; then
+  echo "refuse: AP_DRILL_ONLY=live-copy requires database corpus" >&2
+  exit 2
+fi
+if [ -z "$only" ] && [ "$store_backend" = postgresql ] && [ "${#ap_pg_cmd[@]}" -eq 0 ]; then
   echo "refuse: ap-pg script not found" >&2
   exit 2
 fi
@@ -229,7 +256,9 @@ done
 # tells whose they are: the other drill may be running on the same server. A private store that went back to SQLite may
 # have left one too, a full copy of its data, and no marker names its database any more: the file of ap-pg does.
 sweep=""
-if [ "$store_backend" = postgresql ]; then
+if [ -n "$only" ]; then
+  :
+elif [ "$store_backend" = postgresql ]; then
   sweep=$drill_db
 elif [ "${#ap_pg_cmd[@]}" -gt 0 ]; then
   sweep=$(python3 -I -c 'import json, sys
@@ -279,6 +308,158 @@ warm_gpg_agent() {
     GNUPGHOME="$homedir" gpgconf --launch gpg-agent > /dev/null 2>&1 || true
 }
 
+# Fetch decryption key from Secret Manager into ephemeral /dev/shm GNUPGHOME (never echoed or written elsewhere).
+import_key() {
+  if ! gcloud secrets versions access latest --secret "$secret" --project "$project" > "$work_dir/key.asc" 2> /dev/null \
+    || [ ! -s "$work_dir/key.asc" ]; then
+    rm -f -- "$work_dir/key.asc"
+    fail_code=key_import_failed
+    return 1
+  fi
+  local imported=0 attempt
+  for attempt in 1 2 3; do
+    warm_gpg_agent "$work_dir/gnupg"
+    if env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+      GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet \
+      --ignore-time-conflict --ignore-valid-from \
+      --import < "$work_dir/key.asc" > /dev/null 2>&1; then
+      imported=1
+      break
+    fi
+    env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
+      GNUPGHOME="$work_dir/gnupg" gpgconf --kill gpg-agent > /dev/null 2>&1 || true
+    sleep 0.2
+  done
+  rm -f -- "$work_dir/key.asc"
+  if [ "$imported" -ne 1 ]; then
+    fail_code=key_import_failed
+    return 1
+  fi
+}
+
+if [ "$only" = live-copy ]; then
+  live_copy_json=""
+  if [ -z "$fail_code" ]; then
+    import_key || true
+  fi
+  if [ -z "$fail_code" ]; then
+    warm_gpg_agent "$work_dir/gnupg"
+    live_copy_json=$(python3 -I - "${remote%%:*}:vps-live-copy-enc" "$at" "$work_dir" <<'PY'
+import datetime as dt, gzip, hashlib, json, os, re, subprocess, sys, tarfile
+
+live_remote, now_raw, work_dir = sys.argv[1:4]
+NAME_RE = re.compile(r"^live-copy-([0-9]{8}T[0-9]{6}Z)-([0-9a-f]{12})\.tar\.gz\.gpg$")
+enc_path = os.path.join(work_dir, "live-copy.tar.gz.gpg")
+
+def emit(ok, code=None, reason=None, age_hours=None, size=None, files=None):
+    obj = {"ok": ok, **({} if code is None else {"code": code}), **({} if reason is None else {"reason": reason}),
+           **({} if age_hours is None else {"age_hours": round(age_hours, 1)}),
+           **({} if size is None else {"bytes": size}), **({} if files is None else {"files": files})}
+    print(json.dumps(obj, separators=(",", ":")))
+    sys.exit(0)
+
+class HashingReader:
+    def __init__(self, stream): self.stream, self.h, self.n = stream, hashlib.sha256(), 0
+    def read(self, size=-1):
+        chunk = self.stream.read(size)
+        if chunk: self.h.update(chunk); self.n += len(chunk)
+        return chunk
+
+try:
+    ls = subprocess.run(["rclone", "lsf", live_remote, "--include", "live-copy-*.tar.gz.gpg", "--format", "hsp", "--hash", "MD5"],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, check=False)
+    if ls.returncode != 0: emit(False, "live_copy_unreadable", "list_failed")
+    records = {}
+    for line in ls.stdout.splitlines():
+        parts = line.split(";", 2)
+        if len(parts) != 3:
+            if NAME_RE.fullmatch(line.strip()): emit(False, "live_copy_unreadable", "bad_record")
+            continue
+        if NAME_RE.fullmatch(parts[2]): records.setdefault(parts[2], []).append((parts[1].strip(), parts[0].strip().lower()))
+    if not records: emit(False, "live_copy_unreadable", "no_live_copy")
+    name = sorted(records)[-1]
+    m = NAME_RE.fullmatch(name)
+    try:
+        age_s = (dt.datetime.strptime(now_raw, "%Y-%m-%dT%H:%M:%SZ") - dt.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ")).total_seconds()
+    except ValueError: emit(False, "live_copy_unreadable", "bad_stamp")
+    age_h = age_s / 3600.0
+    if age_s > 26 * 3600: emit(False, "live_copy_old", "too_old", age_h)  # minutes old nightly; matters for manual runs
+    if age_s < -3600: emit(False, "live_copy_unreadable", "future_stamp", age_h)
+    rows = records[name]
+    try:
+        rec_size, rec_md5 = int(rows[0][0]), rows[0][1]
+        if rec_size <= 0 or len(rec_md5) != 32 or any(int(s) != rec_size or h != rec_md5 for s, h in rows):
+            emit(False, "live_copy_unreadable", "bad_record", age_h)
+    except ValueError: emit(False, "live_copy_unreadable", "bad_record", age_h)
+    cp = subprocess.run(["rclone", "copyto", f"{live_remote}/{name}", enc_path],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=900, check=False)
+    if cp.returncode != 0 or not os.path.isfile(enc_path) or os.path.getsize(enc_path) == 0:
+        emit(False, "live_copy_unreadable", "copy_failed", age_h)
+    if os.path.getsize(enc_path) != rec_size: emit(False, "live_copy_unreadable", "size_mismatch", age_h)
+    with open(enc_path, "rb") as ef:
+        if hashlib.file_digest(ef, "md5").hexdigest() != rec_md5: emit(False, "live_copy_unreadable", "md5_mismatch", age_h)
+    gpg_env = {k: v for k, v in os.environ.items() if k not in ("GPG_AGENT_INFO", "GPG_TTY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS")}
+    gpg_env["GNUPGHOME"] = os.path.join(work_dir, "gnupg")
+    proc = subprocess.Popen(["gpg", "--batch", "--no-tty", "--quiet", "--ignore-time-conflict", "--ignore-valid-from", "--decrypt", enc_path],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=gpg_env)
+    files, seen, tar_err, hr = 0, set(), False, HashingReader(proc.stdout)
+    try:
+        with gzip.GzipFile(fileobj=hr, mode="rb") as gz:
+            with tarfile.open(fileobj=gz, mode="r|") as tf:
+                for member in tf:
+                    if member.isfile():
+                        files += 1
+                        if member.name == "RESTORE.txt": seen.add("restore")
+                        elif member.name == "archive-state/log.jsonl": seen.add("archive")
+                        elif member.name.startswith("host-state/") and member.name != "host-state/ABSENT.txt": seen.add("host")
+            while gz.read(65536): pass
+    except Exception:
+        tar_err = True
+    try:
+        while hr.read(65536): pass
+    except Exception:
+        tar_err = True
+    finally:
+        if proc.stdout is not None: proc.stdout.close()
+        try: rc = proc.wait(timeout=30)
+        except subprocess.TimeoutExpired: proc.kill(); rc = proc.wait(timeout=5)
+    if rc != 0 or hr.n == 0: emit(False, "live_copy_unreadable", "decrypt_failed", age_h)
+    if hr.h.hexdigest()[:12] != m.group(2): emit(False, "live_copy_unreadable", "sha_mismatch", age_h)
+    if tar_err: emit(False, "live_copy_unreadable", "bad_archive", age_h)
+    if len(seen) != 3: emit(False, "live_copy_unreadable", "missing_required", age_h, hr.n, files)
+    emit(True, age_hours=age_h, size=hr.n, files=files)
+except Exception: emit(False, "live_copy_unreadable", "internal_error")
+finally:
+    try:
+        if os.path.exists(enc_path): os.unlink(enc_path)
+    except OSError: pass
+PY
+    ) || live_copy_json='{"ok":false,"code":"live_copy_unreadable","reason":"internal_error"}'
+    live_copy_code=$(python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); print("" if d.get("ok") is True else (d.get("code") or "live_copy_unreadable"))' "$live_copy_json" 2> /dev/null) || live_copy_code=live_copy_unreadable
+    [ -z "$live_copy_code" ] || fail_code=$live_copy_code
+  fi
+  cleanup
+  work_dir=""
+  python3 -I - "$at" "$fail_code" "$live_copy_json" <<'PY'
+import json, sys
+
+at, fail_code, live_copy_raw = sys.argv[1:4]
+try:
+    lc = json.loads(live_copy_raw) if live_copy_raw else None
+except ValueError:
+    lc = None
+print(json.dumps({
+    "at": at,
+    "suite": "live-copy-drill",
+    "status": "ok" if not fail_code else "failed",
+    "code": fail_code or None,
+    "live_copy": lc,
+}, separators=(",", ":")))
+PY
+  [ -z "$fail_code" ] || exit 1
+  exit 0
+fi
+
 base=$remote
 case "$base" in *:|*/) ;; *) base=$base/ ;; esac
 
@@ -309,6 +490,35 @@ if [ -z "$fail_code" ]; then
   fi
 fi
 
+# 1b. Fail if the newest remote backup's UTC stamp is older than 26 hours, more than 1 hour in the future, or unparseable.
+if [ -z "$fail_code" ]; then
+  age_rc=0
+  python3 -I - "$remote_file" "$at" <<'PY' || age_rc=$?
+import datetime as dt, re, sys
+
+name, now_raw = sys.argv[1:3]
+m = re.search(r"-(\d{8}T\d{6}Z)-[0-9a-f]{12}\.(?:dump|sqlite)\.gpg$", name)
+if not m:
+    sys.exit(11)
+try:
+    stamp = dt.datetime.strptime(m.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc)
+    now = dt.datetime.strptime(now_raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+except ValueError:
+    sys.exit(11)
+age = (now - stamp).total_seconds()
+if age > 26 * 3600:
+    sys.exit(10)
+if age < -3600:
+    sys.exit(12)
+PY
+  case "$age_rc" in
+    0) ;;
+    10) fail_code=remote_backup_old ;;
+    12) fail_code=remote_backup_future ;;
+    *) fail_code=remote_stamp_invalid ;;
+  esac
+fi
+
 # 2. Download encrypted backup into /dev/shm work directory.
 if [ -z "$fail_code" ]; then
   if ! rclone copyto "${base}${remote_file}" "$enc_local" > /dev/null 2>&1 \
@@ -319,30 +529,7 @@ fi
 
 # 3. Fetch decryption key from Secret Manager into ephemeral /dev/shm GNUPGHOME (never echoed or written elsewhere).
 if [ -z "$fail_code" ]; then
-  if ! gcloud secrets versions access latest --secret "$secret" --project "$project" > "$work_dir/key.asc" 2> /dev/null \
-    || [ ! -s "$work_dir/key.asc" ]; then
-    rm -f -- "$work_dir/key.asc"
-    fail_code=key_import_failed
-  else
-    imported=0
-    for attempt in 1 2 3; do
-      warm_gpg_agent "$work_dir/gnupg"
-      if env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
-        GNUPGHOME="$work_dir/gnupg" gpg --batch --no-tty --quiet \
-        --ignore-time-conflict --ignore-valid-from \
-        --import < "$work_dir/key.asc" > /dev/null 2>&1; then
-        imported=1
-        break
-      fi
-      env -u GPG_AGENT_INFO -u GPG_TTY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS \
-        GNUPGHOME="$work_dir/gnupg" gpgconf --kill gpg-agent > /dev/null 2>&1 || true
-      sleep 0.2
-    done
-    rm -f -- "$work_dir/key.asc"
-    if [ "$imported" -ne 1 ]; then
-      fail_code=key_import_failed
-    fi
-  fi
+  import_key || true
 fi
 
 # 4. Decrypt backup inside /dev/shm.
@@ -380,70 +567,117 @@ if [ -z "$fail_code" ]; then
 fi
 
 # 6. Inspect restored backup (PostgreSQL scratch restore + counts, or SQLite PRAGMA integrity_check + counts).
-if [ -z "$fail_code" ] && [ "$store_backend" = postgresql ] && [ "$pg_kind" != hot ]; then
-  # `scratch-create` would give the copy to ont_engine, the role of the work: the restore of ap-pg does not.
+if [ -z "$fail_code" ] && [ "$store_backend" = postgresql ]; then
+  extract_out=""
+  extract_rc=0
+  python3 -I - "$plain_local" "$pg_database" "$extract_out" "$work_dir/dumped.counts.json" <<'PY' || extract_rc=$?
+import json, os, sys, tarfile
+
+archive_path, dbname, out_path, counts_out = sys.argv[1:5]
+dump_name = f"{dbname}.dump"
+counts_name = f"{dbname}.counts.json"
+
+def no_dupes(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError("duplicate key")
+        obj[k] = v
+    return obj
+
+try:
+    tf = tarfile.open(archive_path, "r:*")
+except (OSError, tarfile.TarError):
+    sys.exit(10)
+
+with tf:
+    members = {m.name: m for m in tf.getmembers()}
+    if out_path:
+        dm = members.get(dump_name)
+        if dm is None or not dm.isfile():
+            sys.exit(10)
+        src = tf.extractfile(dm)
+        if src is None:
+            sys.exit(10)
+        with src, open(out_path, "wb") as dst:
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                dst.write(chunk)
+        if not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+            sys.exit(10)
+
+    cm = members.get(counts_name)
+    if cm is None:
+        sys.exit(11)
+    if not cm.isfile():
+        sys.exit(12)
+    csrc = tf.extractfile(cm)
+    if csrc is None:
+        sys.exit(12)
+    try:
+        raw = csrc.read().decode("utf-8")
+        obj = json.loads(raw, object_pairs_hook=no_dupes)
+    except Exception:
+        sys.exit(12)
+    if not isinstance(obj, dict) or set(obj.keys()) != {"schema", "database", "tables"}:
+        sys.exit(12)
+    if type(obj["schema"]) is not int or obj["schema"] != 1:
+        sys.exit(12)
+    if obj["database"] != dbname:
+        sys.exit(12)
+    tables = obj["tables"]
+    if not isinstance(tables, dict) or not tables:
+        sys.exit(12)
+    for k, v in tables.items():
+        if not isinstance(k, str) or not k or "." not in k:
+            sys.exit(12)
+        if type(v) is not int or v < 0:
+            sys.exit(12)
+    with open(counts_out, "w", encoding="utf-8") as cf:
+        json.dump(obj, cf, sort_keys=True, separators=(",", ":"))
+PY
+  case "$extract_rc" in
+    0) ;;
+    11) fail_code=dump_counts_missing ;;
+    12) fail_code=dump_counts_invalid ;;
+    *) fail_code=pg_dump_inspect_failed ;;
+  esac
+  if [ -n "$fail_code" ]; then
+    # Free the tar archive in /dev/shm now that its SHA-256 is verified and counts check failed.
+    rm -f -- "$plain_local"
+  fi
+fi
+if [ -z "$fail_code" ] && [ "$store_backend" = postgresql ]; then
+  # One restore path for both corpus (hot) and private databases: `ap-pg restore` runs
+  # pg_restore --exit-on-error --single-transaction and keeps private copies closed to ont_engine.
   # scratch_db is set first, so cleanup() drops the database even if the answer cannot be read.
   scratch_db="$drill_db${stamp,,}"
   restored=$("${ap_pg_cmd[@]}" restore --file "$plain_local" --database "$pg_database" --into "$scratch_db" 2> /dev/null) || restored=""
-  if ! python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True and d.get("into") == sys.argv[2]' "$restored" "$scratch_db" 2> /dev/null; then
+  if ! python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True and d.get("into") == sys.argv[2] and d.get("database") == sys.argv[3]' "$restored" "$scratch_db" "$pg_database" 2> /dev/null; then
     fail_code=pg_restore_failed
   fi
   rm -f -- "$plain_local"
-elif [ -z "$fail_code" ] && [ "$store_backend" = postgresql ]; then
-  if ! python3 -I - "$plain_local" "$pg_database" "$work_dir/restore.dump" <<'PY'
-import os, sys, tarfile
-
-archive_path, dbname, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
-target_name = f"{dbname}.dump"
-with tarfile.open(archive_path, "r:*") as tf:
-    member = None
-    for m in tf.getmembers():
-        if m.name == target_name:
-            member = m
-            break
-    if member is None or not member.isfile():
-        sys.exit(1)
-    src = tf.extractfile(member)
-    if src is None:
-        sys.exit(1)
-    with src, open(out_path, "wb") as dst:
-        while True:
-            chunk = src.read(65536)
-            if not chunk:
-                break
-            dst.write(chunk)
-if not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
-    sys.exit(1)
-PY
-  then
-    fail_code=pg_dump_inspect_failed
-  fi
-  # Free the tar archive in /dev/shm now that its SHA-256 is verified and restore.dump is extracted.
-  rm -f -- "$plain_local"
-  if [ -z "$fail_code" ]; then
-    pg_stamp=${stamp,,}
-    candidate_db="$drill_db$pg_stamp"
-    # Set scratch_db before scratch-create so cleanup() drops it even if output parsing fails.
-    scratch_db=$candidate_db
-    create_out=$("${ap_pg_cmd[@]}" scratch-create "$candidate_db" 2> /dev/null) || create_out=""
-    if ! python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True and d.get("database") == sys.argv[2]' "$create_out" "$candidate_db" 2> /dev/null; then
-      fail_code=scratch_create_failed
-    fi
-  fi
-  if [ -z "$fail_code" ]; then
-    if ! docker exec --user postgres -i "$pg_container" pg_restore -U postgres -d "$scratch_db" --no-owner < "$work_dir/restore.dump" > /dev/null 2> "$work_dir/pg-restore.err"; then
-      fail_code=pg_restore_failed
-    fi
-  fi
 fi
 if [ "$store_backend" = postgresql ]; then
   if [ -z "$fail_code" ]; then
-    if inspect_json=$(python3 -I - "$pg_container" "$scratch_db" "$pg_schemas_csv" "$actual_sha" "$pg_dumps" "$remote_file" "$pg_kind" <<'PY'
+    if inspect_json=$(python3 -I - "$pg_container" "$scratch_db" "$pg_schemas_csv" "$actual_sha" "$pg_dumps" "$remote_file" "$pg_kind" "$work_dir/dumped.counts.json" <<'PY'
 import hashlib, json, os, re, subprocess, sys
 
-container, scratch_db, schemas_csv, restored_sha, dumps_dir, remote_file, kind = sys.argv[1:8]
+container, scratch_db, schemas_csv, restored_sha, dumps_dir, remote_file, kind, dumped_counts_path = sys.argv[1:9]
 TABLES = ("heads", "history", "action_log")
 schemas = [s for s in schemas_csv.split(",") if s]
+
+def pg_ident(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+def table_key(schema, table):
+    return f"{pg_ident(schema)}.{pg_ident(table)}"
+
+def pg_lit(value):
+    return "'" + value.replace("'", "''") + "'"
 
 def file_sha256(path):
     h = hashlib.sha256()
@@ -452,6 +686,17 @@ def file_sha256(path):
             h.update(chunk)
     return h.hexdigest()
 
+def run_psql(sql):
+    return subprocess.run(
+        ["docker", "exec", "--user", "postgres", "-i", container,
+         "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-A", "-t", "-F", "\t", "-U", "postgres", "-d", scratch_db],
+        input=sql,
+        text=True,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+
 if not schemas:
     print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "no_schemas"}))
     sys.exit(0)
@@ -459,18 +704,10 @@ if not schemas:
 parts = []
 for s in schemas:
     for t in TABLES:
-        parts.append(f"SELECT '{s}', '{t}', count(*) FROM \"{s}\".\"{t}\"")
+        parts.append(f"SELECT {pg_lit(s)}, {pg_lit(t)}, count(*) FROM {pg_ident(s)}.{pg_ident(t)}")
 sql = " UNION ALL ".join(parts) + ";\n"
 
-proc = subprocess.run(
-    ["docker", "exec", "--user", "postgres", "-i", container,
-     "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-A", "-t", "-F", "\t", "-U", "postgres", "-d", scratch_db],
-    input=sql,
-    text=True,
-    capture_output=True,
-    timeout=60,
-    check=False,
-)
+proc = run_psql(sql)
 if proc.returncode != 0:
     print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "psql_failed"}))
     sys.exit(0)
@@ -487,6 +724,70 @@ for line in proc.stdout.splitlines():
 if any(set(counts[s].keys()) != set(TABLES) for s in schemas):
     print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "missing_counts", "counts": counts}))
     sys.exit(0)
+
+with open(dumped_counts_path, "r", encoding="utf-8") as cf:
+    dumped_tables = json.load(cf)["tables"]
+
+excluded = ["pg_catalog", "information_schema", "pg_toast"]
+if kind == "hot":
+    excluded.append("public")
+skip_sql = ", ".join(pg_lit(s) for s in excluded)
+list_sql = (
+    "SELECT coalesce(json_agg(json_build_array(n.nspname, c.relname) ORDER BY n.nspname, c.relname), '[]'::json)::text "
+    "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    f"WHERE c.relkind IN ('r', 'p') AND c.relpersistence <> 't' AND n.nspname NOT IN ({skip_sql});\n"
+)
+list_proc = run_psql(list_sql)
+if list_proc.returncode != 0:
+    print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "psql_failed", "counts": counts}))
+    sys.exit(0)
+try:
+    table_list = json.loads(list_proc.stdout.strip() or "[]")
+    assert isinstance(table_list, list)
+except Exception:
+    print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "bad_table_list", "counts": counts}))
+    sys.exit(0)
+
+restored_tables = {}
+if table_list:
+    cnt_parts = " UNION ALL ".join(
+        f"SELECT {pg_lit(s)} AS s, {pg_lit(t)} AS t, count(*)::bigint AS n FROM {pg_ident(s)}.{pg_ident(t)}"
+        for s, t in table_list
+    )
+    cnt_proc = run_psql(
+        f"SELECT coalesce(json_agg(json_build_array(s, t, n) ORDER BY s, t), '[]'::json)::text FROM ({cnt_parts}) AS _cnt;\n"
+    )
+    if cnt_proc.returncode != 0:
+        print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "psql_failed", "counts": counts}))
+        sys.exit(0)
+    try:
+        rows = json.loads(cnt_proc.stdout.strip() or "[]")
+        assert isinstance(rows, list)
+        for s, t, n in rows:
+            restored_tables[table_key(s, t)] = int(n)
+    except Exception:
+        print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "bad_counts_list", "counts": counts}))
+        sys.exit(0)
+
+local_counts = {}
+for s in schemas:
+    entry = {}
+    for t in TABLES:
+        val = dumped_tables.get(table_key(s, t))
+        if val is not None:
+            entry[t] = val
+    if entry:
+        local_counts[s] = entry
+
+diffs = []
+for tbl in sorted(set(dumped_tables.keys()) | set(restored_tables.keys())):
+    dv = dumped_tables.get(tbl)
+    rv = restored_tables.get(tbl)
+    if dv != rv:
+        diffs.append({"table": tbl, "dumped": dv, "restored": rv})
+
+ok = len(diffs) == 0
+code = None if ok else "restored_counts_differ"
 
 local_name = None
 local_sha_match = None
@@ -514,13 +815,15 @@ if os.path.isdir(dumps_dir):
                 local_sha_match = None
 
 print(json.dumps({
-    "ok": True,
-    "code": None,
+    "ok": ok,
+    "code": code,
     "integrity": "ok",
     "counts": counts,
     "local_backup": local_name,
     "local_sha_match": local_sha_match,
-    "local_counts": None,
+    "local_counts": local_counts,
+    "count_differences": diffs[:10],
+    "count_differences_total": len(diffs),
 }))
 PY
     ); then
@@ -773,6 +1076,9 @@ out = {
     "eval_run_recorded": (eval_rec == "true"),
     "archive_read": ({k: arch.get(k) for k in ("state", "table", "key")} if arch else None),
 }
+if "count_differences" in insp:
+    out["count_differences"] = insp["count_differences"]
+    out["count_differences_total"] = insp["count_differences_total"]
 print(json.dumps(out, separators=(",", ":")))
 PY
 

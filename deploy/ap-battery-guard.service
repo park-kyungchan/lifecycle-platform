@@ -1,0 +1,33 @@
+[Unit]
+Description=ap-battery-guard: hold PC and cancelably power off Windows at low battery
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=!/run/systemd/transient/lead-battery-guard.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-battery-guard
+Restart=on-failure
+RestartSec=30
+StateDirectory=agent-platform/battery-guard
+StateDirectoryMode=0700
+Environment=TZ=UTC
+Environment="HOME=/root"
+Environment=ONT_ROLE=watch
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full
+ReadWritePaths=/var/lib/agent-platform/battery-guard
+
+[Install]
+WantedBy=multi-user.target

@@ -681,7 +681,10 @@ fn scan_limit_is_ten_thousand_heads() {
     };
     put(0, 10_000, "none");
     put(10_000, 10_001, "excluded"); // A raw scan would now refuse.
-    let req = json!({"object_type":"note","where":{"all":[{"eq":["text","none"]},{"eq":["text","absent"]}]}});
+    // Use `ne` for the contradicting leaf so R6 narrowing (which drops heads
+    // ruled out by a necessary `eq`/`in` leaf) does not discard the 10,000
+    // candidates before the scan budget is tested.
+    let req = json!({"object_type":"note","where":{"all":[{"eq":["text","none"]},{"ne":["text","none"]}]}});
     let (code, ans) = search(&t, 2, &req);
     assert_eq!(code, 0, "{ans}");
     assert_eq!(ans["result"]["basis"]["scanned"], 10_000);

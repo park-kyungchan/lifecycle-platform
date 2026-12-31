@@ -5,7 +5,13 @@
 //! ready mark of a draft and the one toggle of draft and ready that asks for a review of the head.
 use crate::host::{Answer, Failure, System, args, error, fail, require, text};
 use serde_json::{Value, json};
-use std::{ffi::OsString, io::Read, io::Write, process::ExitCode, time::Duration};
+use std::{
+    ffi::OsString,
+    io::Read,
+    io::Write,
+    process::ExitCode,
+    time::{Duration, Instant},
+};
 
 mod required;
 pub(crate) use required::{Found, Of, REQUIRED_CHECK, required_check};
@@ -13,6 +19,8 @@ pub(crate) use required::{Found, Of, REQUIRED_CHECK, required_check};
 const LEAD_REVIEW: &str = "lead-review";
 const MARKER: &str = "codex-review-state:v1";
 const POLL: Duration = Duration::from_secs(30);
+const ABSENT: Duration = Duration::from_secs(180);
+const ABSENT_HINT: &str = "no run of the required workflow stood for this head for three minutes. Usual causes: the repository has no such workflow, the pull request has a conflict or comes from a fork. If you just pushed, ask again";
 const MEMBERS: [&str; 6] = [
     "repository",
     "pull_request",
@@ -196,7 +204,7 @@ pub(crate) fn stage_token(
 /// Calls `gh` using the host's `gh` login config directory without depending on `$HOME` and
 /// without injecting `GH_TOKEN` from `units.github.stage_tokens`.
 ///
-/// Reserved for `Actions: write` rerun endpoints (`gh run rerun` / `rerun-failed-jobs`) because
+/// Used for `Actions: write` rerun endpoints (`gh run rerun` / `rerun-failed-jobs`) and `watch::ci` reads because
 /// fine-grained `stage_tokens` have `Actions: read-only` (`github/README.md`). Resolves
 /// `GH_CONFIG_DIR` from a non-empty `GH_CONFIG_DIR` in `s.environment()`, else
 /// `s.home().join(".config/gh")` (from `/etc/passwd`, independent of `$HOME`), else
@@ -575,12 +583,12 @@ fn status(end: &str) -> u8 {
     match end {
         "passed" => 0,
         "merged" | "closed" | "head_differs" | "head_moved" => 10,
-        "check_failed" | "check_not_started" | "check_timeout" => 11,
+        "check_failed" | "check_not_started" | "check_timeout" | "check_absent" => 11,
         _ => 12,
     }
 }
 /// Blocks until one end of the closed list: `passed`, `merged`, `closed`, `head_differs`,
-/// `head_moved`, `check_failed`, `check_not_started`, `check_timeout`, `ready_failed`, `github_unreadable`.
+/// `head_moved`, `check_failed`, `check_not_started`, `check_timeout`, `check_absent`, `ready_failed`, `github_unreadable`.
 pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
     wait(s, r, false)
 }
@@ -598,7 +606,8 @@ fn wait(s: &mut impl System, r: &Value, keep_draft: bool) -> Result<(Value, u8),
             "commit": null, "has_unresolved_findings": null, "toggled": false, "threads_on_head": null}});
     let mut deadline = s.now() + q.check;
     // The head GitHub reported at the first reading; a caller's `head` is only compared with it.
-    let (mut head, mut reviewing, mut judging) = (None::<String>, false, false);
+    let (mut head, mut absent_since, mut reviewing, mut judging) =
+        (None::<String>, None::<Instant>, false, false);
     let end = loop {
         let v = match view(s, &policy, &q) {
             Ok(mut v) => {
@@ -629,6 +638,7 @@ fn wait(s: &mut impl System, r: &Value, keep_draft: bool) -> Result<(Value, u8),
                 break "github_unreadable";
             }
             Err(_) => {
+                absent_since = None;
                 s.pause(POLL);
                 continue;
             }
@@ -675,7 +685,20 @@ fn wait(s: &mut impl System, r: &Value, keep_draft: bool) -> Result<(Value, u8),
             }
             break "check_failed";
         }
-        if v.checks.is_empty() || v.checks.iter().any(waits) {
+        if v.checks.is_empty() {
+            if s.now() >= deadline {
+                break "check_timeout";
+            }
+            let since = *absent_since.get_or_insert_with(|| s.now());
+            if s.now() >= since + ABSENT {
+                a["hint"] = json!(ABSENT_HINT);
+                break "check_absent";
+            }
+            s.pause(POLL);
+            continue;
+        }
+        absent_since = None;
+        if v.checks.iter().any(waits) {
             if s.now() >= deadline {
                 break "check_timeout";
             }

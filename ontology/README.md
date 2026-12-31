@@ -7,9 +7,9 @@ daily work, plus Ontology-owned program state. Files remain authoritative for
 source-owned types; actions alone write the Ontology-owned types.
 
 Versions 2 to 29 and past rehearsal logs are kept in Git history; the present types and actions are declared in
-`ontology/work.schema.json` (version 62).
+`ontology/work.schema.json` (version 64).
 
-In `work@62`, `installed_binaries` is the sole source and `installed_artifact`
+In `work@64`, `installed_binaries` is the sole source and `installed_artifact`
 is the sole source-owned object type: four paths under `/usr/local/bin` are
 declared (`ap`, `vps-ops`, `ont`, `ont-program-pilot`), and only those that
 exist become objects. All other object types are owned by the Ontology and
@@ -67,7 +67,7 @@ and without `ONT_AGENT` or `ONT_ROLE`, applies each version step in `(before, af
 - `ont_describe` and `ont_action_list` must stay within the MCP 262,144-byte response limit.
 
 ## Directories the sources must never read
-`work@62` has no glob or `markdown_fields` source under `work/` (the version 1
+`work@64` has no glob or `markdown_fields` source under `work/` (the version 1
 sources were retired in version 29). Any future glob or `markdown_fields` source
 added under `work/` must carry an `exclude` list; a pattern prunes a directory
 only when it matches the directory itself, so write it per depth:
@@ -926,3 +926,21 @@ Additive and not breaking.
 - `sql_policy_burnin_ready` drops the 72h wait for `v3_host_restore`: requires `>= min_passes` passes of `ap-disk-auto-prune.service` since `granted_at` with `outcome = 'ok'` and a member for the policy with `member_result = 'ok'` and `reason_code = 'dry_run_eligible'`, and the newest pass since `granted_at` is such a one.
 - `sql_policy_word_target` appends `:` and the sorted comma-joined native keys of `disregarded_holds` for `v3_host_restore`; `v1_ciphertext_proof` and `v2_pc_decrypt_attest` are byte for byte identical to 61. `answer_bytes` stays `300`, refusing longer targets without cutting.
 - `ontology/migrate` carries nothing for the pair `61 62`.
+
+## Version 63: builder outcomes
+
+Additive and not breaking.
+
+- Adds read-only SQL function `sql_builder_outcomes(since)` returning up to 12 rows of `{model, effort, first_looks, accepted, repair, landed}` ordered by `first_looks` descending, `model`, `effort` (`answer_bytes` `4096`).
+- Considers each subject's (`repository` and `pull_request` when both are set, else `unit`) first closed, non-carried `packet` review of all time with verdict `accept` or `repair` (with or without `author_run`) by `(started_at, _key)`, and counts it only when that review has an `author_run` and `started_at >= :since`; joins `author_run` for `model` and `effort` (deriving `high`/`medium`/`low` from a trailing model suffix when `effort` is absent or empty, `''` otherwise; a recorded effort wins), joins `opus`/`sonnet`/`haiku` aliases and `claude-opus`/`claude-sonnet`/`claude-haiku` names and strips trailing `-high`/`-medium`/`-low` on other names, and counts a subject as `landed` once when any `merge` of the same unit or repository and pull request holds `merged_commit`.
+- Added to `grants[0]`, `lead`, `watch` and `rule`.
+- `sql_policy_scope_valid` and `sql_auto_prune_gate_ok` admit `units-closed-gt7d` and `deliver-reviews-gt7d` for `v3_host_restore` (leaving `codex-homes` `upload_only_class` everywhere and `deliver-reviews-gt7d` `upload_only_class` for `v1_ciphertext_proof` and `v2_pc_decrypt_attest`).
+- `ontology/migrate` carries nothing for the pair `62 63`.
+
+## Version 64: refresh finding `summary` on `see_finding_again` and `reopen_finding`
+
+Additive and not breaking.
+
+- `see_finding_again` and `reopen_finding` gain optional parameter `summary` (`nonempty_text`, `max_bytes: 600`; empty string refused `invalid_parameter`, omitted keeps prior summary); each rule sets `summary` to `$summary` when supplied and leaves the stored text unchanged when omitted (`engine/specs/ont/action.md` R65).
+- `ap watch` passes `cut(&sig.summary, SUMMARY)` on `see_finding_again`, `reopen_finding`, and the severity follow-up `see_finding_again` after reopen (and in `ap watch --triage-records`), keeping the existing `>57 min` / severity-rise gate.
+- `ontology/migrate` carries nothing for the pair `63 64`.

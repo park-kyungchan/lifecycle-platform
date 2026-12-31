@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests of git/: the includeIf matching, the roster checks (git/hooks/pre-commit
-# and git/hooks/pre-push) and the alias `git task-new`. Everything runs in scratch
+# Tests of git/: the includeIf matching and the roster checks (git/hooks/pre-commit
+# and git/hooks/pre-push). Everything runs in scratch
 # directories from mktemp -d, with a synthetic roster (made-up names and ids) and
 # Git's own configuration matching; no network, no root, no host path.
 set -euo pipefail
@@ -44,12 +44,13 @@ rewrite() {
       -e "s|/home/palantirkc/work/|$scratch/work/|g" \
       -e "s|/home/palantirkc/platforms/|$scratch/platforms/|g" \
       -e "s|/root/workspace/work/|$scratch/root-workspace/work/|g" \
+      -e "s|/root/workspace/archive/|$scratch/root-workspace/archive/|g" \
       -e "s|/root/workspace/platforms/|$scratch/root-workspace/platforms/|g" \
       -e "s|/root/workspace/external/reference-docs/|$scratch/root-workspace/external/reference-docs/|g" \
       -e "s|/var/lib/agent-platform/private/pupil-terms/roster\*\.json|$scratch/roster/students-*.json|g" \
       "$1" >"$2"
 }
-for file in work clones alias system; do
+for file in clones lessons system; do
   rewrite "$repo_root/git/$file.gitconfig" "$scratch/lib/$file.gitconfig"
 done
 for hook in pre-commit pre-push; do
@@ -70,6 +71,11 @@ cat >"$scratch/global.gitconfig" <<CFG
 CFG
 export GIT_CONFIG_NOSYSTEM=1
 export GIT_CONFIG_GLOBAL="$scratch/global.gitconfig"
+# Keep rustup's toolchain home across the HOME override so the rustfmt proxy works.
+rustup_home=${RUSTUP_HOME:-${HOME:+$HOME/.rustup}}
+if [[ -n "$rustup_home" && -d "$rustup_home" ]]; then
+  export RUSTUP_HOME="$rustup_home"
+fi
 export HOME="$scratch/home"
 export XDG_CONFIG_HOME="$scratch/xdg"
 export GIT_TERMINAL_PROMPT=0
@@ -125,9 +131,9 @@ refused_with() { # description, expected line pattern, expected number of lines
 # --- 1. matching: Git's own includeIf ------------------------------------------
 new_ws
 pass_if "ws repository: hooksPath" equals "$(git -C "$ws" config --get core.hooksPath)" "$scratch/lib/hooks"
-pass_if "ws repository: push.default" equals "$(git -C "$ws" config --get push.default)" upstream
+pass_if "ws repository: no push.default" equals "$(git -C "$ws" config --get push.default || true)" ""
 pass_if "ws repository: scope is the system file's include" \
-  equals "$(git -C "$ws" config --show-origin --get core.hooksPath | cut -f1)" "file:$scratch/lib/work.gitconfig"
+  equals "$(git -C "$ws" config --show-origin --get core.hooksPath | cut -f1)" "file:$scratch/lib/clones.gitconfig"
 stage "$ws" note.txt 'a line with Zelda Quillfeather in it'
 commit_try "$ws"
 refused_with "ws repository holds a term" '^private_term_staged@note.txt: 1 added lines' 1
@@ -180,26 +186,47 @@ for matched_clone in "$scratch/platforms/lifecycle-platform-other" \
   rm -f "$matched_clone/note.txt"
 done
 
-for unmatched in "$scratch/other/plain" "$scratch/work/wsx-demo" "$scratch/work/other-demo" \
-    "$scratch/root-workspace/external/reference-docs"; do
+for unmatched in "$scratch/other/plain" "$scratch/root-workspace/external/reference-docs" \
+    "$scratch/root-workspace/archive-old/demo"; do
   make_repo "$unmatched"
   pass_if "unmatched $(basename "$unmatched"): no hooksPath" equals "$(git -C "$unmatched" config --get core.hooksPath || true)" ""
   pass_if "unmatched $(basename "$unmatched"): no roster" equals "$(git -C "$unmatched" config --get agents.roster || true)" ""
   pass_if "unmatched $(basename "$unmatched"): no push.default" equals "$(git -C "$unmatched" config --get push.default || true)" ""
-  pass_if "unmatched $(basename "$unmatched"): the alias is there" \
-    not equals "$(git -C "$unmatched" config --get alias.task-new)" ""
   stage "$unmatched" note.txt 'Zelda Quillfeather'
   commit_try "$unmatched"
   pass_if "unmatched $(basename "$unmatched"): the commit passes" equals "$rc" 0
 done
+
+# No name takes a repository of work/ or of the archive out of the check: homes of programs, their trials, finished
+# works, and names that no list ever knew.
+for any_name in "$scratch/work/other-demo" "$scratch/root-workspace/work/academy/try/exam/repo" \
+    "$scratch/root-workspace/work/learning/program" "$scratch/root-workspace/work/edu-lessons-2" \
+    "$scratch/root-workspace/archive/edu-finished/repo" "$scratch/root-workspace/archive/ws-finished"; do
+  make_repo "$any_name"
+  pass_if "any name $any_name: scope is clones.gitconfig" \
+    equals "$(git -C "$any_name" config --show-origin --get core.hooksPath | cut -f1)" "file:$scratch/lib/clones.gitconfig"
+  stage "$any_name" note.txt 'Zelda Quillfeather'
+  commit_try "$any_name"
+  refused_with "any name $any_name holds a term" '^private_term_staged@note.txt: 1 added lines' 1
+done
+
+# The lessons' own repository holds the pupils' rows: it commits, and its own hooks run.
+lessons="$scratch/root-workspace/work/edu-lessons"
+make_repo "$lessons"
+pass_if "edu-lessons: hooksPath" equals "$(git -C "$lessons" config --get core.hooksPath)" .git/hooks
+printf '#!/bin/sh\ntouch "%s"\n' "$scratch/own-hook-ran" >"$lessons/.git/hooks/pre-commit"
+chmod 0755 "$lessons/.git/hooks/pre-commit"
+mkdir "$lessons/day"
+stage "$lessons" day/note.txt 'Zelda Quillfeather'
+commit_try "$lessons/day"
+pass_if "edu-lessons: a commit with a term passes" equals "$rc" 0
+pass_if "edu-lessons: its own hook ran" test -e "$scratch/own-hook-ran"
 
 # The dual /root/workspace/ prefix matches the same work and clone scopes.
 for task_dir in ws-v4 ap-v4 ont-v4 mem-v4; do
   make_repo "$scratch/root-workspace/work/$task_dir"
   pass_if "root-workspace $task_dir: hooksPath" \
     equals "$(git -C "$scratch/root-workspace/work/$task_dir" config --get core.hooksPath)" "$scratch/lib/hooks"
-  pass_if "root-workspace $task_dir: push.default" \
-    equals "$(git -C "$scratch/root-workspace/work/$task_dir" config --get push.default)" upstream
 done
 rw_clone="$scratch/root-workspace/platforms/lifecycle-platform"
 make_repo "$rw_clone"
@@ -213,27 +240,13 @@ rm -f "$rw_clone/note.txt"
 
 # The system file names the parent clone directories, and the lines carry no ".git".
 system_file="$repo_root/git/system.gitconfig"
-pass_if "system file: no excluded name" \
-  not grep -qE 'education-platform|academy-platform|education-dc-gang-a|/work/edu-' "$system_file"
-pass_if "system file: platforms line (legacy)" \
-  grep -qx '\[includeIf "gitdir:/home/palantirkc/platforms/"\]' "$system_file"
-pass_if "system file: platforms line (/root/workspace)" \
-  grep -qx '\[includeIf "gitdir:/root/workspace/platforms/"\]' "$system_file"
-pass_if "system file: no reference-docs line" \
-  not grep -q 'reference-docs' "$system_file"
-pass_if "system file: no absorbed or old clone" \
-  not grep -qE 'platforms/(agent-platform|ontology-platform|agent-vps-operations)/' "$system_file"
-pass_if "system file: twelve gitdir lines" equals "$(grep -c '^\[includeIf "gitdir:' "$system_file")" 12
-pass_if "system file: no .git in a gitdir line" not grep -q '^\[includeIf.*\.git' "$system_file"
+pass_if "system file: the scopes, in this order" \
+  equals "$(sed -n 's/^\[includeIf "gitdir:\(.*\)"\]$/\1/p' "$system_file" | paste -sd ' ')" \
+  "/home/palantirkc/work/ /home/palantirkc/platforms/ /root/workspace/work/ /root/workspace/archive/ /root/workspace/platforms/ /root/workspace/work/edu-lessons/"
 pass_if "hook pre-commit is executable" test -x "$repo_root/git/hooks/pre-commit"
 pass_if "hook pre-push is executable" test -x "$repo_root/git/hooks/pre-push"
-pass_if "work file has push.default upstream" \
-  equals "$(git config --file "$repo_root/git/work.gitconfig" --get push.default)" upstream
 pass_if "clones file has no push.default" \
   equals "$(git config --file "$repo_root/git/clones.gitconfig" --get push.default || true)" ""
-pass_if "work file sets roster*.json" \
-  equals "$(git config --file "$repo_root/git/work.gitconfig" --get agents.roster)" \
-  "/var/lib/agent-platform/private/pupil-terms/roster*.json"
 pass_if "clones file sets roster*.json" \
   equals "$(git config --file "$repo_root/git/clones.gitconfig" --get agents.roster)" \
   "/var/lib/agent-platform/private/pupil-terms/roster*.json"
@@ -458,99 +471,6 @@ commit_try "$ws" -c "agents.roster=$scratch/r-notjson/students-*.json"
 runner=(git)
 pass_if "xtrace inherited, roster not JSON: refused" equals "$rc" 1
 pass_if "xtrace inherited, roster not JSON: no term, no path" not grep -aqF "$scratch/r-notjson" "$scratch/out"
-
-# --- 4. the alias --------------------------------------------------------------
-git init -q --bare -b main "$scratch/remote.git"
-export AGENTS_WORK_ROOT="$scratch/work"
-export AGENTS_TASK_REMOTE="$scratch/remote.git"
-alias_run() { # directory, then the arguments after `git`
-  local where=$1
-  shift
-  rc=0
-  (cd "$where" && git "$@") >"$scratch/out" 2>&1 || rc=$?
-}
-
-alias_run "$scratch/other" task-new ws-newtask
-pass_if "task-new: exit status" equals "$rc" 0
-newdir="$scratch/work/ws-newtask"
-pass_if "task-new: the directory holds only .git" equals "$(ls -A "$newdir")" ".git"
-pass_if "task-new: the commit" equals "$(git -C "$newdir" log --format=%s)" "task ws-newtask started"
-pass_if "task-new: one commit" equals "$(git -C "$newdir" rev-list --count HEAD)" 1
-pass_if "task-new: the branch on the remote" \
-  equals "$(git --git-dir="$scratch/remote.git" rev-parse refs/heads/task/ws-newtask)" "$(git -C "$newdir" rev-parse HEAD)"
-pass_if "task-new: only that branch on the remote" \
-  equals "$(git --git-dir="$scratch/remote.git" for-each-ref --format='%(refname)')" "refs/heads/task/ws-newtask"
-pass_if "task-new: upstream of main" \
-  equals "$(git -C "$newdir" rev-parse --abbrev-ref 'main@{upstream}')" "origin/task/ws-newtask"
-pass_if "task-new: the remote url" equals "$(git -C "$newdir" remote get-url origin)" "$scratch/remote.git"
-pass_if "task-new: its own scope applies" equals "$(git -C "$newdir" config --get push.default)" upstream
-
-work_listing_before=$(ls -A "$scratch/work")
-alias_run "$scratch/other" task-new ws-newtask
-pass_if "task-new: an existing directory" equals "$rc" 1
-pass_if "task-new: exists" out_has '^task-new: exists$'
-
-for bad in '' bad WS-upper ws- ws--a ws-a- -ws-a xx-a ws_a 'ws-a b' 'ws-é' 'ws-a/b' 'ws-../x' $'ws-a\nb' \
-    "ws-$(printf 'a%.0s' $(seq 1 62))"; do
-  if [[ -z "$bad" ]]; then
-    alias_run "$scratch/other" task-new
-  else
-    alias_run "$scratch/other" task-new "$bad"
-  fi
-  pass_if "task-new refuses a name" equals "$rc" 1
-  pass_if "task-new refuses a name: message" equals "$(cat "$scratch/out")" "task-new: invalid name"
-done
-alias_run "$scratch/other" task-new ws-a ws-b
-pass_if "task-new refuses two names" equals "$rc" 1
-pass_if "task-new refuses names: nothing was made" equals "$(ls -A "$scratch/work")" "$work_listing_before"
-
-long="ws-$(printf 'a%.0s' $(seq 1 61))"
-alias_run "$scratch/other" task-new "$long"
-pass_if "task-new accepts 64 characters" equals "$rc" 0
-alias_run "$scratch/other" task-new ap-two-part-name
-pass_if "task-new accepts the ap scope" equals "$rc" 0
-
-# AP_WORKSPACE_ROOT sets the default work root when AGENTS_WORK_ROOT is unset.
-rc=0
-(cd "$scratch/other" && env -u AGENTS_WORK_ROOT AP_WORKSPACE_ROOT="$scratch/root-workspace/" git task-new ws-from-wsroot) >"$scratch/out" 2>&1 || rc=$?
-pass_if "task-new via AP_WORKSPACE_ROOT: exit status" equals "$rc" 0
-pass_if "task-new via AP_WORKSPACE_ROOT: created under root-workspace/work" \
-  test -d "$scratch/root-workspace/work/ws-from-wsroot/.git"
-pass_if "task-new via AP_WORKSPACE_ROOT: its own scope applies" \
-  equals "$(git -C "$scratch/root-workspace/work/ws-from-wsroot" config --get push.default)" upstream
-
-# Run from inside a linked worktree: that clone's remotes, branches and log do not change.
-snapshot() {
-  {
-    git -C "$clone" remote -v
-    git -C "$clone" for-each-ref
-    git -C "$clone" log --all --format=%H
-    git -C "$clone" worktree list
-    sha256sum <"$clone/.git/config"
-    git -C "$linked" status --short
-    git -C "$linked" rev-parse --abbrev-ref HEAD
-  } 2>&1
-}
-before=$(snapshot)
-alias_run "$linked" task-new ws-fromworktree
-pass_if "task-new from a linked worktree: exit status" equals "$rc" 0
-pass_if "task-new from a linked worktree: the commit is in the new directory" \
-  equals "$(git -C "$scratch/work/ws-fromworktree" log --format=%s)" "task ws-fromworktree started"
-pass_if "task-new from a linked worktree: the clone is unchanged" equals "$(snapshot)" "$before"
-pass_if "task-new from a linked worktree: the new repository's git dir" \
-  equals "$(git -C "$scratch/work/ws-fromworktree" rev-parse --git-dir)" ".git"
-
-# The check refuses the alias's own commit while the roster cannot be read: it stops
-# after `remote add`, leaving only .git, and the name then answers "exists".
-rc=0
-(cd "$scratch/other" && git -c "agents.roster=$scratch/r-none/*.json" task-new ws-halfway) >"$scratch/out" 2>&1 || rc=$?
-pass_if "task-new with an unreadable roster: refused" equals "$rc" 1
-pass_if "task-new with an unreadable roster: roster_unreadable" out_has '^roster_unreadable'
-pass_if "task-new with an unreadable roster: only .git" equals "$(ls -A "$scratch/work/ws-halfway")" ".git"
-pass_if "task-new with an unreadable roster: no branch" \
-  not git --git-dir="$scratch/remote.git" rev-parse --verify -q refs/heads/task/ws-halfway
-alias_run "$scratch/other" task-new ws-halfway
-pass_if "task-new after that: exists" out_has '^task-new: exists$'
 
 # --- 5. pre-push ---------------------------------------------------------------
 push_try() { # repo [extra git args...]
@@ -977,6 +897,103 @@ pass_if "pre-push remote url not passed to python3: argv excludes secret" \
 pass_if "pre-push remote url not passed to python3: argv excludes url" \
   not grep -qF "$fake_secret_url" "$scratch/py-argv"
 
+# 5t. Commit message (subject, body, empty commit), author/committer name, branch/tag names, annotated tag message.
+meta_refused() { # description, expected line pattern
+  pass_if "$1: exit status" equals "$rc" 1
+  pass_if "$1: output" out_has "$2"
+  pass_if "$1: no term in output" leak_free
+}
+new_push_pair
+stage "$ws" s.txt 'clean'
+git -C "$ws" commit -q --no-verify -m 'Zelda Quillfeather subject'
+push_try "$ws"
+meta_refused "pre-push commit subject" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+new_push_pair
+stage "$ws" b.txt 'clean'
+git -C "$ws" commit -q --no-verify -m 'clean subject' -m 'body has QX7741'
+push_try "$ws"
+meta_refused "pre-push commit body" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+new_push_pair
+git -C "$ws" commit -q --no-verify --allow-empty -m 'empty Marta Vessel'
+push_try "$ws"
+meta_refused "pre-push empty commit message" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+new_push_pair
+stage "$ws" d.txt 'seed'
+commit_try "$ws"
+git -C "$ws" push -q origin main
+git -C "$ws" rm -q d.txt
+git -C "$ws" commit -q --no-verify -m 'del MV-3302'
+push_try "$ws"
+meta_refused "pre-push deletion-only commit message" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+new_push_pair
+stage "$ws" a.txt 'clean'
+GIT_AUTHOR_NAME='Zelda Quillfeather' git -C "$ws" commit -q --no-verify -m 'clean'
+push_try "$ws"
+meta_refused "pre-push author name" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+new_push_pair
+stage "$ws" c.txt 'clean'
+GIT_COMMITTER_NAME='Ünal Bergström' git -C "$ws" commit -q --no-verify -m 'clean'
+push_try "$ws"
+meta_refused "pre-push committer name" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+new_push_pair
+rc=0
+git -C "$ws" push origin HEAD:refs/heads/branch-90817 >"$scratch/out" 2>&1 || rc=$?
+meta_refused "pre-push branch name" '^private_term_pushed: pushed ref name holds a roster name or id$'
+
+new_push_pair
+rc=0
+git -C "$ws" push origin HEAD:refs/tags/tag-QX7741 >"$scratch/out" 2>&1 || rc=$?
+meta_refused "pre-push lightweight tag name" '^private_term_pushed: pushed ref name holds a roster name or id$'
+
+new_push_pair
+git -C "$ws" tag -a v1-bad -m 'tag for Zelda Quillfeather'
+rc=0
+git -C "$ws" push origin v1-bad >"$scratch/out" 2>&1 || rc=$?
+meta_refused "pre-push annotated tag message" '^private_term_pushed: annotated tag holds a roster name or id$'
+
+new_push_pair
+git -C "$ws" tag -a v1-ok -m 'clean release note'
+rc=0
+git -C "$ws" push origin v1-ok >"$scratch/out" 2>&1 || rc=$?
+pass_if "pre-push clean annotated tag passes" equals "$rc" 0
+
+new_push_pair
+stage "$ws" ae.txt 'clean'
+GIT_AUTHOR_EMAIL='Zelda Quillfeather@example.invalid' git -C "$ws" commit -q --no-verify -m 'clean'
+push_try "$ws"
+meta_refused "pre-push author email" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+new_push_pair
+stage "$ws" ce.txt 'clean'
+GIT_COMMITTER_EMAIL='QX7741@example.invalid' git -C "$ws" commit -q --no-verify -m 'clean'
+push_try "$ws"
+meta_refused "pre-push committer email" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
+new_push_pair
+GIT_COMMITTER_NAME='Marta Vessel' git -C "$ws" tag -a v1-tagger-name -m 'clean note'
+rc=0
+git -C "$ws" push origin v1-tagger-name >"$scratch/out" 2>&1 || rc=$?
+meta_refused "pre-push annotated tag tagger name" '^private_term_pushed: annotated tag holds a roster name or id$'
+
+new_push_pair
+GIT_COMMITTER_EMAIL='MV-3302@example.invalid' git -C "$ws" tag -a v1-tagger-email -m 'clean note'
+rc=0
+git -C "$ws" push origin v1-tagger-email >"$scratch/out" 2>&1 || rc=$?
+meta_refused "pre-push annotated tag tagger email" '^private_term_pushed: annotated tag holds a roster name or id$'
+
+new_push_pair
+git -C "$ws" config i18n.logOutputEncoding ISO-8859-1
+stage "$ws" enc.txt 'clean'
+git -C "$ws" commit -q --no-verify -m 'Ünal Bergström'
+push_try "$ws"
+meta_refused "pre-push non-UTF-8 logOutputEncoding" '^private_term_pushed: commit message, author or committer holds a roster name or id \([0-9a-f]+\)$'
+
 # --- 6. work/studio-* scope and two roster files (roster.json + roster-studio.json) ---
 mkdir -p "$scratch/two-rosters" "$scratch/only-first" "$scratch/only-second"
 cp "$scratch/roster/students-a.json" "$scratch/two-rosters/roster.json"
@@ -995,10 +1012,8 @@ for studio_repo in "$scratch/work/studio-x" "$scratch/root-workspace/work/studio
   make_repo "$studio_repo"
   pass_if "studio scope $studio_repo: hooksPath" \
     equals "$(git -C "$studio_repo" config --get core.hooksPath || true)" "$scratch/lib/hooks"
-  pass_if "studio scope $studio_repo: push.default" \
-    equals "$(git -C "$studio_repo" config --get push.default || true)" upstream
-  pass_if "studio scope $studio_repo: scope is work.gitconfig" \
-    equals "$(git -C "$studio_repo" config --show-origin --get core.hooksPath | cut -f1)" "file:$scratch/lib/work.gitconfig"
+  pass_if "studio scope $studio_repo: scope is clones.gitconfig" \
+    equals "$(git -C "$studio_repo" config --show-origin --get core.hooksPath | cut -f1)" "file:$scratch/lib/clones.gitconfig"
 done
 
 studio_ws="$scratch/work/studio-x"
@@ -1045,6 +1060,165 @@ git -C "$studio_only2" commit -q --no-verify -m bypass2
 push_try "$studio_only2" -c "agents.roster=$scratch/only-second/roster*.json"
 pass_if "only roster-studio.json: push refuses second term" equals "$rc" 1
 pass_if "only roster-studio.json: push no term leaked" leak_free
+
+# --- 7. pre-commit: rustfmt check for staged .rs files -------------------------
+# Probe whether rustfmt really formats from / in this environment.
+rustfmt_judges=0
+if command -v rustfmt >/dev/null 2>&1; then
+  probe_out=$(printf 'fn main(){let x=1;}\n' | (cd / && RUSTUP_AUTO_INSTALL=0 rustfmt --edition 2024 --check 2>/dev/null)) || true
+  [[ "$probe_out" == "Diff in"* ]] && rustfmt_judges=1
+fi
+if (( rustfmt_judges == 0 )); then
+  printf 'test-git-config: rustfmt does not format from /; judging rustfmt cases skipped\n'
+fi
+
+if (( rustfmt_judges == 1 )); then
+# Badly formatted staged .rs is refused and named; formatted passes.
+new_ws
+stage "$ws" bad.rs 'fn main(){let x=1;}'
+commit_try "$ws"
+refused_with "rustfmt: badly formatted staged .rs refused" '^not_formatted@bad\.rs: run rustfmt --edition 2024 bad\.rs$' 1
+stage "$ws" bad.rs $'fn main() {\n    let x = 1;\n}'
+commit_try "$ws"
+pass_if "rustfmt: formatted staged .rs passes" equals "$rc" 0
+pass_if "rustfmt: formatted staged .rs prints nothing" equals "$(out_lines)" 0
+
+# Staged content decides, not the working copy.
+new_ws
+stage "$ws" staged_good.rs $'fn main() {\n    let x = 1;\n}'
+printf '%s\n' 'fn main(){let x=1;}' >"$ws/staged_good.rs"
+commit_try "$ws"
+pass_if "rustfmt: staged good, working copy bad passes" equals "$rc" 0
+
+new_ws
+stage "$ws" staged_bad.rs 'fn main(){let x=1;}'
+printf '%s\n' $'fn main() {\n    let x = 1;\n}' >"$ws/staged_bad.rs"
+commit_try "$ws"
+refused_with "rustfmt: staged bad, working copy good refused" '^not_formatted@staged_bad\.rs: run rustfmt --edition 2024 staged_bad\.rs$' 1
+
+# A path starting with "0:" is read from stage 0 by its own name, not stripped.
+new_ws
+stage "$ws" 'bar.rs' $'fn main() {\n    let x = 1;\n}'
+stage "$ws" '0:bar.rs' 'fn main(){let x=1;}'
+commit_try "$ws"
+refused_with "rustfmt: path starting with 0: refused by its own name" '^not_formatted@0:bar\.rs: run rustfmt --edition 2024 0:bar\.rs$' 1
+
+# A path with a space works.
+new_ws
+mkdir -p "$ws/dir with space"
+stage "$ws" 'dir with space/my file.rs' 'fn main(){let x=1;}'
+commit_try "$ws"
+refused_with "rustfmt: path with space refused" '^not_formatted@dir with space/my file\.rs: run rustfmt --edition 2024 dir with space/my file\.rs$' 1
+
+# A roster hit with a bad .rs file beside it is still refused.
+new_ws
+stage "$ws" 'Zelda Quillfeather.rs' 'fn main(){let x=1;}'
+stage "$ws" other.rs 'fn main(){let y=2;}'
+commit_try "$ws"
+refused_with "rustfmt: roster path with bad .rs beside it" '^private_term_staged|^not_formatted' 2
+pass_if "rustfmt: roster path count line present" out_has '^private_term_staged: 1 staged paths hold a roster name or id$'
+pass_if "rustfmt: bad .rs beside roster path reported" out_has '^not_formatted@other\.rs: run rustfmt --edition 2024 other\.rs$'
+pass_if "rustfmt: no term leaked with bad .rs beside it" leak_free
+
+# A bad file and a generated file staged together: refused, refusal before notice.
+new_ws
+stage "$ws" bad_beside.rs 'fn main(){let x=1;}'
+stage "$ws" gen_beside.rs $'// Generated by ont-gen from a schema\nfn main(){let x=1;}'
+commit_try "$ws"
+refused_with "rustfmt: bad and generated staged together" '^not_formatted@bad_beside\.rs:|^format_not_checked: 1 staged \.rs files \(generated, not parsed, or rustfmt did not run\); the hosted check decides$' 2
+pass_if "rustfmt: bad and generated: not_formatted before format_not_checked" \
+  bash -c '[[ "$(sed -n "1p" "$1")" == not_formatted@bad_beside.rs:* && "$(sed -n "2p" "$1")" == "format_not_checked: 1 staged .rs files (generated, not parsed, or rustfmt did not run); the hosted check decides" ]]' _ "$scratch/out"
+
+new_ws
+stage "$ws" not_first.rs $'fn main(){let x=1;}\n// Generated by ont-gen from a schema'
+commit_try "$ws"
+refused_with "rustfmt: generated marker on second line refused" '^not_formatted@not_first\.rs: run rustfmt --edition 2024 not_first\.rs$' 1
+
+# A worktree rust-toolchain.toml cannot choose the formatter (when rustfmt is a rustup proxy).
+rustfmt_path=$(command -v rustfmt || true)
+if [[ -n "$rustfmt_path" && "$(basename "$(readlink -f "$rustfmt_path")")" == rustup ]]; then
+  new_ws
+  fake_tc="$scratch/fake-toolchain"
+  mkdir -p "$fake_tc/bin"
+  tc_marker="$scratch/fake-rustfmt-ran"
+  cat >"$fake_tc/bin/rustfmt" <<SH
+#!/bin/sh
+printf 'ran\n' >"$tc_marker"
+exit 0
+SH
+  chmod 0755 "$fake_tc/bin/rustfmt"
+  printf '[toolchain]\npath = "%s"\n' "$fake_tc" >"$ws/rust-toolchain.toml"
+  stage "$ws" tc.rs 'fn main(){let x=1;}'
+  commit_try "$ws"
+  refused_with "rustfmt: rust-toolchain.toml does not choose formatter" '^not_formatted@tc\.rs: run rustfmt --edition 2024 tc\.rs$' 1
+  pass_if "rustfmt: scratch toolchain rustfmt did not run" not test -e "$tc_marker"
+else
+  printf 'test-git-config: rustfmt is not a rustup proxy; rust-toolchain.toml case skipped\n'
+fi
+fi
+
+# Unparseable .rs file passes.
+new_ws
+stage "$ws" broken.rs 'fn main( { let ='
+commit_try "$ws"
+pass_if "rustfmt: unparseable .rs passes" equals "$rc" 0
+pass_if "rustfmt: unparseable .rs prints format_not_checked" \
+  out_has '^format_not_checked: 1 staged \.rs files \(generated, not parsed, or rustfmt did not run\); the hosted check decides$'
+pass_if "rustfmt: unparseable .rs line count" equals "$(out_lines)" 1
+
+# Deleted .rs file passes.
+new_ws
+stage "$ws" gone.rs 'fn main(){let x=1;}'
+git -C "$ws" commit -q --no-verify -m seed-bad-rs
+git -C "$ws" rm -q gone.rs
+commit_try "$ws"
+pass_if "rustfmt: deleted .rs passes" equals "$rc" 0
+
+# Without rustfmt on PATH a badly formatted .rs file passes.
+new_ws
+stage "$ws" norustfmt.rs 'fn main(){let x=1;}'
+no_rustfmt_bin="$scratch/no-rustfmt-bin"
+python3 - "$no_rustfmt_bin" <<'PY'
+import os, sys
+dst = sys.argv[1]
+os.makedirs(dst, exist_ok=True)
+for d in os.environ.get("PATH", "").split(":"):
+    if not d or not os.path.isdir(d):
+        continue
+    for name in os.listdir(d):
+        if name == "rustfmt":
+            continue
+        target = os.path.join(dst, name)
+        if os.path.lexists(target):
+            continue
+        src = os.path.join(d, name)
+        if os.path.isfile(src) and os.access(src, os.X_OK):
+            os.symlink(src, target)
+PY
+runner=(env "PATH=$no_rustfmt_bin" git)
+commit_try "$ws"
+runner=(git)
+pass_if "rustfmt: missing rustfmt passes bad .rs" equals "$rc" 0
+pass_if "rustfmt: missing rustfmt prints format_not_checked" \
+  out_has '^format_not_checked: 1 staged \.rs files \(generated, not parsed, or rustfmt did not run\); the hosted check decides$'
+pass_if "rustfmt: missing rustfmt line count" equals "$(out_lines)" 1
+
+# A roster hit alone is still refused without a format line.
+new_ws
+stage "$ws" 'Zelda Quillfeather.rs' 'fn main(){let x=1;}'
+commit_try "$ws"
+refused_with "rustfmt: roster path alone still refused without format line" \
+  '^private_term_staged: 1 staged paths hold a roster name or id$' 1
+pass_if "rustfmt: roster path not printed" not out_has 'not_formatted'
+
+# A generated file (first line starts with "// Generated by ") passes.
+new_ws
+stage "$ws" generated.rs $'// Generated by ont-gen from a schema\nfn main(){let x=1;}'
+commit_try "$ws"
+pass_if "rustfmt: generated .rs passes" equals "$rc" 0
+pass_if "rustfmt: generated .rs prints format_not_checked" \
+  out_has '^format_not_checked: 1 staged \.rs files \(generated, not parsed, or rustfmt did not run\); the hosted check decides$'
+pass_if "rustfmt: generated .rs line count" equals "$(out_lines)" 1
 
 if (( failures > 0 )); then
   printf 'test-git-config: %d of %d checks failed\n' "$failures" "$checks" >&2

@@ -37,7 +37,8 @@ fn marked(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut c = Command::new("sh");
     c.args(["-c", ": > \"$1\"; shift; exec \"$@\"", "sh"])
         .arg(mark)
-        .arg(program);
+        .arg(program)
+        .env("AP_CALLS_LOG", "");
     c
 }
 /// `spawn_marked` starts a command made by `marked` and returns once its marker exists, that is once the
@@ -230,8 +231,6 @@ enum Start {
     Fail,
 }
 
-type ProbeEnv = (String, String, Vec<(String, String)>);
-
 struct W {
     t: PathBuf,
     /// Every program, in order: (program, arguments, JSON body, or for a launch its cwd and env).
@@ -328,6 +327,10 @@ struct W {
     scripts: BTreeMap<String, BTreeMap<String, Unit>>,
     /// `git ls-tree <commit> -- scripts/...` fails.
     scripts_fail: bool,
+    /// `schemas/` of each commit (none named: none): name, mode, object type, bytes.
+    schemas: BTreeMap<String, BTreeMap<String, Unit>>,
+    /// `git ls-tree <commit> -- schemas/...` fails.
+    schemas_fail: bool,
     pg_corpus_present: bool,
     pg_corpus_mode: Option<&'static str>,
     /// `git ls-tree <commit> deploy/` fails; a checkout fails.
@@ -403,28 +406,6 @@ struct W {
     tip_switch: bool,
     /// The call dies at its n-th program, before the program did anything.
     kill_at: Option<usize>,
-    /// Scripted replies for R90/R91 pre-swap probes keyed by `(which, probe_name)`.
-    probe_mock: BTreeMap<(String, String), std::collections::VecDeque<ProbeReply>>,
-    /// Recorded `(which, probe_name, env)` for R90/R91 probe invocations.
-    probe_envs: Vec<ProbeEnv>,
-    /// Simulated duration added to `clock_offset` after each probe call.
-    probe_advance: std::time::Duration,
-    /// Ordered `(which, probe_name)` list of probe calls seen.
-    probe_seen: Vec<(String, String)>,
-    /// Count of `git show <commit>:host/etc/agent-platform/policy.json` calls seen.
-    tip_policy_calls: usize,
-    /// Optional scripted reply for the 2nd (probe) `git show` of tip policy.
-    probe_tip_policy_reply: Option<ProbeReply>,
-    /// Simulated duration added to `clock_offset` on the 2nd (probe) `git show` of tip policy.
-    probe_tip_policy_advance: std::time::Duration,
-    /// Recorded `ms` timeout passed to the 2nd (probe) `git show` of tip policy.
-    probe_tip_policy_ms: Option<u64>,
-    /// When true, probe calls for `ap` invoke the real binary via `Host::call_env`.
-    real_ap_probes: bool,
-    /// Optional `PATH` override passed to real `ap` probes.
-    real_probe_path: Option<String>,
-    /// Optional real built `ap` binary path substituted for both installed and staged probes.
-    real_ap_bin: Option<String>,
 }
 
 #[derive(Clone)]
@@ -598,6 +579,8 @@ impl W {
             deploy: BTreeMap::new(),
             scripts: BTreeMap::new(),
             scripts_fail: false,
+            schemas: BTreeMap::new(),
+            schemas_fail: false,
             pg_corpus_present: false,
             pg_corpus_mode: None,
             units_fail: false,
@@ -638,17 +621,6 @@ impl W {
             hub: None,
             tip_switch: true,
             kill_at: None,
-            probe_mock: BTreeMap::new(),
-            probe_envs: vec![],
-            probe_advance: std::time::Duration::ZERO,
-            probe_seen: vec![],
-            tip_policy_calls: 0,
-            probe_tip_policy_reply: None,
-            probe_tip_policy_advance: std::time::Duration::ZERO,
-            probe_tip_policy_ms: None,
-            real_ap_probes: false,
-            real_probe_path: None,
-            real_ap_bin: None,
         };
         w.lock = w.p("deliver.lock");
         for n in 1..=k {
@@ -703,11 +675,31 @@ impl W {
     fn p(&self, rel: &str) -> String {
         self.t.join(rel).to_str().unwrap().to_owned()
     }
-    /// The entry `deploy/<name>` of `commit`: its mode, object type and bytes.
+    /// The entry `deploy/<name>` (or `scripts/<name>` or `schemas/<name>`) of `commit`: its mode,
+    /// object type and bytes.
     fn unit_at(&self, commit: &str, name: &str) -> Option<Unit> {
-        match name.strip_prefix("scripts/") {
-            Some(n) => self.scripts.get(commit)?.get(n).cloned(),
-            None => self.deploy.get(commit)?.get(name).cloned(),
+        if let Some(n) = name.strip_prefix("scripts/") {
+            self.scripts.get(commit)?.get(n).cloned()
+        } else if let Some(n) = name.strip_prefix("schemas/") {
+            self.schemas.get(commit)?.get(n).cloned()
+        } else {
+            self.deploy.get(commit)?.get(name).cloned()
+        }
+    }
+    /// `schemas/<name>` with `bytes` and `mode` at each commit c(n) of `ns`.
+    fn schema(
+        &mut self,
+        ns: impl IntoIterator<Item = u32>,
+        name: &str,
+        mode: &'static str,
+        bytes: &str,
+    ) {
+        for n in ns {
+            let entry = (mode, "blob", bytes.as_bytes().to_vec());
+            self.schemas
+                .entry(c(n))
+                .or_default()
+                .insert(name.into(), entry);
         }
     }
     /// `scripts/<name>` with `bytes` and `mode` at each commit c(n) of `ns`.
@@ -1120,7 +1112,21 @@ impl W {
                     .collect();
                 Self::text(!self.scripts_fail, &lines)
             }
-            ["ls-tree", k, path] if path.starts_with("deploy/") || path.starts_with("scripts/") => {
+            ["ls-tree", k, "--", paths @ ..] if paths.iter().all(|p| p.starts_with("schemas/")) => {
+                let lines: String = paths
+                    .iter()
+                    .filter_map(|p| {
+                        let (mode, kind, b) = self.unit_at(k, p)?;
+                        Some(format!("{mode} {kind} {}\t{p}\n", &sha(&b)[..40]))
+                    })
+                    .collect();
+                Self::text(!self.schemas_fail, &lines)
+            }
+            ["ls-tree", k, path]
+                if path.starts_with("deploy/")
+                    || path.starts_with("scripts/")
+                    || path.starts_with("schemas/") =>
+            {
                 let line = self
                     .unit_at(k, path.strip_prefix("deploy/").unwrap_or(path))
                     .map_or(String::new(), |(mode, kind, b)| {
@@ -1215,27 +1221,10 @@ impl W {
                             stdout: bytes,
                         })
                     }
-                    "host/etc/agent-platform/policy.json" => {
-                        self.tip_policy_calls += 1;
-                        if self.tip_policy_calls >= 2 {
-                            self.probe_tip_policy_ms = Some(ms);
-                            self.clock_offset += self.probe_tip_policy_advance;
-                            if let Some(reply) = self.probe_tip_policy_reply.clone() {
-                                return match reply {
-                                    ProbeReply::Timeout => Err(Failure {
-                                        code: "process_failed",
-                                        field: "git".to_owned(),
-                                        detail: json!({"cause": "timeout", "ms": ms, "bound_ms": ms}),
-                                    }),
-                                    ProbeReply::Exit(code, out) => W::reply(code, &out),
-                                };
-                            }
-                        }
-                        Self::text(
-                            true,
-                            &json!({"deliver": {"train_release": self.tip_switch}}).to_string(),
-                        )
-                    }
+                    "host/etc/agent-platform/policy.json" => Self::text(
+                        true,
+                        &json!({"deliver": {"train_release": self.tip_switch}}).to_string(),
+                    ),
                     "deploy/roles.json" => {
                         Self::text(self.roles_blob.is_some(), self.roles_blob.unwrap_or(""))
                     }
@@ -1243,10 +1232,14 @@ impl W {
                         true,
                         &json!({"format": 1, "version": self.tip_schema}).to_string(),
                     ),
-                    p if p.starts_with("scripts/") => match self.unit_at(commit, p) {
-                        Some((_, "blob", b)) => Self::text(true, &String::from_utf8(b).unwrap()),
-                        _ => Self::text(false, ""),
-                    },
+                    p if p.starts_with("scripts/") || p.starts_with("schemas/") => {
+                        match self.unit_at(commit, p) {
+                            Some((_, "blob", b)) => {
+                                Self::text(true, &String::from_utf8(b).unwrap())
+                            }
+                            _ => Self::text(false, ""),
+                        }
+                    }
                     p if p.starts_with("deploy/") => match self.unit_at(commit, &p[7..]) {
                         _ if self.lost_units.iter().any(|n| p[7..] == **n) => Self::text(false, ""),
                         Some((_, "blob", b)) => Self::text(true, &String::from_utf8(b).unwrap()),
@@ -1495,14 +1488,24 @@ impl W {
                 let all = body["where"]["all"].as_array().unwrap();
                 // The engine answers `qualified: false` to a filter on an optional property as soon
                 // as one scanned object lacks it.
-                let qualified = all
-                    .iter()
-                    .all(|f| allowed.contains(&f["eq"][0].as_str().unwrap()));
+                let qualified = all.iter().all(|f| {
+                    f["eq"][0]
+                        .as_str()
+                        .or_else(|| f["in"][0].as_str())
+                        .is_some_and(|k| allowed.contains(&k))
+                });
                 let objects: Vec<Value> = rows
                     .iter()
                     .filter(|r| {
-                        all.iter()
-                            .all(|f| r[f["eq"][0].as_str().unwrap()] == f["eq"][1])
+                        all.iter().all(|f| {
+                            if let Some(k) = f["eq"][0].as_str() {
+                                r[k] == f["eq"][1]
+                            } else if let Some(k) = f["in"][0].as_str() {
+                                f["in"][1].as_array().is_some_and(|vs| vs.contains(&r[k]))
+                            } else {
+                                false
+                            }
+                        })
                     })
                     .map(|r| {
                         let fields: serde_json::Map<String, Value> = r
@@ -1942,29 +1945,6 @@ impl System for W {
             self.gh_env_keys
                 .push(env.iter().map(|(k, _)| (*k).to_owned()).collect());
         }
-        if let Some((which, name)) = self.probe_kind(program, args) {
-            self.calls
-                .push((program.into(), args.to_vec(), input.clone()));
-            self.dies();
-            self.probe_seen.push((which.to_owned(), name.to_owned()));
-            self.probe_envs.push((
-                which.to_owned(),
-                name.to_owned(),
-                env.iter()
-                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                    .collect(),
-            ));
-            self.clock_offset += self.probe_advance;
-            if self.real_ap_probes && program.ends_with("/ap") {
-                let mut e: Vec<(&str, &str)> = env.to_vec();
-                if let Some(p) = self.real_probe_path.as_deref() {
-                    e.push(("PATH", p));
-                }
-                let bin = self.real_ap_bin.as_deref().unwrap_or(program);
-                return ap::deliver::run_probe_command(bin, args, input, ms, &e);
-            }
-            return self.probe_reply(which, name, ms);
-        }
         self.call(program, args, input, ms)
     }
     fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
@@ -2208,6 +2188,7 @@ impl System for W {
             ("AP_UNIT_DIR".into(), self.p("units")),
             ("AP_INSTALL_LOCK".into(), self.p("install.lock")),
             ("AP_LIB_DIR".into(), self.p("lib")),
+            ("AP_SHARE_DIR".into(), self.p("share")),
             ("ONT_INSTALL_BIN_DIR".into(), self.p("ont-bin")),
             ("ONT_INSTALL_STATE_DIR".into(), self.p("ont-state")),
         ]
@@ -3623,11 +3604,7 @@ fn d12_rollback_exact_calls() {
     };
     let want = vec![
         search(vec![eq("target", target()), eq("status", json!("running"))]),
-        // Step 2 on every call: the PC's running attempts of the engine, then the engine's (R61).
-        search(vec![
-            eq("target", etarget()),
-            eq("status", json!("running")),
-        ]),
+        // Step 2 on every call: the engine's running attempts (R38).
         search(vec![
             eq("target", etarget()),
             eq("status", json!("running")),
@@ -3667,7 +3644,7 @@ fn d12_rollback_exact_calls() {
             "parameters": {"install": id, "outcome": "installed", "to": back}}),
         ),
         index,
-        // The runners of A's `from` (R77).
+        // The runners and confined service scripts/schema of A's `from` (R77, R92).
         git(&[
             "ls-tree",
             &back,
@@ -3675,6 +3652,14 @@ fn d12_rollback_exact_calls() {
             "scripts/ap-adhoc-run",
             "scripts/ap-batch-claude",
             "scripts/ap-batch-vertex",
+            "scripts/ap-dashboard-feed",
+            "scripts/ap-observatory-page",
+        ]),
+        git(&[
+            "ls-tree",
+            &back,
+            "--",
+            "schemas/lifecycle-arch-snapshot-v1.schema.json",
         ]),
         // backup-store.sh of A's `from`.
         git(&["ls-tree", &back, "--", "scripts/backup-store.sh"]),
@@ -4207,7 +4192,7 @@ fn d2_exit_codes_of_the_limits() {
 
 // ---- D7 the record -----------------------------------------------------------------------------
 
-const MEMBERS: [&str; 25] = [
+const MEMBERS: [&str; 24] = [
     "at",
     "by",
     "repository",
@@ -4232,7 +4217,6 @@ const MEMBERS: [&str; 25] = [
     "roles",
     "merges",
     "scripts",
-    "probes",
 ];
 fn members(v: &Value) -> Vec<String> {
     let mut keys: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
@@ -4611,11 +4595,7 @@ fn d10_exact_calls_of_an_install() {
             "install",
             vec![eq("target", target()), eq("status", json!("running"))],
         ),
-        // Step 2 on every call: the PC's running attempts of the engine, then the engine's (R61).
-        search(
-            "install",
-            vec![eq("target", etarget()), eq("status", json!("running"))],
-        ),
+        // Step 2 on every call: the engine's running attempts (R38).
         search(
             "install",
             vec![eq("target", etarget()), eq("status", json!("running"))],
@@ -4716,7 +4696,8 @@ fn d10_exact_calls_of_an_install() {
                 "rollback_binary": kept, "rollback_content": w.tarball()}}),
         ),
         index,
-        // The runners of T (R77), after the close and before the merges of R76.
+        // The runners and confined service scripts/schema of T (R77, R92), after the close and
+        // before the merges of R76.
         git(&[
             "ls-tree",
             &tip,
@@ -4724,6 +4705,14 @@ fn d10_exact_calls_of_an_install() {
             "scripts/ap-adhoc-run",
             "scripts/ap-batch-claude",
             "scripts/ap-batch-vertex",
+            "scripts/ap-dashboard-feed",
+            "scripts/ap-observatory-page",
+        ]),
+        git(&[
+            "ls-tree",
+            &tip,
+            "--",
+            "schemas/lifecycle-arch-snapshot-v1.schema.json",
         ]),
         // Optional backup-store.sh and ont-pg-corpus probes (absent in mock repos).
         git(&["ls-tree", &tip, "--", "scripts/backup-store.sh"]),
@@ -6120,6 +6109,7 @@ impl Co {
 const TOP: &str = "rev-parse --show-toplevel";
 const BRANCH: &str = "symbolic-ref --short -q HEAD";
 const STATUS: &str = "status --porcelain --untracked-files=no";
+const REMOTE_URL: &str = "config --get remote.origin.url";
 const HEAD: &str = "rev-parse --verify HEAD^{commit}";
 const TIP: &str = "rev-parse --verify refs/remotes/origin/main^{commit}";
 fn fetch_words() -> String {
@@ -6127,6 +6117,9 @@ fn fetch_words() -> String {
 }
 fn ancestor_words(co: &Co) -> String {
     format!("merge-base --is-ancestor {} {}", co.head, co.tip)
+}
+fn rev_list_words(co: &Co) -> String {
+    format!("rev-list --first-parent --parents {}..{}", co.head, co.tip)
 }
 fn merge_words(co: &Co) -> String {
     format!("merge --ff-only --quiet {}", co.tip)
@@ -6177,11 +6170,19 @@ impl W {
             TOP => ("toplevel", format!("{}\n", co.top)),
             BRANCH => ("branch", format!("{}\n", co.branch)),
             STATUS => ("status", if co.dirty { " M f\n" } else { "" }.to_owned()),
+            REMOTE_URL => (
+                "remote-url",
+                "https://example.invalid/o/other.git\n".to_owned(),
+            ),
             HEAD if co.merged => ("after", format!("{}\n", co.after)),
             HEAD => ("head", format!("{}\n", co.head)),
             TIP => ("tip", format!("{}\n", co.tip)),
             _ if joined == fetch_words() => ("fetch", String::new()),
             _ if joined == ancestor_words(co) => ("merge-base", String::new()),
+            _ if joined == rev_list_words(co) => ("rev-list", format!("{} {}\n", co.tip, co.head)),
+            _ if joined.starts_with("rev-list --first-parent --parents ") => {
+                ("rev-list", String::new())
+            }
             _ if joined == merge_words(co) => {
                 co.merged = true;
                 ("merge", String::new())
@@ -6199,6 +6200,26 @@ impl W {
         git.map(|(_, a, _)| (a[2].clone(), a[9..].join(" ")))
             .collect()
     }
+    /// The commands run by the `checkouts` step only (before `mark_merges`), in order.
+    fn at_checkout_step(&self) -> Vec<(String, String)> {
+        let last_merge_search = self.calls.iter().rposition(|(p, a, b)| {
+            p == "ont"
+                && a.first().map(String::as_str) == Some("search")
+                && b["object_type"] == "merge"
+                && b["where"]["all"]
+                    .as_array()
+                    .is_some_and(|all| all.len() == 1 && all[0]["eq"][0] == "outcome")
+        });
+        let slice = match last_merge_search {
+            Some(i) => &self.calls[..i],
+            None => &self.calls[..],
+        };
+        slice
+            .iter()
+            .filter(|(p, a, _)| p == "git" && a[0] == "--no-optional-locks")
+            .map(|(_, a, _)| (a[2].clone(), a[9..].join(" ")))
+            .collect()
+    }
     fn co_path(&self, name: &str) -> String {
         self.p(&format!("co/{name}"))
     }
@@ -6206,6 +6227,16 @@ impl W {
     fn with_checkouts(&mut self, cos: Vec<Co>) -> Value {
         let mut r = self.request();
         r["checkouts"] = json!(cos.iter().map(|co| co.path.clone()).collect::<Vec<_>>());
+        for co in &cos {
+            if co.head != co.tip
+                && !self
+                    .merges
+                    .iter()
+                    .any(|m| m["repository"] == "o/other" && m["merged_commit"] == co.tip)
+            {
+                self.merge_row("closed", "landed", &co.tip, "success", "o/other");
+            }
+        }
         self.cos = cos;
         r
     }
@@ -6216,10 +6247,12 @@ fn steps_of(co: &Co, upto: usize) -> Vec<(String, String)> {
         TOP.to_owned(),
         BRANCH.to_owned(),
         STATUS.to_owned(),
+        REMOTE_URL.to_owned(),
         fetch_words(),
         HEAD.to_owned(),
         TIP.to_owned(),
         ancestor_words(co),
+        rev_list_words(co),
         merge_words(co),
         HEAD.to_owned(),
     ];
@@ -6289,7 +6322,7 @@ fn co_a_current_call_runs_the_steps() {
     let (v, exit) = w.run_with(&r);
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
     assert_eq!(v["checkouts"][0]["result"], "forwarded");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 9));
+    assert_eq!(w.at_checkout_step(), steps_of(&co, 11));
 }
 
 #[test]
@@ -6339,6 +6372,7 @@ fn co_a_rollback_call_carrying_checkouts_moves_none() {
     installed_by_a(&mut w);
     let mut r = w.rollback();
     r["checkouts"] = json!([w.co_path("a")]);
+    w.merge_row("closed", "landed", &c(11), "success", "o/other");
     w.cos = vec![Co::new(w.co_path("a"))];
     let (v, exit) = w.run_with(&r);
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
@@ -6352,14 +6386,14 @@ fn co_forwarded() {
     // spec: specs/ap/deliver.md#R3
     let (w, co, row) = one(Co::new);
     row_is(&row, &co, Some(&c(10)), Some(&c(11)), "forwarded");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 9));
+    assert_eq!(w.at_checkout_step(), steps_of(&co, 11));
 }
 
 #[test]
 fn co_the_merge_is_given_the_tip_digits() {
     // spec: specs/ap/deliver.md#R3
     let (w, co, _) = one(Co::new);
-    let merge = &w.at_checkouts()[7].1;
+    let merge = &w.at_checkouts()[9].1;
     assert_eq!(*merge, format!("merge --ff-only --quiet {}", co.tip));
     assert!(merge.rsplit(' ').next().unwrap().len() == 40);
 }
@@ -6387,7 +6421,7 @@ fn co_the_read_after_the_merge_decides() {
     // A failed read after the merge.
     let (w, co, row) = one(|p| Co::new(p).failing("after"));
     row_is(&row, &co, Some(&c(10)), None, "git_failed");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 9));
+    assert_eq!(w.at_checkout_step(), steps_of(&co, 11));
 }
 
 #[test]
@@ -6399,7 +6433,7 @@ fn co_current() {
         co
     });
     row_is(&row, &co, Some(&c(10)), Some(&c(10)), "current");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 6));
+    assert_eq!(w.at_checkouts(), steps_of(&co, 7));
 }
 
 #[test]
@@ -6459,7 +6493,7 @@ fn co_fetch_failed() {
     // spec: specs/ap/deliver.md#R4
     let (w, co, row) = one(|p| Co::new(p).failing("fetch"));
     row_is(&row, &co, None, None, "fetch_failed");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 4));
+    assert_eq!(w.at_checkouts(), steps_of(&co, 5));
 }
 
 #[test]
@@ -6467,7 +6501,7 @@ fn co_diverged() {
     // spec: specs/ap/deliver.md#R4
     let (w, co, row) = one(|p| Co::new(p).failing("merge-base"));
     row_is(&row, &co, Some(&c(10)), None, "diverged");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 7));
+    assert_eq!(w.at_checkout_step(), steps_of(&co, 8));
 }
 
 #[test]
@@ -6475,10 +6509,10 @@ fn co_a_failed_read_of_step_five_is_git_failed() {
     // spec: specs/ap/deliver.md#R4
     let (w, co, row) = one(|p| Co::new(p).failing("head"));
     row_is(&row, &co, None, None, "git_failed");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 5));
+    assert_eq!(w.at_checkouts(), steps_of(&co, 6));
     let (w, co, row) = one(|p| Co::new(p).failing("tip"));
     row_is(&row, &co, Some(&c(10)), None, "git_failed");
-    assert_eq!(w.at_checkouts(), steps_of(&co, 6));
+    assert_eq!(w.at_checkout_step(), steps_of(&co, 7));
     // A read that prints no commit.
     let (_, co, row) = one(|p| {
         let mut co = Co::new(p);
@@ -6501,8 +6535,8 @@ fn co_the_next_checkout_is_taken_after_a_result_that_stops_one() {
     let rows = v["checkouts"].as_array().unwrap();
     row_is(&rows[0], &first, None, None, "dirty");
     row_is(&rows[1], &second, Some(&c(10)), Some(&c(11)), "forwarded");
-    let want: Vec<_> = [steps_of(&first, 3), steps_of(&second, 9)].concat();
-    assert_eq!(w.at_checkouts(), want);
+    let want: Vec<_> = [steps_of(&first, 3), steps_of(&second, 11)].concat();
+    assert_eq!(w.at_checkout_step(), want);
 }
 
 #[test]
@@ -6563,6 +6597,7 @@ fn co_checkouts_are_valid_or_refused() {
     let mut w = W::new();
     let mut r = w.timer();
     r["checkouts"] = json!([w.co_path("a")]);
+    w.merge_row("closed", "landed", &c(11), "success", "o/other");
     w.cos = vec![Co::new(w.co_path("a"))];
     let (v, exit) = w.run_with(&r);
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
@@ -6634,6 +6669,14 @@ fn advance(s: &Scratch) {
 }
 fn real_call(w: &mut W, s: &Scratch) -> Value {
     w.real_git = true;
+    let tip = rev(&s.origin, "refs/heads/main");
+    let parts: Vec<&str> = s.origin.split('/').filter(|p| !p.is_empty()).collect();
+    let repo = format!(
+        "{}/{}",
+        parts[parts.len() - 2],
+        parts[parts.len() - 1].trim_end_matches(".git")
+    );
+    w.merge_row("closed", "landed", &tip, "success", &repo);
     let mut r = w.request();
     r["checkouts"] = json!([s.clone]);
     let (v, exit) = w.run_with(&r);
@@ -6859,9 +6902,17 @@ fn r8_the_command_checks_makes_nothing_and_leaves_the_other_forms_alone() {
 // ---- The request and the service (specs/ap/deliver.md) ------------------------------------------
 
 // spec: specs/ap/deliver.md#R13
+// spec: specs/ap/deliver.md#R92
 #[test]
 fn deliver_r13_the_clone_may_not_take_a_name_of_the_state_directory() {
-    for name in [".", "..", "target", "last.json", "etc.tip"] {
+    for name in [
+        ".",
+        "..",
+        "target",
+        "last.json",
+        "etc.tip",
+        "observatory-page.restart-pending",
+    ] {
         let mut w = W::new();
         let mut r = w.request();
         r["repository"] = json!(format!("o/{name}"));
@@ -8248,7 +8299,6 @@ fn plant_pc_install(
     host: &str,
     commit: &str,
     from: &str,
-    from_sha: Option<&str>,
     outcome: Option<&str>,
     attempt: usize,
 ) -> Value {
@@ -8272,9 +8322,6 @@ fn plant_pc_install(
         "status": status,
         "started_at": format!("2026-11-14T09:{n:02}:00Z"),
     });
-    if let Some(sha) = from_sha {
-        row["from_sha256"] = json!(sha);
-    }
     if let Some(out) = outcome {
         row["outcome"] = json!(out);
         row["closed_at"] = json!(format!("2026-11-14T09:{n:02}:30Z"));
@@ -8384,11 +8431,11 @@ fn r60_pc_request_validation_and_omission_on_invalid_input() {
 
 // spec: specs/ap/deliver.md#R61
 #[test]
-fn r61_pc_attempts_are_isolated_from_local_and_pc_dead_clears_running_attempts() {
+fn r61_pc_attempts_are_isolated_from_local_and_running_remote_attempts_are_closed() {
     // 1. A failed PC attempt on /usr/local/bin/ont never suppresses local VPS engine delivery
     //    and never increments local attempt numbering.
     let mut w = W::engine();
-    plant_pc_install(&mut w, "pc", &ec(2), &ec(0), None, Some("failed"), 1);
+    plant_pc_install(&mut w, "pc", &ec(2), &ec(0), Some("failed"), 1);
     let r = w.timer();
     let (v, exit) = w.run_with(&r);
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
@@ -8397,12 +8444,13 @@ fn r61_pc_attempts_are_isolated_from_local_and_pc_dead_clears_running_attempts()
     let started = &w.applies("start_install")[0];
     assert_eq!(started["parameters"]["host"], oid("host", "local"));
 
-    // 2. A running PC attempt on /usr/local/bin/ont without `pc` in request: `pc_dead` closes
-    //    it `failed` (dead_call, to: neither) BEFORE `engine_dead` and local `engine_install`.
+    // 2. A running remote attempt on /usr/local/bin/ont is closed without a probe (failed,
+    //    dead_call, to: neither) and does not refuse the local install.
     let mut w = W::engine();
-    let dead_id = plant_pc_install(&mut w, "pc", &ec(2), &ec(0), None, None, 1);
+    let dead_id = plant_pc_install(&mut w, "pc", &ec(2), &ec(0), None, 1);
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["target"], ENGINE);
     let closes = w.applies("close_install");
     assert_eq!(closes.len(), 2, "{closes:?}");
     assert_eq!(closes[0]["request_id"], format!("pc.pc.{}.1.close", ec(2)));
@@ -8410,59 +8458,58 @@ fn r61_pc_attempts_are_isolated_from_local_and_pc_dead_clears_running_attempts()
         close_without_timings(&closes[0]["parameters"], false),
         json!({"install": dead_id, "outcome": "failed", "code": "dead_call", "to": "neither"})
     );
+    assert!(!w.calls.iter().any(|(p, _, _)| p == "tailscale"));
     assert!(w.launched().iter().all(|l| l != "ont-rollback"));
+}
 
-    // 3. `pc_dead` with `pc` in request: remote matches commit -> closed `installed`.
+// spec: specs/ap/deliver.md#R62
+#[test]
+fn r62_pc_push_refuses_engine_without_accepted_local_attempt() {
+    // 1. No closed `installed` local attempt for the engine's pin -> failed / not_accepted.
     let mut w = W::at_pin();
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
     w.pc = Some(pc_target(&w));
-    let bin_bytes = fake_ont_script(&ec(2));
-    std::fs::write(w.p("ont-bin/ont"), &bin_bytes).unwrap();
-    let pc_bin = w.p("pc-bin/ont");
-    std::fs::create_dir_all(w.t.join("pc-bin")).unwrap();
-    std::fs::write(&pc_bin, &bin_bytes).unwrap();
-    std::fs::set_permissions(&pc_bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let dead_id = plant_pc_install(&mut w, "pc", &ec(2), &ec(0), None, None, 1);
+    let v2 = fake_ont_script(&ec(2));
+    std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(0, "ABSENT\n".into())]));
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
-    let closes = w.applies("close_install");
-    assert_eq!(closes.len(), 1);
+    assert_eq!(v["pc"]["result"], "failed", "{v}");
+    assert_eq!(v["pc"]["code"], "not_accepted", "{v}");
     assert_eq!(
-        close_without_timings(&closes[0]["parameters"], false),
-        json!({"install": dead_id, "outcome": "installed", "to": ec(2)})
+        w.calls.iter().filter(|(p, _, _)| p == "tailscale").count(),
+        1
     );
-    assert_eq!(v["pc"]["result"], "same");
 
-    // 4. `pc_dead` with `pc` in request: remote matches `from` -> closed `not_started` (dead_call).
+    // 2. Local attempt exists at the pin, but lacks a 40-hex `head` and `review` -> not_accepted.
     let mut w = W::at_pin();
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
     w.pc = Some(pc_target(&w));
-    let old_bytes = fake_ont_script(&ec(0));
-    let new_bytes = fake_ont_script(&ec(2));
-    std::fs::write(w.p("ont-bin/ont"), &new_bytes).unwrap();
-    let pc_bin = w.p("pc-bin/ont");
-    std::fs::create_dir_all(w.t.join("pc-bin")).unwrap();
-    std::fs::write(&pc_bin, &old_bytes).unwrap();
-    std::fs::set_permissions(&pc_bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let dead_id = plant_pc_install(
-        &mut w,
-        "pc",
-        &ec(2),
-        &ec(0),
-        Some(&sha(&old_bytes)),
-        None,
-        1,
-    );
-    plant_local_ont_installed(&mut w, &ec(2), 2);
+    std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+    w.installs.push(json!({
+        "id": oid("install", "act-local-no-review"),
+        "target": etarget(),
+        "host": oid("host", "local"),
+        "kind": "forward",
+        "repository": "o/r",
+        "commit": ec(2),
+        "attempt": 1,
+        "from": ec(0),
+        "status": "closed",
+        "outcome": "installed",
+        "to": ec(2),
+        "started_at": "2026-11-14T08:00:00Z",
+        "closed_at": "2026-11-14T08:01:00Z"
+    }));
+    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(0, "ABSENT\n".into())]));
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
-    let closes = w.applies("close_install");
-    assert_eq!(closes.len(), 2, "{closes:?}");
+    assert_eq!(v["pc"]["result"], "failed", "{v}");
+    assert_eq!(v["pc"]["code"], "not_accepted", "{v}");
     assert_eq!(
-        close_without_timings(&closes[0]["parameters"], false),
-        json!({"install": dead_id, "outcome": "not_started", "code": "dead_call", "to": ec(0)})
+        w.calls.iter().filter(|(p, _, _)| p == "tailscale").count(),
+        1
     );
-    assert_eq!(v["pc"]["result"], "installed");
 }
 
 // spec: specs/ap/deliver.md#R62
@@ -8658,59 +8705,56 @@ fn r62_pc_push_guards_unreachable_timeout_same_suppression_and_tailscale_env() {
     assert_eq!(v["pc"]["result"], "failed");
     assert_eq!(v["pc"]["code"], "engine_unreadable");
 
-    // 6. Timer suppression (`suppressed`, `attempt_exists`, `attempts_exhausted`) vs Lead bypass.
-    for (setup, want_code) in [
-        ("failed", "suppressed"),
-        ("installed", "attempt_exists"),
-        ("three_not_started", "attempts_exhausted"),
-    ] {
-        let mut w = W::at_pin();
-        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
-        w.pc = Some(pc_target(&w));
-        std::fs::write(w.p("ont-bin/ont"), fake_ont_script(&ec(2))).unwrap();
-        match setup {
-            "failed" => {
-                plant_pc_install(&mut w, "pc", &ec(1), &ec(0), None, Some("failed"), 1);
-            }
-            "installed" => {
-                plant_pc_install(&mut w, "pc", &ec(2), &ec(0), None, Some("installed"), 1);
-            }
-            _ => {
-                for n in 1..=3 {
-                    plant_pc_install(&mut w, "pc", &ec(2), &ec(0), None, Some("not_started"), n);
-                }
-            }
-        }
-        let r = w.timer();
-        let (v, exit) = w.run_with(&r);
-        assert_eq!((end(&v), exit), (("current", ""), 0), "{setup}: {v}");
-        assert_eq!(v["pc"]["result"], "suppressed", "{setup}: {v}");
-        assert_eq!(v["pc"]["code"], want_code, "{setup}: {v}");
-        assert!(w.applies("start_install").is_empty(), "{setup}");
-    }
-
-    // Lead call (`by` present) bypasses timer suppression.
+    // 6. Matching sha256 and --version ends `same` without sending bytes.
     let mut w = W::at_pin();
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
     w.pc = Some(pc_target(&w));
-    std::fs::write(w.p("ont-bin/ont"), fake_ont_script(&ec(2))).unwrap();
-    plant_pc_install(&mut w, "pc", &ec(2), &ec(0), None, Some("failed"), 1);
-    plant_local_ont_installed(&mut w, &ec(2), 2);
+    let v2 = fake_ont_script(&ec(2));
+    std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+    std::fs::create_dir_all(w.t.join("pc-bin")).unwrap();
+    std::fs::write(w.p("pc-bin/ont"), &v2).unwrap();
+    std::fs::set_permissions(
+        w.p("pc-bin/ont"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
-    assert_eq!(v["pc"]["result"], "installed");
     assert_eq!(
-        w.applies("start_install")[0]["request_id"],
-        format!("pc.pc.{}.2", ec(2))
+        v["pc"],
+        json!({
+            "host": "pc",
+            "target": w.p("pc-bin/ont"),
+            "from": ec(2),
+            "to": ec(2),
+            "sha256": sha(&v2),
+            "install": null,
+            "result": "same",
+            "code": null
+        })
     );
+    assert_eq!(
+        w.calls.iter().filter(|(p, _, _)| p == "tailscale").count(),
+        1
+    );
+    assert!(w.applies("start_install").is_empty());
 }
 
 // spec: specs/ap/deliver.md#R63
 #[test]
-fn r63_pc_push_installs_backs_up_rolls_back_and_resolves_review() {
+fn r63_pc_push_installs_checks_digest_and_version_and_recovers() {
     use std::os::unix::fs::PermissionsExt;
 
-    // 1. Fresh install: the review is that of the local installed attempt at the id (R69).
+    let dir_names = |w: &W| {
+        let mut names: Vec<String> = std::fs::read_dir(w.t.join("pc-bin"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // 1. Fresh install: plain copy installs `v2` (mode 0755) with `install: null` and no backup.
     let mut w = W::at_pin();
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
     w.pc = Some(pc_target(&w));
@@ -8722,6 +8766,7 @@ fn r63_pc_push_installs_backs_up_rolls_back_and_resolves_review() {
     assert_eq!(v["pc"]["result"], "installed", "{v}");
     assert_eq!(v["pc"]["to"], ec(2));
     assert_eq!(v["pc"]["sha256"], sha(&v2));
+    assert_eq!(v["pc"]["install"], Value::Null);
     assert_eq!(v["pc"]["code"], Value::Null);
     let pc_bin = w.p("pc-bin/ont");
     assert_eq!(std::fs::read(&pc_bin).unwrap(), v2);
@@ -8729,66 +8774,77 @@ fn r63_pc_push_installs_backs_up_rolls_back_and_resolves_review() {
         std::fs::metadata(&pc_bin).unwrap().permissions().mode() & 0o777,
         0o755
     );
-    let start = &w.applies("start_install")[0];
-    assert_eq!(start["request_id"], format!("pc.pc.{}.1", ec(2)));
-    assert_eq!(start["parameters"]["host"], oid("host", "pc"));
-    assert_eq!(start["parameters"]["from"], "0".repeat(40));
-    assert_eq!(start["parameters"]["head"], h(2));
-    assert_eq!(start["parameters"]["repository"], "o/r");
+    assert_eq!(dir_names(&w), ["ont"]);
+    assert!(w.applies("start_install").is_empty());
+    assert!(w.applies("close_install").is_empty());
 
-    // 2. Upgrade existing binary: backs up to `.before-<sha12>` and passes `rollback_binary`.
+    // 2. Upgrade existing binary: replaces it atomically and keeps no backup.
     let mut w = W::at_pin();
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
     w.pc = Some(pc_target(&w));
     let old = fake_ont_script(&ec(0));
     let new = fake_ont_script(&ec(2));
     std::fs::write(w.p("ont-bin/ont"), &new).unwrap();
+    plant_local_ont_installed(&mut w, &ec(2), 2);
     std::fs::create_dir_all(w.t.join("pc-bin")).unwrap();
     std::fs::write(w.p("pc-bin/ont"), &old).unwrap();
     std::fs::set_permissions(w.p("pc-bin/ont"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    plant_local_ont_installed(&mut w, &ec(2), 2);
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
     assert_eq!(v["pc"]["result"], "installed");
     assert_eq!(v["pc"]["from"], ec(0));
-    let backup = format!("{}.before-{}", w.p("pc-bin/ont"), &sha(&old)[..12]);
-    assert_eq!(std::fs::read(&backup).unwrap(), old);
-    assert_eq!(
-        w.applies("close_install")[0]["parameters"]["rollback_binary"],
-        backup
-    );
+    assert_eq!(v["pc"]["to"], ec(2));
+    assert_eq!(v["pc"]["install"], Value::Null);
+    assert_eq!(std::fs::read(w.p("pc-bin/ont")).unwrap(), new);
+    assert_eq!(dir_names(&w), ["ont"]);
+    assert!(w.applies("start_install").is_empty());
 
-    // 3. Failed readback after rename: remote script restores `.before-<sha12>` atomically and
-    //    records `failed_restored` while leaving VPS exit 0.
+    // 3. Wrong `--version`: leaves old file in place with no temp file and no backup.
     let mut w = W::at_pin();
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
     w.pc = Some(pc_target(&w));
     let old = fake_ont_script(&ec(0));
     let broken_new = fake_ont_script(&ec(1)); // prints ec(1) instead of expected ec(2)
     std::fs::write(w.p("ont-bin/ont"), &broken_new).unwrap();
+    plant_local_ont_installed(&mut w, &ec(2), 2);
     std::fs::create_dir_all(w.t.join("pc-bin")).unwrap();
     std::fs::write(w.p("pc-bin/ont"), &old).unwrap();
     std::fs::set_permissions(w.p("pc-bin/ont"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    plant_local_ont_installed(&mut w, &ec(2), 2);
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
     assert_eq!(v["pc"]["result"], "failed_restored", "{v}");
-    assert_eq!(v["pc"]["code"], "readback_failed");
+    assert_eq!(v["pc"]["code"], "version_mismatch");
+    assert_eq!(v["pc"]["install"], Value::Null);
     assert_eq!(std::fs::read(w.p("pc-bin/ont")).unwrap(), old);
-    assert_eq!(
-        w.applies("close_install")[0]["parameters"]["outcome"],
-        "failed_restored"
-    );
+    assert_eq!(dir_names(&w), ["ont"]);
+    assert!(w.applies("start_install").is_empty());
 
-    // 4. No accepting review -> `not_accepted`, nothing pushed.
-    let mut w = W::new();
+    // 4. Second call after a cut connection installs the engine without any store record.
+    let mut w = W::at_pin();
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
     w.pc = Some(pc_target(&w));
-    std::fs::create_dir_all(w.t.join("ont-bin")).unwrap();
-    std::fs::write(w.p("ont-bin/ont"), fake_ont_script(&"e".repeat(40))).unwrap();
-    let (v, exit) = w.run();
-    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
-    assert_eq!(v["pc"]["result"], "not_accepted", "{v}");
+    let new = fake_ont_script(&ec(2));
+    std::fs::write(w.p("ont-bin/ont"), &new).unwrap();
+    plant_local_ont_installed(&mut w, &ec(2), 2);
+    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
+        (0, "ABSENT\n".into()),
+        (255, String::new()),
+    ]));
+    let (v1, exit1) = w.run();
+    assert_eq!((end(&v1), exit1), (("current", ""), 0), "{v1}");
+    assert_eq!(v1["pc"]["result"], "failed", "{v1}");
+    assert_eq!(v1["pc"]["code"], "pc_push_failed", "{v1}");
+    assert_eq!(v1["pc"]["install"], Value::Null);
+    assert!(w.applies("start_install").is_empty());
+
+    w.pc_ssh = PcSsh::Local;
+    let (v2, exit2) = w.run();
+    assert_eq!((end(&v2), exit2), (("current", ""), 0), "{v2}");
+    assert_eq!(v2["pc"]["result"], "installed", "{v2}");
+    assert_eq!(v2["pc"]["to"], ec(2));
+    assert_eq!(v2["pc"]["sha256"], sha(&new));
+    assert_eq!(v2["pc"]["install"], Value::Null);
+    assert_eq!(std::fs::read(w.p("pc-bin/ont")).unwrap(), new);
     assert!(w.applies("start_install").is_empty());
 }
 
@@ -9063,65 +9119,6 @@ fn r68_engine_tree_a_dead_engine_attempt_reaches_no_checkout_and_no_rev_list() {
     assert_eq!(v["detail"], json!({ "install": id }));
 }
 
-// spec: specs/ap/deliver.md#R63
-// spec: specs/ap/deliver.md#R69
-#[test]
-fn r69_engine_tree_the_pc_push_depends_only_on_the_local_installed_attempt() {
-    let setup = || {
-        let mut w = W::engine_tree();
-        w.ont = etree();
-        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
-        w.pc = Some(pc_target(&w));
-        std::fs::write(w.p("ont-bin/ont"), fake_ont_script(&etree())).unwrap();
-        w
-    };
-    // No local installed attempt at the tree id: not_accepted with no_local_installed_attempt,
-    // and no rev-list of an engine clone.
-    let mut w = setup();
-    let (v, exit) = w.run();
-    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
-    assert_eq!(v["pc"]["result"], "not_accepted", "{v}");
-    assert_eq!(v["pc"]["code"], "no_local_installed_attempt", "{v}");
-    assert!(w.applies("start_install").is_empty());
-    assert!(!w.engine_clone_touched());
-    assert_eq!(w.git_words("rev-list"), 0);
-    // A hand-recorded closed installed local attempt at the tree id without head/review:
-    // not_accepted with local_attempt_missing_review so the missing constraint is explicit.
-    let mut w = setup();
-    w.installs.push(
-        json!({"id": oid("install", "act-local-manual"), "target": etarget(),
-        "host": oid("host", "local"), "kind": "forward", "repository": "o/r", "commit": etree(),
-        "attempt": 1, "from": ec(0), "from_sha256": sha(&engine_binary(&ec(0))), "by": "lead",
-        "status": "closed", "outcome": "installed", "to": etree(),
-        "started_at": "2026-11-14T08:00:00Z", "closed_at": "2026-11-14T08:01:00Z"}),
-    );
-    let (v, exit) = w.run();
-    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
-    assert_eq!(v["pc"]["result"], "not_accepted", "{v}");
-    assert_eq!(v["pc"]["code"], "local_attempt_missing_review", "{v}");
-    assert!(w.applies("start_install").is_empty());
-    assert!(!w.engine_clone_touched());
-    assert_eq!(w.git_words("rev-list"), 0);
-    // The local attempt at the tree id carries the review: the PC attempt names this repository.
-    let mut w = setup();
-    let review = w.accepting(2);
-    w.installs.push(json!({"id": oid("install", "act-local-tree"), "target": etarget(),
-        "host": oid("host", "local"), "kind": "forward", "repository": "o/r", "commit": etree(),
-        "attempt": 1, "from": ec(0), "from_sha256": sha(&engine_binary(&ec(0))), "by": "timer:1",
-        "head": h(2), "review": review, "reviews": [review], "status": "closed", "outcome": "installed",
-        "to": etree(), "started_at": "2026-11-14T08:00:00Z", "closed_at": "2026-11-14T08:01:00Z"}));
-    let (v, exit) = w.run();
-    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
-    assert_eq!(v["pc"]["result"], "installed", "{v}");
-    assert_eq!(v["pc"]["to"], etree());
-    let start = &w.applies("start_install")[0];
-    assert_eq!(start["request_id"], format!("pc.pc.{}.1", etree()));
-    assert_eq!(start["parameters"]["repository"], "o/r");
-    assert_eq!(start["parameters"]["commit"], etree());
-    assert_eq!(start["parameters"]["head"], h(2));
-    assert!(!w.engine_clone_touched());
-}
-
 impl W {
     /// A request whose `etc` names the delivered repository itself (R71): the pair goes from c(0) to
     /// c(2); each run of `host/scripts/install-etc.sh` exits 0.
@@ -9352,10 +9349,8 @@ fn old_name_review_accepts() {
 }
 
 // spec: specs/ap/deliver.md#R60
-// spec: specs/ap/deliver.md#R61
 // spec: specs/ap/deliver.md#R62
 // spec: specs/ap/deliver.md#R63
-// spec: specs/ap/deliver.md#R69
 #[test]
 fn r60_r63_cloud_engine_push_validates_pushes_when_up_and_never_starts_when_stopped() {
     // 1. deploy/deliver.json omits `cloud` (timer leaves on-demand cloud to ap check's sync) and passes `check_request`.
@@ -9388,7 +9383,6 @@ fn r60_r63_cloud_engine_push_validates_pushes_when_up_and_never_starts_when_stop
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
     let v2 = fake_ont_script(&ec(2));
     std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
-    plant_local_ont_installed(&mut w, &ec(2), 2);
     w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(255, String::new())]));
     let mut req = w.request();
     req["cloud"] =
@@ -9403,7 +9397,7 @@ fn r60_r63_cloud_engine_push_validates_pushes_when_up_and_never_starts_when_stop
         "deliver must never start a stopped cloud instance"
     );
 
-    // 4. Running cloud VM -> gated push installs binary and records host `cloud`.
+    // 4. Running cloud VM -> plain copy installs binary with `install: null` and no store attempt.
     let mut w = W::at_pin();
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
     let v2 = fake_ont_script(&ec(2));
@@ -9420,34 +9414,8 @@ fn r60_r63_cloud_engine_push_validates_pushes_when_up_and_never_starts_when_stop
     assert_eq!(v["cloud"]["result"], "installed", "{v}");
     assert_eq!(v["cloud"]["to"], ec(2), "{v}");
     assert_eq!(v["cloud"]["sha256"], expected_sha, "{v}");
-    let starts = w.applies("start_install");
-    assert_eq!(starts.len(), 1);
-    assert_eq!(starts[0]["parameters"]["host"], oid("host", "cloud"));
-    assert_eq!(starts[0]["request_id"], format!("pc.cloud.{}.1", ec(2)));
-
-    // 5. Dead running `cloud` install attempt reconciled in step 2 (R61).
-    let mut w = W::at_pin();
-    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
-    let v2 = fake_ont_script(&ec(2));
-    std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
-    plant_local_ont_installed(&mut w, &ec(2), 2);
-    let dead_id = plant_pc_install(&mut w, "cloud", &ec(2), &"0".repeat(40), None, None, 1);
-    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
-        (255, String::new()), // dead check probe -> unreachable -> closed failed/dead_call
-        (255, String::new()), // cloud push probe -> unreachable
-    ]));
-    let mut req = w.request();
-    req["cloud"] =
-        json!({"host": "cloud", "ssh": "apcheck@gce-checks", "bin": w.p("cloud-bin/ont")});
-    let (v, exit) = w.run_with(&req);
-    assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
-    let closes = w.applies("close_install");
-    assert!(
-        closes.iter().any(
-            |c| c["parameters"]["install"] == dead_id && c["parameters"]["code"] == "dead_call"
-        ),
-        "{closes:?}"
-    );
+    assert_eq!(v["cloud"]["install"], Value::Null, "{v}");
+    assert!(w.applies("start_install").is_empty());
 }
 
 fn stage_target(w: &W) -> Value {
@@ -9455,7 +9423,6 @@ fn stage_target(w: &W) -> Value {
 }
 
 // spec: specs/ap/deliver.md#R60
-// spec: specs/ap/deliver.md#R61
 // spec: specs/ap/deliver.md#R62
 // spec: specs/ap/deliver.md#R63
 #[test]
@@ -9482,7 +9449,7 @@ fn r62_the_pc_push_installs_the_engine_for_both_accounts() {
     };
 
     // 2. A Lead's call and a timer's call each push the same bytes to both accounts, pc first,
-    //    each with its own attempt, request id, record and readback.
+    //    with `install: null` and no store attempt.
     for timer in [false, true] {
         let mut w = W::at_pin();
         let expected_sha = setup(&mut w);
@@ -9500,25 +9467,10 @@ fn r62_the_pc_push_installs_the_engine_for_both_accounts() {
             assert_eq!(v[member]["result"], "installed", "{v}");
             assert_eq!(v[member]["to"], ec(2), "{v}");
             assert_eq!(v[member]["sha256"], expected_sha, "{v}");
+            assert_eq!(v[member]["install"], Value::Null, "{v}");
             assert_eq!(sha(&std::fs::read(w.p(bin)).unwrap()), expected_sha);
         }
-        assert_ne!(v["pc"]["install"], v["pc_stage"]["install"], "{v}");
-        let starts = w.applies("start_install");
-        let got: Vec<(Value, Value)> = starts
-            .iter()
-            .map(|s| (s["request_id"].clone(), s["parameters"]["host"].clone()))
-            .collect();
-        assert_eq!(
-            got,
-            [
-                (json!(format!("pc.pc.{}.1", ec(2))), oid("host", "pc")),
-                (
-                    json!(format!("pc.pc-stage.{}.1", ec(2))),
-                    oid("host", "pc-stage")
-                ),
-            ],
-            "timer {timer}"
-        );
+        assert!(w.applies("start_install").is_empty(), "timer {timer}");
         let logins: Vec<&str> = w
             .calls
             .iter()
@@ -9671,7 +9623,6 @@ fn r60_r62_timer_request_inherits_pc_from_policy_without_cloud_or_spoke_state() 
     w.policy = Some(policy_path);
     let v2 = fake_ont_script(&ec(2));
     std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
-    plant_local_ont_installed(&mut w, &ec(2), 2);
     w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(255, String::new())]));
     let req = w.timer();
     assert!(req.get("pc").is_none() && req.get("cloud").is_none());
@@ -10852,17 +10803,20 @@ fn r76_marks_checkout_repository_merges_without_install_object() {
     r75_git_ok(&w.p(""), &["clone", "-q", &remote, &co_dir]);
     assert_eq!(r75_git_ok(&co_dir, &["rev-parse", "HEAD"]), b0);
 
-    // Advance remote with b1 (unrecorded) and b2 (landed merge).
+    // Advance remote with b1 (already-marked landed merge) and b2 (unmarked landed merge).
     std::fs::write(format!("{work}/f.txt"), "1\n").unwrap();
     r75_git_ok(&work, &["add", "-A"]);
     r75_git_ok(&work, &["commit", "-q", "-m", "b1"]);
+    let b1 = r75_git_ok(&work, &["rev-parse", "HEAD"]);
     std::fs::write(format!("{work}/f.txt"), "2\n").unwrap();
     r75_git_ok(&work, &["add", "-A"]);
     r75_git_ok(&work, &["commit", "-q", "-m", "b2"]);
     let b2 = r75_git_ok(&work, &["rev-parse", "HEAD"]);
     r75_git_ok(&work, &["push", "-q", "origin", "main"]);
 
-    // Register unmarked landed merge for `o/other` at b2.
+    // Register already-marked landed merge at b1 (so R93 lets the checkout advance) and unmarked at b2.
+    w.merge_row("closed", "landed", &b1, "success", "o/other");
+    w.merges.last_mut().unwrap()["installed_at"] = json!("2026-11-14T12:06:00Z");
     let m_other = w.merge_row("closed", "landed", &b2, "success", "o/other");
     w.merges.last_mut().unwrap()["closed_at"] = json!("2026-11-14T12:07:00Z"); // 180s ago
 
@@ -10873,7 +10827,7 @@ fn r76_marks_checkout_repository_merges_without_install_object() {
     assert_eq!(v["checkouts"][0]["result"], "forwarded", "{v}");
     assert_eq!(
         v["merges"],
-        json!({"marked": 1, "already": 0, "unrecorded": 1, "failed": 0, "error": null}),
+        json!({"marked": 1, "already": 0, "unrecorded": 0, "failed": 0, "error": null}),
         "{v}"
     );
     let marks = w.applies("mark_merge_installed");
@@ -10953,7 +10907,10 @@ fn scripts_are_installed_from_the_delivered_commit() {
         [
             srow("ap-adhoc-run", "written"),
             srow("ap-batch-claude", "written"),
-            srow("ap-batch-vertex", "written")
+            srow("ap-batch-vertex", "written"),
+            srow("ap-dashboard-feed", "absent"),
+            srow("ap-observatory-page", "absent"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
     let digest = |s: &str| json!(sha(s.as_bytes()));
@@ -11004,7 +10961,10 @@ fn scripts_are_installed_from_the_delivered_commit() {
         [
             srow("ap-adhoc-run", "same"),
             srow("ap-batch-claude", "same"),
-            srow("ap-batch-vertex", "same")
+            srow("ap-batch-vertex", "same"),
+            srow("ap-dashboard-feed", "absent"),
+            srow("ap-observatory-page", "absent"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
     // The copies of the day the delivery was first made (blobs of the history of T) are written on
@@ -11021,7 +10981,10 @@ fn scripts_are_installed_from_the_delivered_commit() {
         [
             srow("ap-adhoc-run", "written"),
             srow("ap-batch-claude", "written"),
-            srow("ap-batch-vertex", "written")
+            srow("ap-batch-vertex", "written"),
+            srow("ap-dashboard-feed", "absent"),
+            srow("ap-observatory-page", "absent"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
     assert_eq!(runner_mode(&w, "ap-batch-vertex"), 0o755);
@@ -11047,7 +11010,10 @@ fn scripts_are_installed_from_the_delivered_commit() {
         [
             srow("ap-adhoc-run", "written"),
             srow("ap-batch-claude", "written"),
-            srow("ap-batch-vertex", "written")
+            srow("ap-batch-vertex", "written"),
+            srow("ap-dashboard-feed", "absent"),
+            srow("ap-observatory-page", "absent"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
     assert_eq!(
@@ -11091,7 +11057,10 @@ fn scripts_host_differs_is_not_touched() {
         [
             srow("ap-adhoc-run", "same"),
             srow("ap-batch-claude", "host_differs"),
-            srow("ap-batch-vertex", "host_differs")
+            srow("ap-batch-vertex", "host_differs"),
+            srow("ap-dashboard-feed", "absent"),
+            srow("ap-observatory-page", "absent"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
     assert_eq!(
@@ -11118,7 +11087,10 @@ fn scripts_host_differs_is_not_touched() {
         [
             srow("ap-adhoc-run", "absent"),
             srow("ap-batch-claude", "absent"),
-            srow("ap-batch-vertex", "absent")
+            srow("ap-batch-vertex", "absent"),
+            srow("ap-dashboard-feed", "absent"),
+            srow("ap-observatory-page", "absent"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
     assert!(!std::path::Path::new(&runner(&w, "ap-batch-claude")).exists());
@@ -11133,7 +11105,10 @@ fn scripts_host_differs_is_not_touched() {
         [
             srow("ap-adhoc-run", "failed"),
             srow("ap-batch-claude", "failed"),
-            srow("ap-batch-vertex", "failed")
+            srow("ap-batch-vertex", "failed"),
+            srow("ap-dashboard-feed", "failed"),
+            srow("ap-observatory-page", "failed"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
     // A script that is no blob (a tree) is `absent`, and the host's copy stays.
@@ -11152,7 +11127,10 @@ fn scripts_host_differs_is_not_touched() {
         [
             srow("ap-adhoc-run", "written"),
             srow("ap-batch-claude", "absent"),
-            srow("ap-batch-vertex", "written")
+            srow("ap-batch-vertex", "written"),
+            srow("ap-dashboard-feed", "absent"),
+            srow("ap-observatory-page", "absent"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
     assert_eq!(
@@ -11182,7 +11160,10 @@ fn scripts_busy_lock_writes_nothing_and_sets_no_code() {
         [
             srow("ap-adhoc-run", "busy"),
             srow("ap-batch-claude", "busy"),
-            srow("ap-batch-vertex", "busy")
+            srow("ap-batch-vertex", "busy"),
+            srow("ap-dashboard-feed", "busy"),
+            srow("ap-observatory-page", "busy"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "busy")
         ]
     );
     assert_eq!(
@@ -11201,7 +11182,10 @@ fn scripts_busy_lock_writes_nothing_and_sets_no_code() {
         [
             srow("ap-adhoc-run", "written"),
             srow("ap-batch-claude", "written"),
-            srow("ap-batch-vertex", "written")
+            srow("ap-batch-vertex", "written"),
+            srow("ap-dashboard-feed", "absent"),
+            srow("ap-observatory-page", "absent"),
+            srow("lifecycle-arch-snapshot-v1.schema.json", "absent")
         ]
     );
 }
@@ -11546,7 +11530,6 @@ fn spoke_cloud_unreachable_emits_expected_offline_in_ap_pass() {
         (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
         let v2 = fake_ont_script(&ec(2));
         std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
-        plant_local_ont_installed(&mut w, &ec(2), 2);
         w.invocation = Some("inv-cloud-pass".into());
         let mut req = w.request();
         req["cloud"] =
@@ -11559,6 +11542,7 @@ fn spoke_cloud_unreachable_emits_expected_offline_in_ap_pass() {
             assert_eq!(v["cloud"]["code"], "cloud_unreachable", "{v}");
         } else {
             // Probe sees absent/different binary, push fails -> still `failed` in AP_PASS.
+            plant_local_ont_installed(&mut w, &ec(2), 2);
             w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
                 (0, "ABSENT\n".into()),
                 (1, String::new()),
@@ -11567,18 +11551,8 @@ fn spoke_cloud_unreachable_emits_expected_offline_in_ap_pass() {
             assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
             assert_eq!(v["cloud"]["result"], "failed", "{v}");
             assert_eq!(v["cloud"]["code"], "cloud_push_failed", "{v}");
-            let close = &w.applies("close_install")[0]["parameters"];
-            assert!(
-                close.get("build_seconds").is_none(),
-                "remote push without RESULT must omit build_seconds: {close}"
-            );
-            assert!(
-                close
-                    .get("duration_seconds")
-                    .and_then(Value::as_i64)
-                    .is_some_and(|n| n >= 0),
-                "remote push close should keep duration_seconds: {close}"
-            );
+            assert_eq!(v["cloud"]["install"], Value::Null, "{v}");
+            assert!(w.applies("start_install").is_empty());
         }
         return;
     }
@@ -11612,7 +11586,6 @@ fn r80_pass_line_unreachable_pc_and_pc_stage_emit_expected_offline() {
         (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
         let v2 = fake_ont_script(&ec(2));
         std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
-        plant_local_ont_installed(&mut w, &ec(2), 2);
         w.pc = Some(pc_target(&w));
         w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
             (255, String::new()),
@@ -13219,373 +13192,30 @@ fn r87_an_up_to_date_landing_installs_the_main_release_and_builds_nothing() {
     assert!(w.at("flock").is_some());
 }
 
-#[derive(Clone)]
-enum ProbeReply {
-    Exit(i32, String),
-    Timeout,
-}
-
-impl W {
-    fn probe_kind(&self, program: &str, args: &[String]) -> Option<(&'static str, &'static str)> {
-        let which = if program == self.p("bin/ap") || program == self.p("ont-bin/ont") {
-            "installed"
-        } else if program == self.p("state/release/ap") || program == self.p("state/release/ont") {
-            "staged"
-        } else {
-            return None;
-        };
-        let is_ap = program.ends_with("/ap");
-        let name = if is_ap {
-            if args == ["status", "--brief"] {
-                "status"
-            } else if args == ["deliver", "check"] {
-                "deliver_check"
-            } else if args.first().map(String::as_str) == Some("check") {
-                "check_here"
-            } else {
-                return None;
-            }
-        } else if args == ["search"] {
-            "ont_search"
-        } else if args.first().map(String::as_str) == Some("action")
-            && args.get(1).map(String::as_str) == Some("validate")
-        {
-            "ont_validate"
-        } else {
-            return None;
-        };
-        Some((which, name))
-    }
-    fn probe_reply(&mut self, which: &str, name: &str, ms: u64) -> Answer {
-        let reply = self
-            .probe_mock
-            .get_mut(&(which.to_owned(), name.to_owned()))
-            .and_then(|q| {
-                if q.len() > 1 {
-                    q.pop_front()
-                } else {
-                    q.front().cloned()
-                }
-            });
-        match reply {
-            Some(ProbeReply::Timeout) => Err(Failure {
-                code: "process_failed",
-                field: name.to_owned(),
-                detail: json!({"cause": "timeout", "ms": ms, "bound_ms": ms}),
-            }),
-            Some(ProbeReply::Exit(code, out)) => W::reply(code, &out),
-            None => match name {
-                "status" => W::text(true, "first rules:\nok\n"),
-                "deliver_check" => W::text(true, "{\"status\":\"ok\"}\n"),
-                "check_here" => W::text(true, ""),
-                "ont_search" => W::text(true, "{\"status\":\"ok\",\"objects\":[]}\n"),
-                "ont_validate" => {
-                    W::text(true, "{\"status\":\"ok\",\"result\":{\"valid\":true}}\n")
-                }
-                _ => W::text(true, ""),
-            },
-        }
-    }
-    fn set_probe(&mut self, which: &str, name: &str, replies: Vec<ProbeReply>) {
-        self.probe_mock
-            .insert((which.to_owned(), name.to_owned()), replies.into());
-    }
-    fn train_with_probes(mut self) -> Self {
-        let policy = self.t.join("policy.json");
-        std::fs::write(
-            &policy,
-            json!({"deliver": {"train_release": true}}).to_string(),
-        )
-        .unwrap();
-        self.policy = Some(policy);
-        let tip = self.tip();
-        self.merge_row("closed", "landed", &tip, "success", "o/r");
-        self.merges[0]["mode"] = json!("machine_merge");
-        self.hub = Some(Hub::right(&tip, &self.pin));
-        self
-    }
-}
-
-fn probe_row<'a>(v: &'a Value, name: &str) -> &'a Value {
-    v["probes"]["probes"]
-        .as_array()
-        .expect("probes array")
-        .iter()
-        .find(|r| r["name"] == name)
-        .unwrap_or_else(|| panic!("missing probe row {name}: {v}"))
-}
-
-// spec: specs/ap/deliver.md#R90
-// spec: specs/ap/deliver.md#R91
-#[test]
-fn r90_ap_probes_detect_panic_refusal_missing_word_and_timeout() {
-    for (probe, bad, want_why) in [
-        (
-            "status",
-            ProbeReply::Exit(101, "SECRET_PANIC".into()),
-            "exit_nonzero",
-        ),
-        (
-            "status",
-            ProbeReply::Exit(2, "SECRET_REFUSAL".into()),
-            "exit_nonzero",
-        ),
-        (
-            "status",
-            ProbeReply::Exit(0, "SECRET_NO_HEADER".into()),
-            "missing_word",
-        ),
-        (
-            "deliver_check",
-            ProbeReply::Exit(101, "SECRET_PANIC".into()),
-            "exit_nonzero",
-        ),
-        (
-            "deliver_check",
-            ProbeReply::Exit(2, "SECRET_REFUSAL".into()),
-            "exit_nonzero",
-        ),
-        (
-            "check_here",
-            ProbeReply::Exit(101, "SECRET_PANIC".into()),
-            "exit_nonzero",
-        ),
-        (
-            "check_here",
-            ProbeReply::Exit(2, "SECRET_REFUSAL".into()),
-            "exit_nonzero",
-        ),
-    ] {
-        // Probes only record: difference is recorded and the install ends as before.
-        let mut w = W::new().train_with_probes();
-        w.set_probe("staged", probe, vec![bad.clone(), bad]);
-        let (v, exit) = w.run();
-        assert_eq!((end(&v), exit), (("installed", ""), 0), "{probe}: {v}");
-        assert!(v["probes"].get("mode").is_none(), "{probe}: {v}");
-        assert!(v["probes"].get("bypassed").is_none(), "{probe}: {v}");
-        assert_eq!(v["probes"]["result"], "differs", "{probe}: {v}");
-        assert_eq!(v["probes"]["difference"]["probe"], probe, "{probe}: {v}");
-        assert_eq!(
-            v["probes"]["difference"]["installed_exit"], 0,
-            "{probe}: {v}"
-        );
-        let row = probe_row(&v, probe);
-        assert_eq!(row["result"], "differs", "{probe}: {v}");
-        assert_eq!(row["why"], want_why, "{probe}: {v}");
-        let text = v.to_string();
-        assert!(!text.contains("SECRET_"), "probe output leaked: {text}");
-    }
-
-    // Timeout and exit 124 on check_here are no_answer, never differs.
-    for (probe, timeout_reply) in [
-        ("status", ProbeReply::Timeout),
-        ("deliver_check", ProbeReply::Timeout),
-        ("check_here", ProbeReply::Timeout),
-        ("check_here", ProbeReply::Exit(124, "timed out".into())),
-    ] {
-        let mut w = W::new().train_with_probes();
-        let req = w.timer();
-        w.set_probe("staged", probe, vec![timeout_reply]);
-        let (v, exit) = w.run_with(&req);
-        assert_eq!((end(&v), exit), (("installed", ""), 0), "{probe}: {v}");
-        assert_eq!(v["probes"]["result"], "no_answer", "{probe}: {v}");
-        assert_eq!(probe_row(&v, probe)["result"], "no_answer", "{probe}: {v}");
-        assert_eq!(v["probes"]["difference"], Value::Null, "{probe}: {v}");
-    }
-
-    // Staged fails once and passes on retry: ok, not differs.
-    let mut w = W::new().train_with_probes();
-    let req = w.timer();
-    w.set_probe(
-        "staged",
-        "status",
-        vec![
-            ProbeReply::Exit(101, "transient".into()),
-            ProbeReply::Exit(0, "first rules:\nok\n".into()),
-        ],
-    );
-    let (v, exit) = w.run_with(&req);
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(v["probes"]["result"], "ok", "{v}");
-
-    // Verify env isolation for check_here and tip AP_POLICY_FILE for staged ap.
-    let check_env = &w
-        .probe_envs
-        .iter()
-        .find(|(wh, n, _)| wh == "staged" && n == "check_here")
-        .expect("staged check_here env")
-        .2;
-    let keys: Vec<&str> = check_env.iter().map(|(k, _)| k.as_str()).collect();
-    assert!(keys.contains(&"AP_CHECKS_LOG"), "{keys:?}");
-    assert!(keys.contains(&"HOST_CARGO_LOCK"), "{keys:?}");
-    assert!(keys.contains(&"AP_POLICY_FILE"), "{keys:?}");
-    let inst_check_env = &w
-        .probe_envs
-        .iter()
-        .find(|(wh, n, _)| wh == "installed" && n == "check_here")
-        .expect("installed check_here env")
-        .2;
-    let inst_keys: Vec<&str> = inst_check_env.iter().map(|(k, _)| k.as_str()).collect();
-    assert!(inst_keys.contains(&"AP_CHECKS_LOG"), "{inst_keys:?}");
-    assert!(inst_keys.contains(&"HOST_CARGO_LOCK"), "{inst_keys:?}");
-    assert!(!inst_keys.contains(&"AP_POLICY_FILE"), "{inst_keys:?}");
-}
-
-// spec: specs/ap/deliver.md#R90
-// spec: specs/ap/deliver.md#R91
-#[test]
-fn r90_both_failing_reports_no_difference() {
-    let mut w = W::new().train_with_probes();
-    let req = w.timer();
-    w.set_probe(
-        "installed",
-        "status",
-        vec![ProbeReply::Exit(2, "down".into())],
-    );
-    w.set_probe("staged", "status", vec![ProbeReply::Exit(2, "down".into())]);
-    let (v, exit) = w.run_with(&req);
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(v["probes"]["result"], "not_compared", "{v}");
-    assert_eq!(probe_row(&v, "status")["result"], "no_difference", "{v}");
-    assert_eq!(v["probes"]["difference"], Value::Null, "{v}");
-}
-
-// spec: specs/ap/deliver.md#R90
-#[test]
-fn r90_source_build_is_not_probed() {
-    let mut w = W::new();
-    let (v, exit) = w.run();
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(v["probes"]["result"], "not_probed", "{v}");
-    assert_eq!(v["probes"]["why"], "source_build", "{v}");
-    assert!(w.probe_seen.is_empty(), "{:?}", w.probe_seen);
-}
-
-// spec: specs/ap/deliver.md#R90
-// spec: specs/ap/deliver.md#R91
-#[test]
-fn r90_ont_probes_validate_with_read_only_env() {
-    let mut w = W::engine_tree().train_with_probes();
-    let bad = ProbeReply::Exit(101, "boom".into());
-    w.set_probe("staged", "ont_search", vec![bad.clone(), bad]);
-    let (v, exit) = w.run();
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(v["probes"]["result"], "differs", "{v}");
-    assert_eq!(v["probes"]["difference"]["probe"], "ont_search", "{v}");
-    assert_eq!(probe_row(&v, "ont_search")["result"], "differs", "{v}");
-    for probe in ["ont_search", "ont_validate"] {
-        let env = &w
-            .probe_envs
-            .iter()
-            .find(|(wh, n, _)| wh == "staged" && n == probe)
-            .unwrap_or_else(|| panic!("missing staged {probe}"))
-            .2;
-        assert!(
-            env.iter().any(|(k, v)| k == "ONT_FN_READ_ONLY" && v == "1"),
-            "{probe}: {env:?}"
-        );
-    }
-    let val_env = &w
-        .probe_envs
-        .iter()
-        .find(|(wh, n, _)| wh == "staged" && n == "ont_validate")
-        .unwrap()
-        .2;
-    assert!(
-        val_env
-            .iter()
-            .any(|(k, v)| k == "ONT_AGENT" && v == "ap-deliver")
-    );
-    assert!(
-        val_env
-            .iter()
-            .any(|(k, v)| k == "ONT_ROLE" && v == "deliver")
-    );
-
-    // Both failing on ont_validate -> no_difference.
-    let mut w = W::engine_tree().train_with_probes();
-    let req = w.timer();
-    w.set_probe(
-        "installed",
-        "ont_validate",
-        vec![ProbeReply::Exit(2, "no".into())],
-    );
-    w.set_probe(
-        "staged",
-        "ont_validate",
-        vec![ProbeReply::Exit(2, "no".into())],
-    );
-    let (v, exit) = w.run_with(&req);
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(
-        probe_row(&v, "ont_validate")["result"],
-        "no_difference",
-        "{v}"
-    );
-
-    // Hang on staged ont_validate -> no_answer.
-    let mut w = W::engine_tree().train_with_probes();
-    let req = w.timer();
-    w.set_probe("staged", "ont_validate", vec![ProbeReply::Timeout]);
-    let (v, exit) = w.run_with(&req);
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(probe_row(&v, "ont_validate")["result"], "no_answer", "{v}");
-}
-
-// spec: specs/ap/deliver.md#R90
-// spec: specs/ap/deliver.md#R91
-#[test]
-fn r90_ont_validate_exit_zero_valid_false_is_differs() {
-    let mut w = W::engine_tree().train_with_probes();
-    let req = w.timer();
-    let bad = ProbeReply::Exit(
-        0,
-        "{\"status\":\"ok\",\"result\":{\"valid\":false}}\n".into(),
-    );
-    w.set_probe("staged", "ont_validate", vec![bad.clone(), bad]);
-    let (v, exit) = w.run_with(&req);
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(v["probes"]["result"], "differs", "{v}");
-    assert_eq!(v["probes"]["difference"]["probe"], "ont_validate", "{v}");
-    assert_eq!(v["probes"]["difference"]["installed_exit"], 0, "{v}");
-    assert_eq!(v["probes"]["difference"]["staged_exit"], 0, "{v}");
-    assert_eq!(probe_row(&v, "ont_validate")["result"], "differs", "{v}");
-}
-
-// spec: specs/ap/deliver.md#R90
-// spec: specs/ap/deliver.md#R91
-#[test]
-fn r90_total_bound_marks_unasked_as_no_answer() {
-    let mut w = W::new().train_with_probes();
-    let req = w.timer();
-    w.probe_advance = std::time::Duration::from_secs(25);
-    let (v, exit) = w.run_with(&req);
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(v["probes"]["result"], "no_answer", "{v}");
-    let unasked = probe_row(&v, "check_here");
-    assert_eq!(unasked["result"], "no_answer", "{v}");
-    assert_eq!(unasked["why"], "budget_exhausted", "{v}");
-}
-
-// spec: specs/ap/deliver.md#R91
+// spec: specs/ap/deliver.md#R21
 #[test]
 fn r91_dead_call_between_start_and_close_recovers_not_started() {
-    let mut w = W::new().train_with_probes();
+    let mut w = W::new().train();
     let req = w.timer();
-    let probe_at = {
-        let mut scout = W::new().train_with_probes();
+    let backup_at = {
+        let mut scout = W::new().train();
         let scout_req = scout.timer();
         let _ = scout.run_with(&scout_req);
         scout
             .calls
             .iter()
-            .position(|(p, a, _)| *p == scout.p("bin/ap") && *a == ["status", "--brief"])
-            .expect("status probe call")
+            .position(|(p, a, _)| {
+                p == "bash"
+                    && a.first()
+                        .is_some_and(|s| s.ends_with("/scripts/install-ap.sh"))
+                    && a.get(1).map(String::as_str) == Some("backup")
+            })
+            .expect("ap-backup call")
             + 1
     };
-    w.kill_at = Some(probe_at);
+    w.kill_at = Some(backup_at);
     let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.run_with(&req)));
-    assert!(killed.is_err(), "expected simulated crash during probes");
+    assert!(killed.is_err(), "expected simulated crash at ap-backup");
     assert_eq!(w.installs.len(), 1);
     assert_eq!(w.installs[0]["status"], "running");
     assert!(!w.t.join("state/deploy-state.json").exists());
@@ -13598,7 +13228,7 @@ fn r91_dead_call_between_start_and_close_recovers_not_started() {
     assert_eq!(w.installs[0]["code"], "dead_call");
 }
 
-// spec: specs/ap/deliver.md#R91
+// spec: specs/ap/policy.md#R12
 #[test]
 fn r91_policy_rejects_deliver_probes_as_unknown() {
     let dir = std::env::temp_dir().join(format!(
@@ -13623,284 +13253,1151 @@ fn r91_policy_rejects_deliver_probes_as_unknown() {
     );
 }
 
-// spec: specs/ap/deliver.md#R90
-// spec: specs/ap/deliver.md#R91
-#[test]
-fn r90_every_probe_gets_read_only_and_scratch_tmpdir() {
-    // ap probes (installed and staged)
-    let mut w = W::new().train_with_probes();
-    let (v, exit) = w.run();
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(v["probes"]["result"], "ok", "{v}");
-    let outer_tmp = std::env::temp_dir().to_string_lossy().into_owned();
-    for which in ["installed", "staged"] {
-        for probe in ["status", "deliver_check", "check_here"] {
-            let env = &w
-                .probe_envs
-                .iter()
-                .find(|(wh, n, _)| wh == which && n == probe)
-                .unwrap_or_else(|| panic!("missing {which} {probe}"))
-                .2;
-            assert!(
-                env.iter().any(|(k, v)| k == "ONT_FN_READ_ONLY" && v == "1"),
-                "{which} {probe} missing ONT_FN_READ_ONLY=1: {env:?}"
-            );
-            let tmpdir = env
-                .iter()
-                .find(|(k, _)| k == "TMPDIR")
-                .map(|(_, v)| v.as_str())
-                .unwrap_or_else(|| panic!("{which} {probe} missing TMPDIR: {env:?}"));
-            assert!(
-                tmpdir.contains("ap-deliver-probes-") && tmpdir != outer_tmp,
-                "{which} {probe} bad TMPDIR={tmpdir:?}"
-            );
-        }
-    }
+// ---- R92 confined service scripts and paired schema sync ----------------------------------------
 
-    // ont probes (installed and staged)
-    let mut w = W::engine_tree().train_with_probes();
-    let (v, exit) = w.run();
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(v["probes"]["result"], "ok", "{v}");
-    for which in ["installed", "staged"] {
-        for probe in ["ont_search", "ont_validate"] {
-            let env = &w
-                .probe_envs
-                .iter()
-                .find(|(wh, n, _)| wh == which && n == probe)
-                .unwrap_or_else(|| panic!("missing {which} {probe}"))
-                .2;
-            assert!(
-                env.iter().any(|(k, v)| k == "ONT_FN_READ_ONLY" && v == "1"),
-                "{which} {probe} missing ONT_FN_READ_ONLY=1: {env:?}"
-            );
-            let tmpdir = env
-                .iter()
-                .find(|(k, _)| k == "TMPDIR")
-                .map(|(_, v)| v.as_str())
-                .unwrap_or_else(|| panic!("{which} {probe} missing TMPDIR: {env:?}"));
-            assert!(
-                tmpdir.contains("ap-deliver-probes-") && tmpdir != outer_tmp,
-                "{which} {probe} bad TMPDIR={tmpdir:?}"
-            );
-        }
-    }
+const DASHBOARD_FEED: &str = "ap-dashboard-feed";
+const OBSERVATORY_PAGE: &str = "ap-observatory-page";
+const OBSERVATORY_PAGE_UNIT: &str = "ap-observatory-page.service";
+const OBSERVATORY_PAGE_MARKER: &str = "observatory-page.restart-pending";
+const DASHBOARD_SCHEMA: &str = "lifecycle-arch-snapshot-v1.schema.json";
+
+fn r92_setup_paired(w: &mut W) {
+    w.script(0..=1, DASHBOARD_FEED, "100755", "feed old\n");
+    w.script([2], DASHBOARD_FEED, "100755", "feed new\n");
+    w.schema(0..=1, DASHBOARD_SCHEMA, "100644", "{\"v\":1}\n");
+    w.schema([2], DASHBOARD_SCHEMA, "100644", "{\"v\":2}\n");
 }
 
-// spec: specs/ap/deliver.md#R90
-// spec: specs/ap/deliver.md#R91
-#[test]
-fn r90_tip_policy_read_shares_60s_budget_and_fails_as_no_answer() {
-    // 1. Timeout reading tip policy -> no_answer with reason, delivery proceeds.
-    let mut w = W::new().train_with_probes();
-    let req = w.timer();
-    w.probe_tip_policy_reply = Some(ProbeReply::Timeout);
-    let (v, exit) = w.run_with(&req);
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(v["probes"]["result"], "no_answer", "{v}");
-    assert_eq!(v["probes"]["why"], "policy_timeout", "{v}");
-    assert!(
-        w.probe_tip_policy_ms.is_some_and(|ms| ms <= 15_000),
-        "tip policy git timeout must be bounded <= 15s, got {:?}",
-        w.probe_tip_policy_ms
-    );
-
-    // 2. Non-zero exit reading tip policy -> no_answer with reason, delivery proceeds.
-    let mut w = W::new().train_with_probes();
-    let req = w.timer();
-    w.probe_tip_policy_reply = Some(ProbeReply::Exit(128, "fatal".into()));
-    let (v, exit) = w.run_with(&req);
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(v["probes"]["result"], "no_answer", "{v}");
-    assert_eq!(v["probes"]["why"], "policy_read_failed", "{v}");
-
-    // 3. Slow tip policy read consumes part of the shared 60s budget.
-    let mut w = W::new().train_with_probes();
-    let req = w.timer();
-    w.probe_tip_policy_advance = std::time::Duration::from_secs(50);
-    w.probe_advance = std::time::Duration::from_secs(12);
-    let (v, exit) = w.run_with(&req);
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(v["probes"]["result"], "no_answer", "{v}");
-    assert_eq!(
-        probe_row(&v, "status")["why"],
-        "budget_exhausted",
-        "tip policy read must consume the shared 60s budget: {v}"
-    );
+fn r92_share_path(w: &W, name: &str) -> String {
+    w.p(&format!("share/{name}"))
 }
 
-// spec: specs/ap/deliver.md#R91
-#[test]
-fn r91_installed_failure_reports_not_compared_for_ont_too() {
-    let mut w = W::engine_tree().train_with_probes();
-    let req = w.timer();
-    w.set_probe(
-        "installed",
-        "ont_validate",
-        vec![ProbeReply::Exit(2, "down".into())],
-    );
-    w.set_probe(
-        "staged",
-        "ont_validate",
-        vec![ProbeReply::Exit(2, "down".into())],
-    );
-    let (v, exit) = w.run_with(&req);
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(v["probes"]["result"], "not_compared", "{v}");
-    assert_eq!(
-        probe_row(&v, "ont_validate")["result"],
-        "no_difference",
-        "{v}"
-    );
-    assert_eq!(
-        probe_row(&v, "ont_validate")["why"],
-        "installed_failed",
-        "{v}"
-    );
-}
-
-// spec: specs/ap/deliver.md#R90
-// spec: specs/ap/deliver.md#R91
-#[test]
-fn r90_real_ap_probes_pass_read_only_and_tmpdir_to_ont() {
+fn r92_host_schema(w: &W, bytes: &str, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
-    let mut w = W::new().train_with_probes();
-    let ap_bin = env!("CARGO_BIN_EXE_ap");
-    let copied_ap = w.t.join("real-ap");
-    std::fs::copy(ap_bin, &copied_ap).unwrap();
-    std::fs::set_permissions(&copied_ap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(w.p("share")).unwrap();
+    let p = r92_share_path(w, DASHBOARD_SCHEMA);
+    std::fs::write(&p, bytes).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+}
 
-    // Fake `ont` on PATH that logs ONT_FN_READ_ONLY and TMPDIR for every call, and answers
-    // `status --brief` with a 00. principle so "first rules:" is printed.
-    let fake_bin = w.t.join("fake-bin");
-    let log_file = w.t.join("ont-env.log");
-    std::fs::create_dir_all(&fake_bin).unwrap();
-    let ont_script = fake_bin.join("ont");
-    let script = format!(
-        r#"#!/bin/sh
-printf 'ro=%s tmp=%s args=%s\n' "${{ONT_FN_READ_ONLY:-}}" "${{TMPDIR:-}}" "$*" >> "{log}"
-body="$(cat)"
-case "$1" in
-  fn)
-    printf '{{"function":"%s","domain":"work","answer":[],"elapsed_ms":1}}\n' "$2"
-    ;;
-  search)
-    case "$body" in
-      *'"object_type":"principle"'*)
-        printf '%s\n' '{{"status":"ok","now":1766707200,"schema_version":1,"result":{{"basis":{{"qualified":true}},"continuation":null,"objects":[{{"id":{{"native_key":"p00"}},"head":{{"fields":{{"order_key":{{"kind":"value","value":"00.1"}},"statement":{{"kind":"value","value":"rule one"}},"status":{{"kind":"value","value":"current"}}}}}}}}]}}}}'
-        ;;
-      *)
-        printf '%s\n' '{{"status":"ok","now":1766707200,"schema_version":1,"result":{{"basis":{{"qualified":true}},"continuation":null,"objects":[]}}}}'
-        ;;
-    esac
-    ;;
-  *)
-    printf '%s\n' '{{"status":"ok","result":{{}}}}'
-    ;;
-esac
-"#,
-        log = log_file.display()
-    );
-    std::fs::write(&ont_script, script).unwrap();
-    std::fs::set_permissions(&ont_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+fn r92_mode(path: &str) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777
+}
 
-    let path_env = format!(
-        "{}:{}",
-        fake_bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    w.real_probe_path = Some(path_env);
-    w.real_ap_bin = Some(copied_ap.to_string_lossy().into_owned());
-    w.real_ap_probes = true;
+fn r92_row<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["scripts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == name)
+        .unwrap_or_else(|| panic!("missing scripts row {name} in {v}"))
+}
 
-    let before_entries: std::collections::BTreeSet<String> =
-        std::fs::read_dir(std::env::temp_dir())
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| n.starts_with("ap-check."))
-            .collect();
+fn r92_marker_path(w: &W) -> String {
+    w.p(&format!("state/{OBSERVATORY_PAGE_MARKER}"))
+}
 
+// spec: specs/ap/deliver.md#R92
+// spec: specs/ap/deliver.md#R79
+#[test]
+fn r92_paired_dashboard_feed_and_schema_install_with_modes() {
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+    w.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+    std::fs::write(w.host(OBSERVATORY_PAGE_UNIT), "[Unit]\n").unwrap();
+    // `AP_SHARE_DIR` does not exist yet: created with explicit 0755.
+    assert!(!std::path::Path::new(&w.p("share")).exists());
     let (v, exit) = w.run();
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    let log_text = std::fs::read_to_string(&log_file).unwrap_or_default();
-    if v["probes"]["result"] != "ok" {
-        let diag = std::process::Command::new(&copied_ap)
-            .args(["status", "--brief"])
-            .env("PATH", w.real_probe_path.as_deref().unwrap_or(""))
-            .env("ONT_FN_READ_ONLY", "1")
-            .env("AP_DOOR_SERVICE", "")
-            .output()
-            .map(|o| {
-                format!(
-                    "exit={:?} out={} err={}",
-                    o.status.code(),
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                )
-            })
-            .unwrap_or_else(|e| e.to_string());
-        panic!("probes not ok: {v}\nont_log:\n{log_text}\ndiag: {diag}");
-    }
-    let fn_lines: Vec<&str> = log_text
-        .lines()
-        .filter(|l| l.contains("args=fn sql_front_door"))
-        .collect();
-    assert!(
-        fn_lines.len() >= 2,
-        "expected installed and staged status --brief to call ont fn: {log_text}"
+    assert_eq!(
+        script_rows(&v),
+        [
+            srow("ap-adhoc-run", "absent"),
+            srow("ap-batch-claude", "absent"),
+            srow("ap-batch-vertex", "absent"),
+            srow(DASHBOARD_FEED, "written"),
+            srow(OBSERVATORY_PAGE, "written"),
+            srow(DASHBOARD_SCHEMA, "written"),
+        ]
     );
-    for line in &fn_lines {
-        assert!(
-            line.contains("ro=1 "),
-            "real ap status --brief called ont without ONT_FN_READ_ONLY=1: {line}"
-        );
-        assert!(
-            line.contains("ap-deliver-probes-"),
-            "real ap status --brief called ont without scratch TMPDIR: {line}"
-        );
-    }
-
-    let after_entries: std::collections::BTreeSet<String> = std::fs::read_dir(std::env::temp_dir())
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.starts_with("ap-check."))
-        .collect();
-    let leaked: Vec<&String> = after_entries.difference(&before_entries).collect();
+    assert_eq!(r92_mode(&w.p("share")), 0o755);
+    assert_eq!(r92_mode(&r92_share_path(&w, DASHBOARD_SCHEMA)), 0o644);
+    assert_eq!(
+        std::fs::read_to_string(r92_share_path(&w, DASHBOARD_SCHEMA)).unwrap(),
+        "{\"v\":2}\n"
+    );
+    assert_eq!(r92_mode(&runner(&w, DASHBOARD_FEED)), 0o755);
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, DASHBOARD_FEED)).unwrap(),
+        "feed new\n"
+    );
+    assert_eq!(r92_mode(&runner(&w, OBSERVATORY_PAGE)), 0o755);
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, OBSERVATORY_PAGE)).unwrap(),
+        "page new\n"
+    );
     assert!(
-        leaked.is_empty(),
-        "ap-check.* leaked into host tmp: {leaked:?}"
+        w.systemctl()
+            .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}"))
+    );
+    assert!(!std::path::Path::new(&r92_marker_path(&w)).exists());
+    // No temporary files left in either `AP_INSTALL_DIR` or `AP_SHARE_DIR`.
+    for d in [w.p("bin"), w.p("share")] {
+        let tmps: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        assert!(tmps.is_empty(), "leftover tmp files in {d}: {tmps:?}");
+    }
+    // Second run at `current` reports `same` and issues no `try-restart`.
+    let mut w2 = W::new();
+    r92_setup_paired(&mut w2);
+    w2.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+    w2.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+    (w2.file, w2.tree, w2.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    host_runner(&w2, DASHBOARD_FEED, "feed new\n", 0o755);
+    host_runner(&w2, OBSERVATORY_PAGE, "page new\n", 0o755);
+    r92_host_schema(&w2, "{\"v\":2}\n", 0o644);
+    std::fs::write(w2.host(OBSERVATORY_PAGE_UNIT), "[Unit]\n").unwrap();
+    let (v2, exit2) = w2.run();
+    assert_eq!((end(&v2), exit2), (("current", ""), 0), "{v2}");
+    assert_eq!(r92_row(&v2, DASHBOARD_FEED)["result"], "same");
+    assert_eq!(r92_row(&v2, OBSERVATORY_PAGE)["result"], "same");
+    assert_eq!(r92_row(&v2, DASHBOARD_SCHEMA)["result"], "same");
+    assert!(
+        !w2.systemctl()
+            .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}"))
     );
 }
 
-// spec: specs/ap/deliver.md#R90
+// spec: specs/ap/deliver.md#R92
 #[test]
-fn r90_probe_timeout_kills_process_group() {
-    let dir = std::env::temp_dir().join(format!(
-        "ap-probe-pgkill-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let pid_file = dir.join("child.pid");
-    let script = format!("sleep 60 & echo $! > {}; wait", pid_file.display());
-    let Err(err) =
-        ap::deliver::run_probe_command("/bin/sh", &args(&["-c", &script]), &Value::Null, 300, &[])
-    else {
-        panic!("timed-out probe must error");
+fn r92_paired_sync_blocks_both_on_host_differs_and_absent() {
+    // 1) `ap-dashboard-feed` `host_differs` blocks schema creation and writes neither.
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    host_runner(&w, DASHBOARD_FEED, "hand edit\n", 0o755);
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "host_differs");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "failed");
+    assert_eq!(
+        r92_row(&v, DASHBOARD_FEED)["before"],
+        r92_row(&v, DASHBOARD_FEED)["after"]
+    );
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["after"], Value::Null);
+    assert!(!std::path::Path::new(&w.p("share")).exists());
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, DASHBOARD_FEED)).unwrap(),
+        "hand edit\n"
+    );
+
+    // 2) `schema` `host_differs` blocks `ap-dashboard-feed` and writes neither.
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    r92_host_schema(&w, "{\"hand\":true}\n", 0o644);
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "host_differs");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "failed");
+    assert_eq!(
+        r92_row(&v, DASHBOARD_SCHEMA)["before"],
+        r92_row(&v, DASHBOARD_SCHEMA)["after"]
+    );
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["after"], Value::Null);
+    assert!(!std::path::Path::new(&runner(&w, DASHBOARD_FEED)).exists());
+    assert_eq!(
+        std::fs::read_to_string(r92_share_path(&w, DASHBOARD_SCHEMA)).unwrap(),
+        "{\"hand\":true}\n"
+    );
+
+    // 3) Schema with wrong git mode (`100755`) is `absent` and blocks `ap-dashboard-feed`.
+    let mut w = W::new();
+    w.script(0..=1, DASHBOARD_FEED, "100755", "feed old\n");
+    w.script([2], DASHBOARD_FEED, "100755", "feed new\n");
+    w.schema([2], DASHBOARD_SCHEMA, "100755", "{\"v\":2}\n");
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "absent");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "failed");
+    assert!(!std::path::Path::new(&runner(&w, DASHBOARD_FEED)).exists());
+    assert!(!std::path::Path::new(&w.p("share")).exists());
+
+    // 4) Schema `ls-tree` failure marks both `failed` and writes neither.
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    w.schemas_fail = true;
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "failed");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "failed");
+    assert!(!std::path::Path::new(&runner(&w, DASHBOARD_FEED)).exists());
+    assert!(!std::path::Path::new(&w.p("share")).exists());
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_share_dir_heals_0700_under_same_and_rejects_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+    // 1) Even when both files already match (`same`), a `0700` `AP_SHARE_DIR` is healed to `0755`.
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    host_runner(&w, DASHBOARD_FEED, "feed new\n", 0o755);
+    r92_host_schema(&w, "{\"v\":2}\n", 0o644);
+    std::fs::set_permissions(w.p("share"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(r92_mode(&w.p("share")), 0o700);
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "same");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "same");
+    assert_eq!(r92_mode(&w.p("share")), 0o755);
+
+    // 2) `AP_SHARE_DIR` as a symlink fails schema, writes neither, and marks written feed failed.
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    let real = w.p("share-real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, w.p("share")).unwrap();
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "failed");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "failed");
+    assert!(!std::path::Path::new(&runner(&w, DASHBOARD_FEED)).exists());
+    assert!(!std::path::Path::new(&format!("{real}/{DASHBOARD_SCHEMA}")).exists());
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_share_dir_symlink_with_file_and_regular_file_fail_closed() {
+    // (a) `AP_SHARE_DIR` is a symlink to a directory containing the schema file while
+    // `ap-dashboard-feed` is already installed (`same`): schema bytes are never read through the
+    // symlink, `before`/`after` are null, schema reports `failed`, feed keeps `same`, and the
+    // target file is untouched.
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    host_runner(&w, DASHBOARD_FEED, "feed new\n", 0o755);
+    let real = w.p("share-real");
+    let target = format!("{real}/{DASHBOARD_SCHEMA}");
+    assert!(std::fs::create_dir_all(&real).is_ok());
+    assert!(std::fs::write(&target, "{\"hand\":true}\n").is_ok());
+    assert!(std::os::unix::fs::symlink(&real, w.p("share")).is_ok());
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["before"], Value::Null);
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["after"], Value::Null);
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "failed");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "same");
+    assert_eq!(
+        std::fs::read_to_string(&target).ok().as_deref(),
+        Some("{\"hand\":true}\n")
+    );
+
+    // (b) `AP_SHARE_DIR` is a regular file while `ap-dashboard-feed` is `same`: `ENOTDIR` fails
+    // closed (`before`/`after` null, schema `failed`), feed keeps `same`, and the regular file is
+    // untouched.
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    host_runner(&w, DASHBOARD_FEED, "feed new\n", 0o755);
+    let share = w.p("share");
+    assert!(std::fs::write(&share, "not a directory\n").is_ok());
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["before"], Value::Null);
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["after"], Value::Null);
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "failed");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "same");
+    assert_eq!(
+        std::fs::read_to_string(&share).ok().as_deref(),
+        Some("not a directory\n")
+    );
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_feed_write_failure_restores_previous_or_removes_new_schema() {
+    let feed_tmp = |w: &W| {
+        w.p(&format!(
+            "bin/.{DASHBOARD_FEED}.ap-deliver-{}.tmp",
+            std::process::id()
+        ))
     };
-    assert_eq!(err.detail["cause"], "timeout", "{err:?}");
-    let pid: i32 = std::fs::read_to_string(&pid_file)
-        .expect("grandchild pid file")
-        .trim()
-        .parse()
-        .expect("grandchild pid");
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    let alive = std::path::Path::new(&format!("/proc/{pid}")).exists()
-        && !std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.contains(") Z "));
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(!alive, "grandchild pid {pid} survived probe timeout");
+
+    // 1) Existing previous schema bytes are restored with mode `0644` when feed write fails.
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    host_runner(&w, DASHBOARD_FEED, "feed old\n", 0o755);
+    r92_host_schema(&w, "{\"v\":1}\n", 0o644);
+    let blocker = feed_tmp(&w);
+    std::fs::create_dir_all(&blocker).unwrap();
+    let (v, exit) = w.run();
+    let _ = std::fs::remove_dir(&blocker);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "failed");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "failed");
+    assert_eq!(
+        std::fs::read_to_string(r92_share_path(&w, DASHBOARD_SCHEMA)).unwrap(),
+        "{\"v\":1}\n"
+    );
+    assert_eq!(r92_mode(&r92_share_path(&w, DASHBOARD_SCHEMA)), 0o644);
+    assert_eq!(
+        r92_row(&v, DASHBOARD_SCHEMA)["after"],
+        json!(sha(b"{\"v\":1}\n"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, DASHBOARD_FEED)).unwrap(),
+        "feed old\n"
+    );
+
+    // 2) Newly created schema is removed when feed write fails (`after` is null).
+    let mut w = W::new();
+    r92_setup_paired(&mut w);
+    let blocker = feed_tmp(&w);
+    std::fs::create_dir_all(&blocker).unwrap();
+    let (v, exit) = w.run();
+    let _ = std::fs::remove_dir(&blocker);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, DASHBOARD_FEED)["result"], "failed");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["result"], "failed");
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["before"], Value::Null);
+    assert_eq!(r92_row(&v, DASHBOARD_SCHEMA)["after"], Value::Null);
+    assert!(!std::path::Path::new(&r92_share_path(&w, DASHBOARD_SCHEMA)).exists());
+    assert!(!std::path::Path::new(&runner(&w, DASHBOARD_FEED)).exists());
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_observatory_page_marker_write_failure_leaves_binary_untouched() {
+    let mut w = W::new();
+    w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+    w.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+    host_runner(&w, OBSERVATORY_PAGE, "page old\n", 0o755);
+    std::fs::write(w.host(OBSERVATORY_PAGE_UNIT), "[Unit]\n").unwrap();
+    // Create a directory at the marker path so atomic rename fails even as root.
+    let marker = r92_marker_path(&w);
+    std::fs::create_dir_all(&marker).unwrap();
+    let (v, exit) = w.run();
+    let _ = std::fs::remove_dir(&marker);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, OBSERVATORY_PAGE)["result"], "failed");
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, OBSERVATORY_PAGE)).unwrap(),
+        "page old\n"
+    );
+    assert!(
+        !w.systemctl()
+            .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}"))
+    );
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_observatory_page_put_failure_clears_new_marker() {
+    let page_tmp = |w: &W| {
+        w.p(&format!(
+            "bin/.{OBSERVATORY_PAGE}.ap-deliver-{}.tmp",
+            std::process::id()
+        ))
+    };
+
+    // 1) When no marker existed beforehand and `put` fails after writing the marker, remove the
+    //    newly written marker so the next call does not spuriously restart the old binary.
+    let mut w = W::new();
+    w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+    w.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+    host_runner(&w, OBSERVATORY_PAGE, "page old\n", 0o755);
+    std::fs::write(w.host(OBSERVATORY_PAGE_UNIT), "[Unit]\n").unwrap();
+    let blocker = page_tmp(&w);
+    std::fs::create_dir_all(&blocker).unwrap();
+    let (v, exit) = w.run();
+    let _ = std::fs::remove_dir(&blocker);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, OBSERVATORY_PAGE)["result"], "failed");
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, OBSERVATORY_PAGE)).unwrap(),
+        "page old\n"
+    );
+    assert!(
+        !w.systemctl()
+            .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}"))
+    );
+    assert!(!std::path::Path::new(&r92_marker_path(&w)).exists());
+
+    // 2) When a marker already existed before `put` failed, do not drop the pre-existing marker.
+    let mut w = W::new();
+    w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+    w.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+    host_runner(&w, OBSERVATORY_PAGE, "page old\n", 0o755);
+    std::fs::write(w.host(OBSERVATORY_PAGE_UNIT), "[Unit]\n").unwrap();
+    std::fs::create_dir_all(w.p("state")).unwrap();
+    std::fs::write(r92_marker_path(&w), c(1)).unwrap();
+    w.systemctl_fails
+        .push(format!("try-restart {OBSERVATORY_PAGE_UNIT}"));
+    let blocker = page_tmp(&w);
+    std::fs::create_dir_all(&blocker).unwrap();
+    let (v, exit) = w.run();
+    let _ = std::fs::remove_dir(&blocker);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, OBSERVATORY_PAGE)["result"], "failed");
+    assert!(
+        w.systemctl()
+            .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}"))
+    );
+    assert!(std::path::Path::new(&r92_marker_path(&w)).exists());
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_observatory_page_non_regular_unit_keeps_marker_and_fails() {
+    for case in ["symlink", "directory"] {
+        let mut w = W::new();
+        w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+        w.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        host_runner(&w, OBSERVATORY_PAGE, "page new\n", 0o755);
+        match case {
+            "symlink" => {
+                let target = w.p("unit-target.service");
+                std::fs::write(&target, "[Unit]\n").unwrap();
+                std::os::unix::fs::symlink(&target, w.host(OBSERVATORY_PAGE_UNIT)).unwrap();
+            }
+            _ => {
+                std::fs::create_dir_all(w.host(OBSERVATORY_PAGE_UNIT)).unwrap();
+            }
+        }
+        std::fs::create_dir_all(w.p("state")).unwrap();
+        std::fs::write(r92_marker_path(&w), c(2)).unwrap();
+        let (v, exit) = w.run();
+        assert_eq!((end(&v), exit), (("current", ""), 0), "{case}: {v}");
+        assert_eq!(r92_row(&v, OBSERVATORY_PAGE)["result"], "failed", "{case}");
+        assert!(
+            !w.systemctl()
+                .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}")),
+            "{case}: must not run try-restart"
+        );
+        assert!(
+            std::path::Path::new(&r92_marker_path(&w)).exists(),
+            "{case}: marker must stay"
+        );
+    }
+}
+
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_observatory_page_pending_marker_retries_and_clears_when_unit_absent() {
+    // 1) Failed `try-restart` keeps marker and marks row `failed` without altering overall end/exit.
+    let mut w = W::new();
+    w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+    w.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+    std::fs::write(w.host(OBSERVATORY_PAGE_UNIT), "[Unit]\n").unwrap();
+    w.systemctl_fails
+        .push(format!("try-restart {OBSERVATORY_PAGE_UNIT}"));
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, OBSERVATORY_PAGE)["result"], "failed");
+    assert_eq!(
+        std::fs::read_to_string(runner(&w, OBSERVATORY_PAGE)).unwrap(),
+        "page new\n"
+    );
+    assert!(std::path::Path::new(&r92_marker_path(&w)).exists());
+
+    // 2) Existing pending marker retries `try-restart` under `same`, `host_differs`, and `absent`.
+    for (case, host_bytes, tip_bytes, want_result) in [
+        ("same", Some("page new\n"), Some("page new\n"), "same"),
+        (
+            "host_differs",
+            Some("hand edit\n"),
+            Some("page new\n"),
+            "host_differs",
+        ),
+        ("absent", None, None, "absent"),
+    ] {
+        let mut w = W::new();
+        if let Some(tb) = tip_bytes {
+            w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+            w.script([2], OBSERVATORY_PAGE, "100755", tb);
+        }
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        if let Some(hb) = host_bytes {
+            host_runner(&w, OBSERVATORY_PAGE, hb, 0o755);
+        }
+        std::fs::write(w.host(OBSERVATORY_PAGE_UNIT), "[Unit]\n").unwrap();
+        std::fs::create_dir_all(w.p("state")).unwrap();
+        std::fs::write(r92_marker_path(&w), c(2)).unwrap();
+        let (v, exit) = w.run();
+        assert_eq!((end(&v), exit), (("current", ""), 0), "{case}: {v}");
+        assert_eq!(
+            r92_row(&v, OBSERVATORY_PAGE)["result"],
+            want_result,
+            "{case}"
+        );
+        assert!(
+            w.systemctl()
+                .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}")),
+            "{case}: expected try-restart"
+        );
+        assert!(
+            !std::path::Path::new(&r92_marker_path(&w)).exists(),
+            "{case}: marker should be cleared"
+        );
+    }
+
+    // 3) Unit absent under `AP_UNIT_DIR`: skip `try-restart` and remove marker.
+    let mut w = W::new();
+    w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+    w.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    host_runner(&w, OBSERVATORY_PAGE, "page new\n", 0o755);
+    std::fs::create_dir_all(w.p("state")).unwrap();
+    std::fs::write(r92_marker_path(&w), c(2)).unwrap();
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(r92_row(&v, OBSERVATORY_PAGE)["result"], "same");
+    assert!(
+        !w.systemctl()
+            .contains(&format!("try-restart {OBSERVATORY_PAGE_UNIT}"))
+    );
+    assert!(!std::path::Path::new(&r92_marker_path(&w)).exists());
+}
+
+// spec: specs/ap/deliver.md#R80
+// spec: specs/ap/deliver.md#R92
+#[test]
+fn r92_pass_line_emits_explicit_script_and_schema_members() {
+    const CASE: &str = "AP_TEST_R92_PASS";
+    if std::env::var(CASE).is_ok() {
+        let mut w = W::at_pin();
+        r92_setup_paired(&mut w);
+        w.script(0..=1, OBSERVATORY_PAGE, "100755", "page old\n");
+        w.script([2], OBSERVATORY_PAGE, "100755", "page new\n");
+        w.invocation = Some("inv-r92-pass".into());
+        let (v, exit) = w.run();
+        assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+        return;
+    }
+    let err = run_pass_case(
+        "r92_pass_line_emits_explicit_script_and_schema_members",
+        CASE,
+        "1",
+    );
+    let pass = parse_one_pass_line(&err);
+    assert!(
+        !pass["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["member"] == "scripts:unknown"),
+        "unexpected scripts:unknown in {pass}"
+    );
+    for (name, want_res, want_reason) in [
+        ("scripts:ap-dashboard-feed", "ok", "written"),
+        ("scripts:ap-observatory-page", "ok", "written"),
+        (
+            "scripts:lifecycle-arch-snapshot-v1.schema.json",
+            "ok",
+            "written",
+        ),
+    ] {
+        let m = pass_member(&pass, name);
+        assert_eq!(m["member_result"], want_res, "{m}");
+        assert_eq!(m["reason_code"], want_reason, "{m}");
+    }
+}
+
+// ---- R93: delivered checkout pinned to judged tip and gated on a live store ------------------------
+
+struct R93Sys {
+    w: W,
+    /// Optional hook run once just before the first checkout `fetch` (simulates a push between
+    /// judging and forwarding).
+    before_co_fetch: Option<Box<dyn FnOnce()>>,
+    /// Once `fail_search_after` reaches 0, every subsequent `ont search` fails.
+    fail_search_after: Option<usize>,
+    /// Scripted page replies for `merge` searches carrying a `merged_commit` filter.
+    merge_pages: std::collections::VecDeque<Value>,
+    /// Always return a non-null continuation for `merge` searches (truncation).
+    truncate_merge_search: bool,
+    /// Alternate continuations `"a"` and `"b"` for `merge` searches (cycle).
+    cycle_merge_search: bool,
+    cycle_flip: bool,
+    /// Override stdout for checkout `config --get remote.origin.url`.
+    remote_url_override: Option<Result<String, ()>>,
+}
+
+impl R93Sys {
+    fn new(w: W) -> Self {
+        Self {
+            w,
+            before_co_fetch: None,
+            fail_search_after: None,
+            merge_pages: std::collections::VecDeque::new(),
+            truncate_merge_search: false,
+            cycle_merge_search: false,
+            cycle_flip: false,
+            remote_url_override: None,
+        }
+    }
+}
+
+impl System for R93Sys {
+    fn call(&mut self, program: &str, a: &[String], body: &Value, ms: u64) -> Answer {
+        if program == "ont" && a.first().map(String::as_str) == Some("search") {
+            if let Some(left) = self.fail_search_after.as_mut() {
+                if *left == 0 {
+                    return Err(Failure {
+                        code: "process_failed",
+                        field: "ont".into(),
+                        detail: Value::Null,
+                    });
+                }
+                *left -= 1;
+            }
+            if body["object_type"] == "merge"
+                && body["where"]["all"]
+                    .as_array()
+                    .is_some_and(|all| all.iter().any(|f| f["in"][0] == "merged_commit"))
+                && let Some(page) = self.merge_pages.pop_front()
+            {
+                return W::ok(page);
+            }
+            if (self.truncate_merge_search || self.cycle_merge_search)
+                && body["object_type"] == "merge"
+            {
+                let cont = if self.cycle_merge_search {
+                    let tok = if self.cycle_flip { "b" } else { "a" };
+                    self.cycle_flip = !self.cycle_flip;
+                    tok
+                } else {
+                    "more"
+                };
+                return W::ok(json!({
+                    "status": "ok",
+                    "result": {
+                        "basis": {"qualified": true, "unresolved_excluded": 0},
+                        "objects": [],
+                        "continuation": cont,
+                        "kind": "object_set"
+                    },
+                    "schema": 1
+                }));
+            }
+        }
+        if program == "git" && a.first().map(String::as_str) == Some("--no-optional-locks") {
+            let words = &a[9..];
+            if words.first().map(String::as_str) == Some("config")
+                && let Some(ov) = &self.remote_url_override
+            {
+                self.w
+                    .calls
+                    .push((program.into(), a.to_vec(), body.clone()));
+                return match ov {
+                    Ok(s) => W::text(true, s),
+                    Err(()) => W::text(false, ""),
+                };
+            }
+            if words.first().map(String::as_str) == Some("fetch")
+                && let Some(hook) = self.before_co_fetch.take()
+            {
+                hook();
+            }
+        }
+        self.w.call(program, a, body, ms)
+    }
+    fn call_env(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        env: &[(&str, &str)],
+    ) -> Answer {
+        self.w.call_env(program, args, input, ms, env)
+    }
+    fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        self.w.read(path)
+    }
+    fn path_exists(&self, path: &str) -> bool {
+        self.w.path_exists(path)
+    }
+    fn launch(
+        &mut self,
+        argv: &[String],
+        env: &[(String, String)],
+        cwd: &str,
+        files: [std::fs::File; 3],
+    ) -> std::io::Result<Child> {
+        self.w.launch(argv, env, cwd, files)
+    }
+    fn now(&self) -> std::time::Instant {
+        self.w.now()
+    }
+    fn wall(&self) -> std::time::SystemTime {
+        self.w.wall()
+    }
+    fn pause(&mut self, duration: std::time::Duration) {
+        self.w.pause(duration)
+    }
+    fn policy_file(&self) -> Option<PathBuf> {
+        self.w.policy_file()
+    }
+    fn environment(&self) -> Vec<(String, String)> {
+        self.w.environment()
+    }
+}
+
+#[test]
+fn r93_commit_pushed_between_judging_and_forwarding_does_not_land() {
+    // spec: specs/ap/deliver.md#R93
+    let mut w = W::new();
+    w.real_git = true;
+    let s = scratch(&w);
+    let c0 = rev(&s.clone, "HEAD");
+    let c1 = rev(&s.origin, "refs/heads/main");
+    // Make `c1` the tip that this run judged (already current for the pair).
+    (w.file, w.tree, w.bytes) = (Some(c1.clone()), Some(c1.clone()), binary(&c1));
+    w.origin_once = Some(c1.clone());
+    let mut req = w.request();
+    req["url"] = json!(s.origin);
+    req["checkouts"] = json!([s.clone]);
+
+    let seed = s.seed.clone();
+    let origin = s.origin.clone();
+    let mut sys = R93Sys::new(w);
+    sys.before_co_fetch = Some(Box::new(move || {
+        // Push an unreviewed commit `c2` to `origin/main` right before forwarding fetches.
+        std::fs::write(format!("{seed}/unreviewed.txt"), "bad\n").unwrap();
+        plain(&seed, &["add", "unreviewed.txt"]);
+        plain(&seed, &["commit", "--quiet", "-m", "unreviewed"]);
+        plain(&seed, &["push", "--quiet", "origin", "main"]);
+        assert_ne!(rev(&origin, "refs/heads/main"), c1);
+    }));
+
+    let (v, exit) = execute(&mut sys, &req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    let c1 = rev(&s.seed, "HEAD~1");
+    let c2 = rev(&s.origin, "refs/heads/main");
+    assert_ne!(c1, c2);
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": s.clone, "from": c0, "to": c1, "result": "forwarded"}),
+        "{v}"
+    );
+    assert_eq!(rev(&s.clone, "HEAD"), c1);
+    assert_eq!(rev(&s.clone, "refs/remotes/origin/main"), c2);
+    assert!(std::fs::metadata(format!("{}/unreviewed.txt", s.clone)).is_err());
+}
+
+#[test]
+fn r93_delivered_checkout_ahead_of_judged_tip_never_goes_backwards() {
+    // spec: specs/ap/deliver.md#R93
+    let mut w = W::new();
+    w.real_git = true;
+    let s = scratch(&w);
+    let c1 = rev(&s.origin, "refs/heads/main");
+    // Advance origin and checkout to `c2`, ahead of judged `c1`.
+    std::fs::write(format!("{}/ahead.txt", s.seed), "ahead\n").unwrap();
+    plain(&s.seed, &["add", "ahead.txt"]);
+    plain(&s.seed, &["commit", "--quiet", "-m", "ahead"]);
+    plain(&s.seed, &["push", "--quiet", "origin", "main"]);
+    let c2 = rev(&s.origin, "refs/heads/main");
+    plain(
+        &s.clone,
+        &["pull", "--quiet", "--ff-only", "origin", "main"],
+    );
+    assert_eq!(rev(&s.clone, "HEAD"), c2);
+
+    (w.file, w.tree, w.bytes) = (Some(c1.clone()), Some(c1.clone()), binary(&c1));
+    w.origin_once = Some(c1);
+    let mut req = w.request();
+    req["url"] = json!(s.origin);
+    req["checkouts"] = json!([s.clone]);
+
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": s.clone, "from": c2, "to": Value::Null, "result": "diverged"}),
+        "{v}"
+    );
+    assert_eq!(rev(&s.clone, "HEAD"), c2);
+}
+
+#[test]
+fn r93_store_away_forwards_delivered_and_stops_other_checkout() {
+    // spec: specs/ap/deliver.md#R93
+    const CASE: &str = "AP_TEST_R93_STORE_AWAY_CASE";
+    if std::env::var(CASE).as_deref() == Ok("1") {
+        let mut w = W::new();
+        w.real_git = true;
+        w.invocation = Some("inv-r93-store-away".into());
+        let s = scratch(&w);
+        let c0 = rev(&s.clone, "HEAD");
+        let tip = rev(&s.origin, "refs/heads/main");
+        let (work, co_dir, _, b0) = r93_other_repo(&w);
+        let _b1 = r93_commit(&work, "one.txt");
+        (w.file, w.tree, w.bytes) = (Some(tip.clone()), Some(tip.clone()), binary(&tip));
+        w.origin_once = Some(tip.clone());
+        let mut req = w.request();
+        req["url"] = json!(s.origin);
+        req["checkouts"] = json!([s.clone, co_dir]);
+
+        let mut sys = R93Sys::new(w);
+        // Let step 2 (running attempts) and step 2b (engine dead attempts) succeed, then drop the store.
+        sys.fail_search_after = Some(2);
+        let (v, exit) = execute(&mut sys, &req);
+        assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+        // The delivered checkout is pinned to the judged tip and needs no merge search.
+        assert_eq!(
+            v["checkouts"][0],
+            json!({"path": s.clone, "from": c0, "to": tip, "result": "forwarded"}),
+            "{v}"
+        );
+        assert_eq!(rev(&s.clone, "HEAD"), tip);
+        // The non-delivered checkout needs the merge search and stops `store_unreadable`.
+        assert_eq!(
+            v["checkouts"][1],
+            json!({"path": co_dir, "from": b0, "to": Value::Null, "result": "store_unreadable"}),
+            "{v}"
+        );
+        assert_eq!(rev(&co_dir, "HEAD"), b0);
+        return;
+    }
+    let err = run_pass_case(
+        "r93_store_away_forwards_delivered_and_stops_other_checkout",
+        CASE,
+        "1",
+    );
+    let pass = parse_one_pass_line(&err);
+    let members = pass["members"].as_array().unwrap();
+    let failed = members
+        .iter()
+        .find(|m| m["member_result"] == "failed" && m["reason_code"] == "store_unreadable")
+        .unwrap_or_else(|| panic!("missing store_unreadable checkout member in {pass}"));
+    assert!(
+        failed["member"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("checkout:")),
+        "{pass}"
+    );
+    assert!(
+        members.iter().any(|m| {
+            m["member"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("checkout:"))
+                && m["member_result"] == "ok"
+                && m["reason_code"] == "forwarded"
+        }),
+        "{pass}"
+    );
+}
+
+#[test]
+fn r93_unreadable_remote_url_fails_closed() {
+    // spec: specs/ap/deliver.md#R93
+    // Unreadable `remote.origin.url` with no policy clone match fails closed without fetching.
+    let mut w = W::new();
+    let co = Co::new(w.co_path("a"));
+    let r = w.with_checkouts(vec![co.clone()]);
+    let mut sys = R93Sys::new(w);
+    sys.remote_url_override = Some(Err(()));
+    let (v, exit) = execute(&mut sys, &r);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": co.path, "from": Value::Null, "to": Value::Null, "result": "git_failed"}),
+        "{v}"
+    );
+    assert_eq!(sys.w.at_checkouts(), steps_of(&co, 4));
+
+    // Empty `remote.origin.url` also fails closed without fetching.
+    let mut w = W::new();
+    let co = Co::new(w.co_path("a"));
+    let r = w.with_checkouts(vec![co.clone()]);
+    let mut sys = R93Sys::new(w);
+    sys.remote_url_override = Some(Ok("   \n".into()));
+    let (v, exit) = execute(&mut sys, &r);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["checkouts"][0]["result"], "git_failed", "{v}");
+    assert_eq!(sys.w.at_checkouts(), steps_of(&co, 4));
+
+    // When `policy.json` identifies the delivered clone, an unreadable `remote.origin.url` still
+    // pins the checkout to the judged tip rather than falling back to `refs/remotes/origin/main`.
+    let mut w = W::new();
+    w.real_git = true;
+    let s = scratch(&w);
+    let c0 = rev(&s.clone, "HEAD");
+    let c1 = rev(&s.origin, "refs/heads/main");
+    let policy_path = w.t.join("policy.json");
+    std::fs::write(
+        &policy_path,
+        json!({"repositories": {"o/r": {"clone": s.clone}}}).to_string(),
+    )
+    .unwrap();
+    w.policy = Some(policy_path);
+    (w.file, w.tree, w.bytes) = (Some(c1.clone()), Some(c1.clone()), binary(&c1));
+    w.origin_once = Some(c1.clone());
+    let mut r = w.request();
+    r["url"] = json!("https://example.invalid/unrelated.git");
+    r["checkouts"] = json!([s.clone]);
+    let seed = s.seed.clone();
+    let mut sys = R93Sys::new(w);
+    sys.remote_url_override = Some(Err(()));
+    sys.before_co_fetch = Some(Box::new(move || {
+        std::fs::write(format!("{seed}/unreviewed.txt"), "bad\n").unwrap();
+        plain(&seed, &["add", "unreviewed.txt"]);
+        plain(&seed, &["commit", "--quiet", "-m", "unreviewed"]);
+        plain(&seed, &["push", "--quiet", "origin", "main"]);
+    }));
+    let (v, exit) = execute(&mut sys, &r);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": s.clone, "from": c0, "to": c1, "result": "forwarded"}),
+        "{v}"
+    );
+    assert_eq!(rev(&s.clone, "HEAD"), c1);
+}
+
+fn r93_other_repo(w: &W) -> (String, String, String, String) {
+    let remote = w.p("remotes/o/other.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    r75_git_ok(&remote, &["init", "-q", "--bare", "-b", "main"]);
+    let work = w.p("work-other");
+    std::fs::create_dir_all(&work).unwrap();
+    r75_git_ok(&work, &["init", "-q", "-b", "main"]);
+    r75_git_ok(&work, &["remote", "add", "origin", &remote]);
+    std::fs::write(format!("{work}/f.txt"), "0\n").unwrap();
+    r75_git_ok(&work, &["add", "-A"]);
+    r75_git_ok(&work, &["commit", "--quiet", "-m", "b0"]);
+    let b0 = r75_git_ok(&work, &["rev-parse", "HEAD"]);
+    r75_git_ok(&work, &["push", "-q", "origin", "main"]);
+    let co_dir = w.p("checkouts/other");
+    r75_git_ok(&w.p(""), &["clone", "-q", &remote, &co_dir]);
+    (work, co_dir, remote, b0)
+}
+
+fn r93_commit(work: &str, name: &str) -> String {
+    std::fs::write(format!("{work}/{name}"), format!("{name}\n")).unwrap();
+    r75_git_ok(work, &["add", name]);
+    r75_git_ok(work, &["commit", "--quiet", "-m", name]);
+    let sha = r75_git_ok(work, &["rev-parse", "HEAD"]);
+    r75_git_ok(work, &["push", "-q", "origin", "main"]);
+    sha
+}
+
+#[test]
+fn r93_other_repo_accepted_commit_lands() {
+    // spec: specs/ap/deliver.md#R93
+    let mut w = W::new();
+    w.real_git = true;
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let (work, co_dir, _, b0) = r93_other_repo(&w);
+    let b1 = r93_commit(&work, "one.txt");
+    w.merge_row("closed", "landed", &b1, "success", "o/other");
+    let mut req = w.request();
+    req["checkouts"] = json!([co_dir]);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": co_dir, "from": b0, "to": b1, "result": "forwarded"}),
+        "{v}"
+    );
+    assert_eq!(rev(&co_dir, "HEAD"), b1);
+}
+
+#[test]
+fn r93_other_repo_unaccepted_commit_stays_and_names_short_id() {
+    // spec: specs/ap/deliver.md#R93
+    let mut w = W::new();
+    w.real_git = true;
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let (work, co_dir, _, b0) = r93_other_repo(&w);
+    let b1 = r93_commit(&work, "unaccepted.txt");
+    let mut req = w.request();
+    req["checkouts"] = json!([co_dir]);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({
+            "path": co_dir,
+            "from": b0,
+            "to": Value::Null,
+            "result": "not_accepted",
+            "detail": &b1[..7]
+        }),
+        "{v}"
+    );
+    assert_eq!(rev(&co_dir, "HEAD"), b0);
+}
+
+#[test]
+fn r93_other_repo_accepted_below_unaccepted_tip_lands() {
+    // spec: specs/ap/deliver.md#R93
+    let mut w = W::new();
+    w.real_git = true;
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let (work, co_dir, _, b0) = r93_other_repo(&w);
+    let b1 = r93_commit(&work, "accepted.txt");
+    let b2 = r93_commit(&work, "unaccepted.txt");
+    w.merge_row("closed", "landed", &b1, "success", "o/other");
+    let mut req = w.request();
+    req["checkouts"] = json!([co_dir]);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({
+            "path": co_dir,
+            "from": b0,
+            "to": b1,
+            "result": "forwarded",
+            "detail": &b2[..7]
+        }),
+        "{v}"
+    );
+    assert_eq!(rev(&co_dir, "HEAD"), b1);
+    assert!(std::fs::metadata(format!("{co_dir}/unaccepted.txt")).is_err());
+}
+
+#[test]
+fn r93_other_repo_truncated_merge_search_is_store_unreadable() {
+    // spec: specs/ap/deliver.md#R93
+    // Repeated continuation fails closed.
+    let mut w = W::new();
+    w.real_git = true;
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let (work, co_dir, _, b0) = r93_other_repo(&w);
+    let _b1 = r93_commit(&work, "one.txt");
+    let mut req = w.request();
+    req["checkouts"] = json!([co_dir]);
+    let mut sys = R93Sys::new(w);
+    sys.truncate_merge_search = true;
+    let (v, exit) = execute(&mut sys, &req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": co_dir, "from": b0, "to": Value::Null, "result": "store_unreadable"}),
+        "{v}"
+    );
+    assert_eq!(rev(&co_dir, "HEAD"), b0);
+
+    // Alternating continuation cycle ("a" -> "b" -> "a") also fails closed.
+    let mut w = W::new();
+    w.real_git = true;
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let (work, co_dir, _, b0) = r93_other_repo(&w);
+    let _b1 = r93_commit(&work, "one.txt");
+    let mut req = w.request();
+    req["checkouts"] = json!([co_dir]);
+    let mut sys = R93Sys::new(w);
+    sys.cycle_merge_search = true;
+    let (v, exit) = execute(&mut sys, &req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": co_dir, "from": b0, "to": Value::Null, "result": "store_unreadable"}),
+        "{v}"
+    );
+    assert_eq!(rev(&co_dir, "HEAD"), b0);
+}
+
+#[test]
+fn r93_other_repo_advances_past_four_thousand_landed_rows() {
+    // spec: specs/ap/deliver.md#R93
+    // Case 1: 4,200 unrelated landed rows in the store; filtering by `merged_commit` finds `b1`.
+    let mut w = W::new();
+    w.real_git = true;
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let (work, co_dir, _, b0) = r93_other_repo(&w);
+    let b1 = r93_commit(&work, "one.txt");
+    for i in 0..4_200usize {
+        let sha = format!("{i:040x}");
+        w.merge_row("closed", "landed", &sha, "success", "o/noise");
+    }
+    w.merge_row("closed", "landed", &b1, "success", "o/other");
+    let mut req = w.request();
+    req["checkouts"] = json!([co_dir]);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": co_dir, "from": b0, "to": b1, "result": "forwarded"}),
+        "{v}"
+    );
+    assert_eq!(rev(&co_dir, "HEAD"), b1);
+    let searches = w.searches();
+    let filtered = searches.iter().any(|q| {
+        q["object_type"] == "merge"
+            && q["where"]["all"].as_array().is_some_and(|all| {
+                all.iter()
+                    .any(|f| f["in"] == json!(["merged_commit", [b1]]))
+            })
+    });
+    assert!(filtered, "expected merged_commit filter in {searches:?}");
+
+    // Case 2: 21 distinct pages (4,200 rows) with `b1` on page 21 still complete without hitting a 20-page cap.
+    let mut w = W::new();
+    w.real_git = true;
+    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let (work, co_dir, _, b0) = r93_other_repo(&w);
+    let b1 = r93_commit(&work, "one.txt");
+    let mut req = w.request();
+    req["checkouts"] = json!([co_dir]);
+    let mut sys = R93Sys::new(w);
+    let mk_obj = |idx: usize, repo: &str, commit: &str| {
+        json!({
+            "id": oid("merge", &format!("p-{idx}")),
+            "head": {"fields": {
+                "status": {"kind": "value", "value": "closed"},
+                "outcome": {"kind": "value", "value": "landed"},
+                "merged_commit": {"kind": "value", "value": commit},
+                "check_conclusion": {"kind": "value", "value": "success"},
+                "repository": {"kind": "value", "value": repo},
+            }}
+        })
+    };
+    for page in 0..21usize {
+        let mut objects: Vec<Value> = (0..200usize)
+            .map(|j| {
+                let idx = page * 200 + j;
+                mk_obj(idx, "o/noise", &format!("{idx:040x}"))
+            })
+            .collect();
+        let cont = if page == 20 {
+            objects[199] = mk_obj(4_199, "o/other", &b1);
+            Value::Null
+        } else {
+            json!(format!("p{}", page + 1))
+        };
+        sys.merge_pages.push_back(json!({
+            "status": "ok",
+            "result": {
+                "basis": {"qualified": true, "unresolved_excluded": 0},
+                "objects": objects,
+                "continuation": cont,
+                "kind": "object_set"
+            },
+            "schema": 1
+        }));
+    }
+    let (v, exit) = execute(&mut sys, &req);
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    assert_eq!(
+        v["checkouts"][0],
+        json!({"path": co_dir, "from": b0, "to": b1, "result": "forwarded"}),
+        "{v}"
+    );
+    assert!(sys.merge_pages.is_empty(), "all 21 pages should be read");
+    assert_eq!(rev(&co_dir, "HEAD"), b1);
 }

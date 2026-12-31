@@ -1,0 +1,32 @@
+[Unit]
+Description=ap-cloud-cost: hourly GCP credit watch and spend caps
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+StateDirectory=agent-platform/cloud-cost
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/agent-platform/cloud-cost
+StandardOutput=journal
+StandardError=journal
+ExecStart=/bin/bash -c 'timeout -k 10 900 /usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/cloud-cost/watch.py; a=$$?; /usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/cloud-cost/caps.py; b=$$?; exit $$((a | b))'
+Nice=10
+TimeoutStartSec=1200
+Environment=TZ=UTC
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=ONT_ROLE=watch
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full
+ReadWritePaths=/var/lib/agent-platform/cloud-cost

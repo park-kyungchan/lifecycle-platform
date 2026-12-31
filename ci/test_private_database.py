@@ -267,15 +267,177 @@ class PrivateDatabase(unittest.TestCase):
                 self.assertEqual((code, out["databases"]), (0, held), out)
                 text = ""
                 with tarfile.open(out["file"]) as tar:
-                    self.assertEqual(tar.getnames(), [f"{n}.dump" for n in held])
-                    for member in tar:
+                    expected = [m for n in held for m in (f"{n}.dump", f"{n}.counts.json")]
+                    self.assertEqual(tar.getnames(), expected)
+                    for n in held:
                         # The archive is compressed, so a grep of the file itself would find nothing in either.
                         cp = subprocess.run(["docker", "exec", "-i", "--user", "postgres", NAME, "pg_restore", "-f", "-"],
-                                            input=tar.extractfile(member).read(), capture_output=True, timeout=120)
+                                            input=tar.extractfile(f"{n}.dump").read(), capture_output=True, timeout=120)
                         self.assertEqual(cp.returncode, 0, cp.stderr)
                         text += cp.stdout.decode()
+                        c = json.loads(tar.extractfile(f"{n}.counts.json").read())
+                        self.assertEqual((c["schema"], c["database"]), (1, n))
+                        if verb == "dump-hot":
+                            self.assertFalse(any(k.startswith('"public".') for k in c["tables"]), c)
                 self.assertGreater(text.count(own), 0)
                 self.assertEqual((text.count(other), text.count("invented-row-of-a-scratch-copy")), (0, 0))
+
+    def test_b_dump_counts_and_pg_dump_share_one_snapshot(self):
+        # spec: specs/ap/archive.md#R62
+        # Write a row into work.note after pg_export_snapshot() is called and before pg_dump finishes.
+        self.assertEqual(W.psql('CREATE TABLE IF NOT EXISTS "work"."Odd Table" (id int);\n', "corpus").returncode, 0)
+        self.addCleanup(W.psql, 'DROP TABLE "work"."Odd Table";\n', "corpus")
+        self.assertEqual(W.psql('INSERT INTO "work"."Odd Table" VALUES (1);\n', "corpus").returncode, 0)
+        self.assertEqual(W.psql('CREATE TABLE "work"."Parted" (id int) PARTITION BY RANGE (id);\n'
+                                'CREATE TABLE "work"."Parted_1" PARTITION OF "work"."Parted" FOR VALUES FROM (0) TO (9);\n'
+                                'INSERT INTO "work"."Parted" VALUES (1), (2);\n', "corpus").returncode, 0)
+        self.addCleanup(W.psql, 'DROP TABLE "work"."Parted";\n', "corpus")
+        self.assertEqual(W.psql('CREATE SCHEMA "a.b"; CREATE TABLE "a.b"."c" (id int); INSERT INTO "a.b"."c" VALUES (1);\n'
+                                'CREATE SCHEMA "a"; CREATE TABLE "a"."b.c" (id int); INSERT INTO "a"."b.c" VALUES (1), (2);\n',
+                                "corpus").returncode, 0)
+        self.addCleanup(W.psql, 'DROP SCHEMA "a.b" CASCADE; DROP SCHEMA "a" CASCADE;\n', "corpus")
+        # A temporary table of another session cannot be read by the dump and is no part of it.
+        other = subprocess.Popen(["docker", "exec", "-i", "--user", "postgres", NAME, "psql", "-X", "-q", "-A", "-t",
+                                  "-U", "postgres", "-d", "corpus"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(other.kill)
+        other.stdin.write("CREATE TEMP TABLE of_another (id int);\nSELECT 'ready';\n")
+        other.stdin.flush()
+        self.assertEqual(other.stdout.readline().strip(), "ready")
+        wrapper_dir = W.root / "snap-wrap"
+        wrapper_dir.mkdir(exist_ok=True)
+        real_docker = shutil.which("docker")
+        marker = W.root / "snap-wrote"
+        wrapper = wrapper_dir / "docker"
+        wrapper.write_text(f"""#!/usr/bin/env python3
+import os, subprocess, sys
+argv = sys.argv[1:]
+if "pg_dump" in argv and any(a.startswith("--snapshot=") for a in argv) and not os.path.exists({str(marker)!r}):
+    open({str(marker)!r}, "w").write("1")
+    subprocess.run([{real_docker!r}, "exec", "--user", "postgres", {NAME!r}, "psql", "-X", "-v", "ON_ERROR_STOP=1",
+                    "-U", "postgres", "-d", "corpus", "-c", 'INSERT INTO "work"."Odd Table" VALUES (2);'],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+os.execv({real_docker!r}, [{real_docker!r}, *argv])
+""")
+        wrapper.chmod(0o755)
+        env = {**W.env, "PATH": f"{wrapper_dir}:{W.env['PATH']}"}
+        cp = subprocess.run([sys.executable, "-I", "-B", str(AP_PG), "dump-hot"], capture_output=True, text=True,
+                            timeout=300, env=env)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        out = json.loads(cp.stdout)
+        self.assertTrue(marker.exists())
+        with tarfile.open(out["file"]) as tar:
+            counts = json.loads(tar.extractfile("corpus.counts.json").read())
+            self.assertEqual(counts["tables"]['"work"."Odd Table"'], 1)
+            self.assertEqual((counts["tables"]['"work"."Parted"'], counts["tables"]['"work"."Parted_1"']), (2, 2))
+            self.assertEqual((counts["tables"]['"a.b"."c"'], counts["tables"]['"a"."b.c"']), (1, 2))
+            self.assertEqual([t for t in counts["tables"] if "of_another" in t], [])
+            dump_bytes = tar.extractfile("corpus.dump").read()
+        self.assertNotIn("counts_missing", out)
+        self.assertEqual(W.ap_pg("scratch-create", "rehearse_snap")[0], 0)
+        self.addCleanup(W.ap_pg, "scratch-drop", "rehearse_snap")
+        cp = subprocess.run([real_docker, "exec", "-i", "--user", "postgres", NAME, "pg_restore", "-U", "postgres",
+                             "-d", "rehearse_snap", "--no-owner"], input=dump_bytes, capture_output=True, timeout=120)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        cnt = W.psql('SELECT count(*) FROM "work"."Odd Table";\n', "rehearse_snap").stdout.strip()
+        self.assertEqual(cnt, "1")
+        # Live database holds both rows.
+        self.assertEqual(W.psql('SELECT count(*) FROM "work"."Odd Table";\n', "corpus").stdout.strip(), "2")
+        other.communicate("\\q\n", timeout=30)
+        # No idle snapshot session left open in the server.
+        left = W.psql("SELECT count(*) FROM pg_stat_activity WHERE datname = 'corpus' AND state <> 'active'"
+                      " AND pid <> pg_backend_pid() AND application_name = 'psql';\n").stdout.strip()
+        self.assertEqual(left, "0")
+
+    def test_b_alter_table_during_pg_dump_does_not_deadlock(self):
+        # spec: specs/ap/archive.md#R62
+        self.assertEqual(W.psql('CREATE TABLE "work"."alter_target" (id int);\n'
+                                'INSERT INTO "work"."alter_target" VALUES (1);\n', "corpus").returncode, 0)
+        self.addCleanup(W.psql, 'DROP TABLE IF EXISTS "work"."alter_target";\n', "corpus")
+        wrapper_dir = W.root / "alter-wrap"
+        wrapper_dir.mkdir(exist_ok=True)
+        real_docker = shutil.which("docker")
+        marker = W.root / "alter-done"
+        wrapper = wrapper_dir / "docker"
+        wrapper.write_text(f"""#!/usr/bin/env python3
+import os, subprocess, sys
+argv = sys.argv[1:]
+if "pg_dump" in argv and "-d" in argv and argv[argv.index("-d") + 1] == "corpus" and not os.path.exists({str(marker)!r}):
+    open({str(marker)!r}, "w").write("started")
+    cp = subprocess.run(
+        [{real_docker!r}, "exec", "--user", "postgres", {NAME!r}, "psql", "-X", "-v", "ON_ERROR_STOP=1",
+         "-U", "postgres", "-d", "corpus", "-c", 'ALTER TABLE "work"."alter_target" ADD COLUMN extra int;'],
+        capture_output=True, text=True, timeout=15,
+    )
+    open({str(marker)!r}, "w").write(f"rc={{cp.returncode}}")
+os.execv({real_docker!r}, [{real_docker!r}, *argv])
+""")
+        wrapper.chmod(0o755)
+        env = {**W.env, "PATH": f"{wrapper_dir}:{W.env['PATH']}", "AP_PG_SNAPSHOT_TIMEOUT": "15"}
+        cp = subprocess.run([sys.executable, "-I", "-B", str(AP_PG), "dump-hot"], capture_output=True, text=True,
+                            timeout=30, env=env)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        self.assertEqual(marker.read_text(), "rc=0")
+        left = W.psql("SELECT count(*) FROM pg_stat_activity WHERE datname = 'corpus' AND state <> 'active'"
+                      " AND pid <> pg_backend_pid() AND application_name = 'psql';\n").stdout.strip()
+        self.assertEqual(left, "0")
+
+    def test_b_access_exclusive_after_pg_dump_keeps_dump_with_counts_missing(self):
+        # spec: specs/ap/archive.md#R62
+        self.assertEqual(W.psql('CREATE TABLE "work"."locked_target" (id int);\n'
+                                'INSERT INTO "work"."locked_target" VALUES (1);\n', "corpus").returncode, 0)
+        self.addCleanup(W.psql, 'DROP TABLE IF EXISTS "work"."locked_target";\n', "corpus")
+        locker = subprocess.Popen(["docker", "exec", "-i", "--user", "postgres", NAME, "psql", "-X", "-q", "-A", "-t",
+                                   "-U", "postgres", "-d", "corpus"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(locker.kill)
+        wrapper_dir = W.root / "lock-wrap"
+        wrapper_dir.mkdir(exist_ok=True)
+        real_docker = shutil.which("docker")
+        trigger = W.root / "lock-now"
+        locked = W.root / "lock-held"
+        wrapper = wrapper_dir / "docker"
+        wrapper.write_text(f"""#!/usr/bin/env python3
+import os, subprocess, sys, time
+argv = sys.argv[1:]
+if "pg_dump" in argv and "-d" in argv and argv[argv.index("-d") + 1] == "corpus" and not os.path.exists({str(trigger)!r}):
+    rc = subprocess.call([{real_docker!r}, *argv])
+    open({str(trigger)!r}, "w").write("1")
+    deadline = time.monotonic() + 10
+    while not os.path.exists({str(locked)!r}) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    sys.exit(rc)
+os.execv({real_docker!r}, [{real_docker!r}, *argv])
+""")
+        wrapper.chmod(0o755)
+        def hold_lock():
+            deadline = time.monotonic() + 20
+            while not trigger.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            locker.stdin.write('BEGIN; LOCK TABLE "work"."locked_target" IN ACCESS EXCLUSIVE MODE; SELECT \'locked\';\n')
+            locker.stdin.flush()
+            if locker.stdout.readline().strip() == "locked":
+                locked.write_text("1")
+        t = threading.Thread(target=hold_lock, daemon=True)
+        t.start()
+        env = {**W.env, "PATH": f"{wrapper_dir}:{W.env['PATH']}", "AP_PG_SNAPSHOT_TIMEOUT": "15"}
+        t0 = time.monotonic()
+        cp = subprocess.run([sys.executable, "-I", "-B", str(AP_PG), "dump-hot"], capture_output=True, text=True,
+                            timeout=30, env=env)
+        elapsed = time.monotonic() - t0
+        locker.communicate("ROLLBACK;\n\\q\n", timeout=30)
+        t.join(5)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        self.assertLess(elapsed, 30.0, elapsed)
+        out = json.loads(cp.stdout)
+        self.assertIn("corpus", out.get("counts_missing", []), out)
+        with tarfile.open(out["file"]) as tar:
+            self.assertIn("corpus.dump", tar.getnames())
+            self.assertNotIn("corpus.counts.json", tar.getnames())
+            rc = subprocess.run([real_docker, "exec", "-i", "--user", "postgres", NAME, "pg_restore", "-f", "-"],
+                                input=tar.extractfile("corpus.dump").read(), capture_output=True, timeout=120)
+            self.assertEqual(rc.returncode, 0, rc.stderr)
+        left = W.psql("SELECT count(*) FROM pg_stat_activity WHERE datname = 'corpus' AND state <> 'active'"
+                      " AND pid <> pg_backend_pid() AND application_name = 'psql';\n").stdout.strip()
+        self.assertEqual(left, "0")
 
     def test_c_the_dump_of_the_work_is_restored_alone(self):
         for verb in ("dump", "dump-hot"):

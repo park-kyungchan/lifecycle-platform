@@ -470,6 +470,7 @@ class SeamEliminationWorkflowTest(unittest.TestCase):
             for d in ("ci", "scripts", "tests", "github", "host/scripts"):
                 (repo / d).mkdir(parents=True)
             shutil.copy2(CHECK, repo / "check")
+            shutil.copy2(REPO / "ci" / "run_part.py", repo / "ci" / "run_part.py")
             log_file = root / "invocations.log"
             stub = f"""import fcntl, json, os, sys, time
 rec = {{"run": os.environ["RUN_ID"], "tmpdir": os.environ.get("TMPDIR", ""), "pid": os.getpid(), "ts": time.monotonic()}}
@@ -493,6 +494,18 @@ time.sleep(0.25)
                 stub + "\nimport unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
                 encoding="utf-8",
             )
+            (repo / "ci" / "test_ap_academy_move.py").write_text(
+                stub + "\nimport unittest\nclass T(unittest.TestCase):\n"
+                "    def test_1(self): pass\n    def test_2(self): pass\n"
+                "    def test_3(self): pass\n    def test_4(self): pass\n",
+                encoding="utf-8",
+            )
+            for name in ("test_after_repair.py", "test_ap_archive_keeps.py", "test_ap_archive_table.py",
+                         "test_check_jobs.py", "test_lead_review.py", "test_ontology_try.py"):
+                (repo / "ci" / name).write_text(
+                    stub + "\nimport unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+                    encoding="utf-8",
+                )
             env_a = _clean_env(TMPDIR=str(tmp_base), RUN_ID="A")
             env_b = _clean_env(TMPDIR=str(tmp_base), RUN_ID="B")
             p_a = subprocess.Popen(["bash", str(repo / "check"), "python"], cwd=repo, env=env_a, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

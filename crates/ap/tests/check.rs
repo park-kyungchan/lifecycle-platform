@@ -300,6 +300,7 @@ impl World {
             .env("PATH", path)
             .env("AP_POLICY_FILE", self.p("policy.json"))
             .env("AP_CHECKS_LOG", self.p("checks.jsonl"))
+            .env("AP_CALLS_LOG", "")
             .env("AP_CLOUD_USAGE_FILE", self.p("cloud-usage.json"))
             .env("AP_DELIVER_LOCK", self.p("ap-deliver.lock"))
             .env("HOST_CARGO_LOCK", self.p("build.lock"))
@@ -380,7 +381,7 @@ fn r1_a_malformed_call_is_refused_before_any_effect() {
             "usage",
             "args",
         ),
-        (vec!["repo"], "invalid_input", "dir"),
+        (vec!["repo"], "not_a_worktree", "dir"),
         (vec![&d, "--timeout", "0"], "invalid_input", "timeout"),
         (vec![&d, "--timeout", "14401"], "invalid_input", "timeout"),
         (vec![&d, "--timeout", "1e3"], "invalid_input", "timeout"),
@@ -392,6 +393,12 @@ fn r1_a_malformed_call_is_refused_before_any_effect() {
             (Some(code), Some(field)),
             "{args:?}"
         );
+        if code == "usage" {
+            assert!(
+                e["detail"].as_str().is_some_and(|s| s.contains("ap check")),
+                "{args:?}: {e}"
+            );
+        }
     }
     // Neither the record nor the PC is touched.
     assert!(!w.p("checks.jsonl").exists());
@@ -416,11 +423,6 @@ fn r1_reason_is_taken_once_and_refused_by_its_form() {
     let line_feed = "one\ntwo";
     for (args, code, field) in [
         (vec![&d, "--reason"], "usage", "args"),
-        (
-            vec![&d, "--reason", "why", "--timeout", "5"],
-            "usage",
-            "args",
-        ),
         (vec![&d, "--reason", ""], "invalid_input", "reason"),
         (vec![&d, "--reason", &long], "invalid_input", "reason"),
         (vec![&d, "--reason", line_feed], "invalid_input", "reason"),
@@ -446,6 +448,12 @@ fn r1_reason_is_taken_once_and_refused_by_its_form() {
             (Some(code), Some(field)),
             "{args:?}"
         );
+        if code == "usage" {
+            assert!(
+                e["detail"].as_str().is_some_and(|s| s.contains("ap check")),
+                "{args:?}: {e}"
+            );
+        }
     }
     // A reason that is not UTF-8.
     let out = w
@@ -1110,6 +1118,48 @@ fn r6_a_file_stamped_in_the_future_reaches_the_pc_without_a_line() {
     assert_eq!(stamp(&w.tree()), sent);
 }
 
+// spec: specs/ap/check.md#R6
+#[test]
+fn r6_the_pc_repository_knows_the_merge_base_with_origin_main() {
+    let w = World::new();
+    let d = w.dir();
+    sh(
+        &w.repo,
+        "git -c user.name=t -c user.email=t@e checkout -qb other \
+         && echo m > main.txt && git add main.txt && git -c user.name=t -c user.email=t@e commit -qm main \
+         && git update-ref refs/remotes/origin/main HEAD \
+         && git checkout -q - \
+         && echo h > head.txt && git add head.txt && git -c user.name=t -c user.email=t@e commit -qm head",
+    );
+    let want = sh(&w.repo, "git merge-base refs/remotes/origin/main HEAD");
+    let out = w.ap(&[
+        &d,
+        "--",
+        "git",
+        "merge-base",
+        "refs/remotes/origin/main",
+        "HEAD",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), want);
+    assert!(w.payload_members().contains(&"base".to_owned()));
+    assert_eq!(
+        sh(&w.tree(), "git merge-base refs/remotes/origin/main HEAD"),
+        want
+    );
+    // Without refs/remotes/origin/main the stale ref on the PC is deleted.
+    sh(&w.repo, "git update-ref -d refs/remotes/origin/main");
+    let args = [&[d.as_str()][..], &WHERE].concat();
+    w.ran_on_pc("without origin/main", &w.ap(&args));
+    assert!(!w.payload_members().contains(&"base".to_owned()));
+    let gone = Command::new("git")
+        .current_dir(w.tree())
+        .args(["rev-parse", "--verify", "-q", "refs/remotes/origin/main"])
+        .output()
+        .unwrap();
+    assert!(!gone.status.success(), "{gone:?}");
+}
+
 // spec: specs/ap/check.md#R7
 #[test]
 fn r7_only_the_payload_and_the_script_reach_the_pc() {
@@ -1176,7 +1226,7 @@ fn r7_only_the_payload_and_the_script_reach_the_pc() {
     let remote = fs::read_to_string(w.p("pc/remote")).unwrap();
     assert!(
         remote.starts_with(
-            "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180 bash -c '# The PC'\\''s side of `ap check`"
+            "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180 AP_MIN_AVAILABLE_MB=2048 bash -c '# The PC'\\''s side of `ap check`"
         ),
         "{remote}"
     );
@@ -1678,6 +1728,116 @@ fn r10_here_deadline_kills_child_in_its_own_process_group() {
     );
 }
 
+fn run_kill_tree_case(name: &str, token: &str, check: &str, py: &str) {
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("pkill")
+                .args(["-KILL", "-f", &self.0])
+                .status();
+        }
+    }
+    let (w, _c) = (World::new(), Cleanup(token.to_owned()));
+    w.no_policy();
+    let (d, started, script) = (
+        w.dir(),
+        w.p(&format!("{name}-s")),
+        w.p(&format!("{name}.py")),
+    );
+    write(&script, py, 0o644);
+    let args = [
+        &d[..],
+        "--timeout",
+        "2",
+        "--here",
+        "--",
+        "python3",
+        script.to_str().unwrap(),
+        token,
+        started.to_str().unwrap(),
+    ];
+    assert_eq!(w.ap(&args).status.code(), Some(124), "{name}");
+    assert!(started.exists(), "{name}: helper did not start");
+    let end = Instant::now() + Duration::from_secs(2);
+    while running(check) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!running(check), "{name}: descendant survived deadline");
+}
+
+// spec: specs/ap/check.md#R10
+#[test]
+fn r10_here_deadline_kills_group_whose_leader_exited() {
+    run_kill_tree_case(
+        "dead-leader",
+        "ap-check-dead-leader-e6",
+        "ap-check-dead-leader-e6-m",
+        "import os,sys,time\nt,m=sys.argv[1:]\nr1,w1=os.pipe();r2,w2=os.pipe();r3,w3=os.pipe()\n\
+         l=os.fork()\nif l==0:\n os.setpgid(0,0);os.close(r1);os.close(w2);os.close(r3);os.close(w3);os.write(w1,b'1');os.close(w1);os.read(r2,1);os._exit(0)\n\
+         os.close(w1);os.close(r2);os.read(r1,1);os.close(r1)\np=os.fork()\n\
+         if p==0:\n os.setpgid(0,l);os.close(w2);os.close(r3);os.write(w3,b'2');os.close(w3);os.execv(sys.executable,[sys.executable,'-c','import time;time.sleep(60)',t+'-m'])\n\
+         os.close(w3);os.read(r3,1);os.close(r3);os.close(w2);os.waitpid(l,0);open(m,'w').close();time.sleep(60)\n",
+    );
+}
+
+// spec: specs/ap/check.md#R10
+#[test]
+fn r10_here_deadline_kills_child_with_non_utf8_comm() {
+    run_kill_tree_case(
+        "nonutf8-comm",
+        "ap-check-nonutf8-comm-e7",
+        "ap-check-nonutf8-comm-e7",
+        "import ctypes,os,sys,time\nt,m=sys.argv[1:]\nr,w=os.pipe()\np=os.fork()\n\
+         if p==0:\n os.close(r);os.setpgid(0,0);ctypes.CDLL(None).prctl(15,b'ap\\xffname\\x00',0,0,0);os.write(w,b'1');os.close(w);time.sleep(60)\n\
+         os.close(w);os.read(r,1);os.close(r);open(m,'w').close();time.sleep(60)\n",
+    );
+}
+
+// spec: specs/ap/check.md#R10
+#[test]
+fn r10_here_deadline_keeps_group_of_living_outside_leader() {
+    struct Guard(std::process::Child, String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let _ = Command::new("pkill").args(["-9", "-f", &self.1]).status();
+        }
+    }
+    let (w, tok) = (World::new(), "ap-check-outside-leader-e8");
+    w.no_policy();
+    let (d, rdy, jnd, scr) = (w.dir(), w.p("out-r"), w.p("out-j"), w.p("out.py"));
+    let py = "import os,sys,time;os.setpgid(0,0);open(sys.argv[1],'w').close();time.sleep(60)";
+    let lead = Command::new("python3")
+        .args(["-c", py, rdy.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (gid, mut guard) = (lead.id().to_string(), Guard(lead, tok.to_owned()));
+    let end = Instant::now() + Duration::from_secs(5);
+    while !rdy.exists() && guard.0.try_wait().unwrap().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(rdy.exists() && guard.0.try_wait().unwrap().is_none());
+    let body = "import os,sys,time\ng,t,m=sys.argv[1:]\np=os.fork()\n\
+        if p==0:\n os.setpgid(0,int(g));os.execv(sys.executable,[sys.executable,'-c',\
+        'import os,sys,time;assert os.getpgrp()==int(sys.argv[1]);open(sys.argv[2],\"w\").close();time.sleep(60)',g,m,t])\n\
+        time.sleep(60)\n";
+    write(&scr, body, 0o644);
+    let head = [&d[..], "--timeout", "2", "--here", "--", "python3"];
+    let tail = [scr.to_str().unwrap(), &gid, tok, jnd.to_str().unwrap()];
+    let out = w.ap(&[&head[..], &tail[..]].concat());
+    assert_eq!(out.status.code(), Some(124));
+    assert!(jnd.exists(), "descendant did not join outside group");
+    let end = Instant::now() + Duration::from_millis(500);
+    while guard.0.try_wait().unwrap().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(guard.0.try_wait().unwrap().is_none(), "outside leader died");
+}
+
 // spec: specs/ap/check.md#R14
 #[test]
 fn r14_bad_interpreter_is_not_started() {
@@ -1807,7 +1967,19 @@ fn r49_the_cache_goes_back_after_the_status_and_changes_neither_status_nor_files
         !String::from_utf8_lossy(&out.stderr).contains("loud"),
         "{out:?}"
     );
-    let given = fs::read_to_string(w.p("pc/uncached")).unwrap();
+    let waited = Instant::now();
+    let given = loop {
+        if let Ok(text) = fs::read_to_string(w.p("pc/uncached"))
+            && !text.is_empty()
+        {
+            break text;
+        }
+        assert!(
+            waited.elapsed() < Duration::from_secs(5),
+            "background cache drop never ran"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
     let key = w.tree().file_name().unwrap().to_str().unwrap().to_owned();
     let paths: Vec<String> = ["targets", "trees", "repos"]
         .iter()
@@ -2312,6 +2484,7 @@ fn r15_each_call_appends_one_record_line() {
         "pc_windows_available_mb",
         "pc_windows_unknown",
         "pc_wsl_available_mb",
+        "policy_file",
         "reason",
         "repository",
         "scope",
@@ -2322,6 +2495,10 @@ fn r15_each_call_appends_one_record_line() {
     for v in &r {
         assert_eq!(keys(v), want);
         assert_eq!(v["dir"], d.as_str());
+        assert_eq!(
+            v["policy_file"],
+            w.p("policy.json").to_string_lossy().as_ref()
+        );
         assert_eq!(v["repository"], "example/repo");
         assert_eq!(v["head"], head.as_str());
         assert!(v["seconds"].as_f64().unwrap() >= 0.0);
@@ -5108,7 +5285,14 @@ fn r10_r11_pc_cmd_timeout_buffer_and_term_trailer_never_reruns_locally() {
         "expected exactly one trailer, got: {err_text:?}"
     );
     assert!(!work.join(format!("tmp/{nonce}.in")).exists());
-    assert!(!work.join(format!("tmp/{nonce}")).exists());
+    let tmp_entries: Vec<_> = fs::read_dir(work.join("tmp"))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        tmp_entries.is_empty(),
+        "work/tmp must be empty after SIGTERM, found: {tmp_entries:?}"
+    );
     // 4. Pre-start SIGTERM (while blocked on per-key flock) emits NO trailer (keeps pc_lost fallback).
     let nonce2 = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     fs::create_dir_all(work.join("locks")).unwrap();
@@ -5705,6 +5889,65 @@ fn stage_shim_refuses_a_whole_suite() {
         .lines()
         .count();
     assert_eq!(after, before + 2);
+
+    // `.` is accepted as the directory when `pwd -P` equals `cwd`, and refused otherwise.
+    for role in ["implementer", "fixer", "verifier"] {
+        let out = Command::new(&shim)
+            .args(["check", ".", "--", "./check", "content"])
+            .current_dir(&w.repo)
+            .env("PATH", &shim_path)
+            .env("ONT_ROLE", role)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "shim dot allowed {role}: {out:?}"
+        );
+        let out = Command::new(&shim)
+            .args(["check", "."])
+            .current_dir(&w.repo)
+            .env("PATH", &shim_path)
+            .env("ONT_ROLE", role)
+            .output()
+            .unwrap();
+        assert_whole_suite_refused(&out, &format!("shim dot default {role}"));
+        let out = Command::new(&shim)
+            .args(["check", ".", "--", "cargo", "test", "--workspace"])
+            .current_dir(&w.repo)
+            .env("PATH", &shim_path)
+            .env("ONT_ROLE", role)
+            .output()
+            .unwrap();
+        assert_whole_suite_refused(&out, &format!("shim dot whole {role}"));
+    }
+    let out = Command::new(&shim)
+        .args(["check", "."])
+        .current_dir(&w.repo)
+        .env("PATH", &shim_path)
+        .env_remove("ONT_ROLE")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "shim dot default unset: {out:?}"
+    );
+    let out = Command::new(&shim)
+        .args(["check", ".", "--", "./check", "content"])
+        .current_dir(&w.root)
+        .env("PATH", &shim_path)
+        .env("ONT_ROLE", "implementer")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "shim dot wrong dir: {out:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stderr)
+            .ok()
+            .and_then(|v| v["error"]["code"].as_str().map(str::to_owned)),
+        Some("not_on_pc".to_owned()),
+        "shim dot wrong dir: {out:?}"
+    );
 }
 
 // spec: specs/ap/check.md#R38
@@ -5733,7 +5976,14 @@ fn root_check_refuses_all_and_test_in_a_stage_view() {
                 err.starts_with("whole_suite_refused:"),
                 "{role} {args:?}: {err}"
             );
-            for needle in ["content", "python", "lint", "engine", "test --shard <name>"] {
+            for needle in [
+                "content",
+                "python",
+                "shell",
+                "lint",
+                "engine",
+                "test --shard <name>",
+            ] {
                 assert!(
                     err.contains(needle),
                     "{role} {args:?} missing {needle:?}: {err}"
@@ -5800,11 +6050,12 @@ fn root_check_refuses_all_and_test_in_a_stage_view() {
             "{role:?} {args:?}: {err}"
         );
     };
-    // All 5 permitted partial modes pass R41 in every stage role and reach the first step.
+    // All 6 permitted partial modes pass R41 in every stage role and reach the first step.
     for role in ["implementer", "fixer", "verifier"] {
         for args in [
             &["content"][..],
             &["python"][..],
+            &["shell"][..],
             &["lint"][..],
             &["engine"][..],
             &["test", "--shard", "check"][..],
@@ -5986,15 +6237,17 @@ fn check_traceparent_validation_and_pc_env_prefix() {
     };
     assert_eq!(
         ap::check::format_pc_env_prefix(&pc, Some(valid)),
-        format!("TRACEPARENT={valid} AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180")
+        format!(
+            "TRACEPARENT={valid} AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180 AP_MIN_AVAILABLE_MB=2048"
+        )
     );
     assert_eq!(
         ap::check::format_pc_env_prefix(&pc, Some("00-bad; id")),
-        "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180"
+        "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180 AP_MIN_AVAILABLE_MB=2048"
     );
     assert_eq!(
         ap::check::format_pc_env_prefix(&pc, None),
-        "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180"
+        "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180 AP_MIN_AVAILABLE_MB=2048"
     );
 }
 
@@ -6785,6 +7038,7 @@ exit 2
     assert_eq!(r["reason"], "pc_memory_low");
     assert_eq!(r["pc_windows_available_mb"], Value::Null);
     assert_eq!(r["pc_windows_unknown"], Value::Null);
+    assert_eq!(r["pc_probe"]["windows_available_mb"], 500);
 
     // PC answers with null Windows reading and low Linux memory -> cloud takes it, keeping pc_windows_unknown.
     meminfo(&w, 1_048_576);
@@ -6796,6 +7050,8 @@ exit 2
     assert_eq!(r["reason"], "pc_memory_low");
     assert_eq!(r["pc_windows_available_mb"], Value::Null);
     assert_eq!(r["pc_windows_unknown"], "null");
+    assert_eq!(r["pc_probe"]["windows_unknown"], "null");
+    assert_eq!(r["pc_probe"]["wsl_available_mb"], 1024);
     assert!(
         lines(&out.stderr).iter().any(|l| {
             l == "check: the free memory of Windows is unknown (null); its floor was not applied"
@@ -6974,5 +7230,70 @@ fn r52_cloud_only_flags_and_env_refusals() {
     assert!(
         !w.p("cloud/gcloud-calls").exists(),
         "no gcloud call on refusals"
+    );
+}
+
+// spec: specs/ap/check.md#R1
+#[test]
+fn r1_dot_dir_and_timeout_after_reason_run() {
+    let w = World::new();
+    let d = w.dir();
+    w.no_policy();
+    let out = w
+        .command(&[".", "--here", "--timeout", "5", "--", "true"])
+        .current_dir(&w.repo)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let out = w.ap(&[&d, "--reason", "why", "--timeout", "5", "--", "true"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+}
+
+// spec: specs/ap/check.md#R49
+#[test]
+fn r49_pc_returns_before_background_cache_drop_finishes() {
+    let w = World::new();
+    let d = w.dir();
+    write(
+        &w.p("pc/bin/python3"),
+        "#!/bin/sh\ncase $* in *posix_fadvise*) sleep 5; exit 0 ;; esac\nexec /usr/bin/python3 \"$@\"\n",
+        0o755,
+    );
+    let started = Instant::now();
+    let out = w.ap(&[&d, "--", "sh", "-c", "echo fast; exit 0"]);
+    let elapsed = started.elapsed();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(lines(&out.stdout), ["fast"]);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "pc.sh waited for cache drop: {elapsed:?}"
+    );
+}
+
+// spec: specs/ap/check.md#R9
+#[test]
+fn r9_pc_slot_memory_check_ends_queue_timeout() {
+    let w = World::new();
+    let d = w.dir();
+    w.policy(&format!(
+        r#"{{"hosts": {{"pc": {{"ssh": "tester@fake-pc", "work": "{}", "busy_load": 0.75, "max_slots": 2, "min_available_mb": 2048, "slot_wait_seconds": 1}}}}}}"#,
+        w.s("pc/work")
+    ));
+    // Probe sees 16,384 MB (passes placement), while pc.sh sees 1,024 MB (< 2,048 MB).
+    write(
+        &w.p("pc/meminfo-run"),
+        "MemTotal:       32000000 kB\nMemFree:          100000 kB\nMemAvailable:   1048576 kB\n",
+        0o644,
+    );
+    let out = w.ap(&[&d, "--timeout", "30", "--", "true"]);
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    let rec = w.records().pop().unwrap();
+    assert_eq!(
+        (&rec["host"], &rec["reason"]),
+        (
+            &serde_json::json!("not_run"),
+            &serde_json::json!("pc_queue_timeout")
+        ),
+        "{rec}"
     );
 }

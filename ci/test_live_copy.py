@@ -121,19 +121,20 @@ class LiveCopyTest(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="live-copy-test.")); self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.work, self.repos, self.state, self.archive_state, self.remote, self.bin_dir = (self.tmp / d for d in ("work", "repos", "state", "archive-state", "remote", "bin"))
-        for d in (self.work, self.repos, self.state, self.archive_state, self.remote, self.bin_dir): d.mkdir()
+        self.work, self.archive, self.repos, self.state, self.archive_state, self.host_root, self.remote, self.bin_dir = (self.tmp / d for d in ("work", "archive", "repos", "state", "archive-state", "host-root", "remote", "bin"))
+        for d in (self.work, self.archive, self.repos, self.state, self.archive_state, self.host_root, self.remote, self.bin_dir): d.mkdir()
         (self.bin_dir / "rclone").write_text(FAKE_RCLONE, encoding="utf-8"); (self.bin_dir / "rclone").chmod(0o755)
         self.cfg = self.tmp / "backup.json"; self.cfg.write_text(json.dumps({"remote": "gdrive-lifecycle:vps-store-backup-enc", "recipient": str(self.recipient)}), encoding="utf-8")
         self.default_db = make_student_db(self.tmp / "default-academy_memory.sqlite", name="가상기본학생", slug="synth-default-00", sid="99990001")
 
-    def run_copy(self, extra=None, args=(), cwd=None, state=None, archive_state=None, academy_db=None, roster_dir=None):
+    def run_copy(self, extra=None, args=(), cwd=None, state=None, archive_state=None, host_root=None, academy_db=None, roster_dir=None):
         env = {**os.environ, "PATH": f"{self.bin_dir}:{os.environ['PATH']}", "FAKE_REMOTE_ROOT": str(self.remote), "AP_BACKUP_CONFIG": str(self.cfg), **(extra or {})}
         adb = str(self.default_db) if academy_db is None else str(academy_db)
         st = str(self.state) if state is None else str(state)
         ast = str(self.archive_state) if archive_state is None else str(archive_state)
+        hroot = str(self.host_root) if host_root is None else str(host_root)
         rdir = str(self.tmp / "absent-roster") if roster_dir is None else str(roster_dir)
-        return subprocess.run(["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", st, "--archive-state", ast, "--academy-db", adb, "--roster-dir", rdir, *args], capture_output=True, text=True, env=env, cwd=cwd)
+        return subprocess.run(["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--archive", str(self.archive), "--repos", str(self.repos), "--state", st, "--archive-state", ast, "--host-root", hroot, "--academy-db", adb, "--roster-dir", rdir, *args], capture_output=True, text=True, env=env, cwd=cwd)
 
     def restore(self, enc: Path) -> Path:
         self.assertFalse(enc.read_bytes().startswith(b"\x1f\x8b"))
@@ -186,6 +187,7 @@ class LiveCopyTest(unittest.TestCase):
         outside = self.tmp / "outside.txt"; outside.write_text("no\n", encoding="utf-8"); self.write_work("ws-task-a/keep.txt", "keep\n")
         cases = {
             "wt": ("ws-task-a/wt/a.rs",),
+            "real": ("ws-task-a/real/rows.json", "ws-task-a/try/x/Real/deep/rows.json"),
             "target": ("ws-task-a/target/b",),
             "node_modules": ("ws-task-a/node_modules/c.js",),
             "edu": ("edu-lessons/s.md", "edu-bak.tgz", "ws-edu-decision-evidence/exam.pdf", "ws-edu-host-ontology/plan.md"),
@@ -226,12 +228,15 @@ class LiveCopyTest(unittest.TestCase):
         self.write_work("ws-task-a/note-by-history.md", "legacy note for 가상학생을\n")
         self.write_work("ws-task-a/note-by-scratch.md", "homework note for 가상학생병\n")
         self.write_work("ws-task-a/note-by-id.txt", "record id 9001234 pending\n")
+        old = self.archive / "edu-finished" / "roster.json"; old.parent.mkdir()
+        old.write_text(json.dumps({"studentName": "가상학생정"}), encoding="utf-8")
+        self.write_work("ws-task-a/note-by-finished.md", "a name that only a finished work knows: 가상학생정\n")
         self.write_work("ws-task-a/note-by-escaped.json", json.dumps({"note": "draft for 가상학생갑"}) + "\n")
         self.write_work("ws-task-a/가상학생갑-memo.md", "plain body\n")
         self.write_work("ws-task-a/note-by-boundary.txt", ("a" * 65532) + "가상학생갑\n")
         res = self.run_copy(academy_db=db)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("skipped=8", res.stdout)
+        self.assertIn("skipped=9", res.stdout)
         for leak in ("가상학생갑", "가상학생을", "가상학생병", "synth-alpha-01", "synth-beta-02", "9001234", "note-by-name"):
             self.assertNotIn(leak, res.stdout + res.stderr)
         out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
@@ -389,6 +394,20 @@ class LiveCopyTest(unittest.TestCase):
             "lifecycle-platform-notes/academy-sub/g.md", "lifecycle-platform-notes/phone-sub/h.md",
             "lifecycle-platform-notes/lessons/i.md", "lifecycle-edu-bad/j.md",
             "studio-music-art/wt/k.rs", "studio-music-art/api.key",
+        )
+        for rel in (*keep, *drop): self.write_work(rel, f"body:{rel}\n")
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        restored = {str(p.relative_to(out / "work")) for p in (out / "work").rglob("*") if p.is_file()}
+        self.assertEqual(restored, set(keep))
+
+    def test_lc_and_learn_prefixes_keep_domain_exclusions(self) -> None:
+        keep = ("lc-cost-zero/plan.md", "learn-linux/notes.md")
+        drop = (
+            "lc-edu-bad/a.md", "learn-student-notes/b.md", "lc-academy-x/c.md",
+            "learn-phone-x/d.md", "lc-cost-zero/edu-sub/e.md", "learn-linux/private/f.md",
+            "lc-cost-zero/wt/g.rs", "learn-linux/api.key",
         )
         for rel in (*keep, *drop): self.write_work(rel, f"body:{rel}\n")
         res = self.run_copy()
@@ -880,7 +899,7 @@ class LiveCopyTest(unittest.TestCase):
             (task / f"f{i:04d}.txt").write_text(f"{i}\n{payload}", encoding="utf-8")
         env = {**os.environ, "PATH": f"{self.bin_dir}:{os.environ['PATH']}", "FAKE_REMOTE_ROOT": str(self.remote), "AP_BACKUP_CONFIG": str(self.cfg)}
         proc = subprocess.Popen(
-            ["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", str(self.state), "--archive-state", str(self.archive_state), "--academy-db", str(self.default_db)],
+            ["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--archive", str(self.archive), "--repos", str(self.repos), "--state", str(self.state), "--archive-state", str(self.archive_state), "--academy-db", str(self.default_db)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
         )
         deadline = time.monotonic() + 10.0
@@ -901,7 +920,7 @@ class LiveCopyTest(unittest.TestCase):
         fake_git.chmod(0o755)
         (self.repos / "lifecycle-platform" / ".git").mkdir(parents=True)
         proc2 = subprocess.Popen(
-            ["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", str(self.state), "--archive-state", str(self.archive_state), "--academy-db", str(self.default_db)],
+            ["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--archive", str(self.archive), "--repos", str(self.repos), "--state", str(self.state), "--archive-state", str(self.archive_state), "--academy-db", str(self.default_db)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
         )
         deadline = time.monotonic() + 10.0
@@ -1431,5 +1450,234 @@ finally:
         rst = subprocess.run(["python3", "-I", "-B", str(REPO / "scripts" / "ap-archive"), "restore", aid, "--into", str(into), "--key-file", str(key)], capture_output=True, text=True, env=renv)
         self.assertEqual(rst.returncode, 0, rst.stderr)
         self.assertEqual((into / str(sfile).lstrip("/")).read_bytes(), b'{"s":"roundtrip"}\n')
+
+    def _write_host(self, root: Path, rel: str, body: str | bytes) -> Path:
+        p = root / rel; p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(body) if isinstance(body, bytes) else p.write_text(body, encoding="utf-8")
+        return p
+
+    def test_host_state_copies_listed_files_dropins_and_rclone_allowlist(self) -> None:
+        self.write_work("ws-task-a/keep.txt", "keep\n"); hr = self.tmp / "inv-host"
+        files = {
+            "etc/agent-platform/backup.json": '{"remote":"example:enc"}\n', "etc/agent-platform/backup-academy.json": '{"store":"acad"}\n',
+            "etc/agent-platform/backup-recipient.asc": self.recipient.read_text(encoding="utf-8"),
+            "etc/agent-platform/deliver.json": '{"repository":"org/repo"}\n', "etc/agent-platform/cloud-cost.json": '{"krw_per_usd":1400}\n',
+            "etc/agent-platform/credit-feed.json": '{"pools":{"p1":{"credit_id":"SYNTH-0001"}}}\n', "etc/agent-platform/observatory-allow.json": '{"logins":["u"]}\n',
+            "etc/agent-platform/protected-worktrees.json": '{"paths":["/tmp/wt"]}\n', "etc/host-firewall.d/tailnet.nft": "define ont_allow_v4 = { 100.64.0.2 }\n",
+            "var/lib/ontology-platform/ont/v2/backend.json": '{"backend":"postgresql"}\n', "var/lib/ontology-platform/academy/backend.json": '{"backend":"sqlite"}\n',
+            "var/lib/agent-platform/archive/held-paths.json": '{"held":[]}\n', "etc/systemd/system/ap-watch.service.d/path.conf": "[Service]\nEnvironment=PATH=/usr/bin\n",
+            "etc/systemd/system/ont-serve.service.d/mem.conf": "[Service]\nMemoryMax=512M\n", "etc/gitconfig": "[core]\n\tautocrlf = false\n",
+        }
+        for rel, body in files.items(): self._write_host(hr, rel, body)
+        for rel, body in (("etc/agent-platform/credentials/fake.key", "INVENTED_CRED\n"), ("etc/agent-platform/edu-ops-pdf.env", "PDF_SECRET=INVENTED_ENV\n"), ("etc/agent-platform/edu-ops-print.env", "PRINT_SECRET=INVENTED_ENV\n"), ("etc/agent-platform/new-setting.json", '{"x":1}\n'), ("etc/host-firewall.d/extra.secret", "INVENTED_FW\n"), ("etc/systemd/system/ssh.service.d/local.conf", "[Service]\n"), ("etc/systemd/system/ap-watch.service.d/ignore.txt", "no\n"), ("etc/systemd/system/ap-watch.service.d/cred.secret", "INVENTED_SD\n")):
+            self._write_host(hr, rel, body)
+        fake_gh, fake_tok = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8", "ya29.INVENTED_ACCESS_TOKEN_1234567890"
+        self._write_host(hr, "root/.config/rclone/rclone.conf", f"[synth-remote]\ntype = drive\nclient_secret = INVENTED_CS\ntoken = {fake_tok}\nextra = {fake_gh}\nroot_folder_id = 1aBcDeFgHiJkLmNoPqRsTuVwXyZ012345\n\n[other-remote]\ntype = local\nroot_folder_id =\nsecret_pass = INVENTED_PASS\n\n[bad name]\ntype = drive\n")
+        res = self.run_copy(host_root=hr); self.assertEqual(res.returncode, 0, res.stderr)
+        enc = next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()); plain = self.tmp / "host-state.tar.gz"
+        subprocess.run(["gpg", "--homedir", str(self.gnupg), "--batch", "--no-tty", "--quiet", "--pinentry-mode", "loopback", "--passphrase", "", "--decrypt", "--output", str(plain), "--", str(enc)], check=True, capture_output=True)
+        with tarfile.open(plain, "r:gz") as tf:
+            members = {ti.name: ti for ti in tf.getmembers()}; hs = {n for n in members if n.startswith("host-state/")}
+            expected = {f"host-state/{rel}" for rel in files} | {"host-state/rclone.txt", "host-state/ABSENT.txt"}
+            self.assertEqual(hs, expected)
+            for name in expected: self.assertEqual((members[name].type, members[name].mode), (tarfile.REGTYPE, 0o600), name)
+            for rel, body in files.items(): self.assertEqual(tf.extractfile(f"host-state/{rel}").read().decode("utf-8"), body, rel)
+            self.assertEqual(tf.extractfile("host-state/rclone.txt").read().decode("utf-8"), "[other-remote]\ntype = local\n[synth-remote]\ntype = drive\nroot_folder_id = 1aBcDeFgHiJkLmNoPqRsTuVwXyZ012345\n")
+            self.assertEqual(tf.extractfile("host-state/ABSENT.txt").read().decode("utf-8").splitlines(), [
+                "host-state/etc/agent-platform/edu-ops-pdf.env not_listed",
+                "host-state/etc/agent-platform/edu-ops-print.env not_listed",
+                "host-state/etc/agent-platform/new-setting.json not_listed",
+                "host-state/etc/host-firewall.d/extra.secret holds_a_credential",
+                "host-state/etc/systemd/system/ap-watch.service.d/cred.secret holds_a_credential",
+                '"host-state/rclone.txt/bad name" bad_name',
+            ])
+            rtxt = tf.extractfile("RESTORE.txt").read().decode("utf-8"); self.assertIn("host-state/", rtxt); self.assertIn("host-state/ABSENT.txt", rtxt)
+            self.assertIn("ont/v2/backend.json (mode 0600; after the stores are restored)", rtxt); self.assertIn("academy/backend.json (mode 0600; after the stores are restored)", rtxt)
+            self.assertIn("student_term", rtxt); self.assertNotIn("edu-ops-", rtxt)
+            all_bytes = b"".join(tf.extractfile(n).read() for n in hs)
+        for leak in (fake_gh, fake_tok, "INVENTED_CRED", "INVENTED_ENV", "INVENTED_FW", "INVENTED_SD", "INVENTED_CS", "INVENTED_PASS"):
+            self.assertNotIn(leak.encode("utf-8"), all_bytes); self.assertNotIn(leak, res.stdout + res.stderr)
+
+    def test_host_state_absent_reasons_links_and_mid_failure(self) -> None:
+        self.write_work("ws-task-a/keep.txt", "keep\n")
+        hr, outside = self.tmp / "hs-edge", self.tmp / "hs-outside"; outside.mkdir()
+        outside_file = outside / "target.txt"; outside_file.write_text("NO_FOLLOW\n", encoding="utf-8")
+        (hr / "etc" / "agent-platform" / "backup.json").mkdir(parents=True)
+        os.mkfifo(hr / "etc" / "agent-platform" / "deliver.json")
+        self._write_host(hr, "etc/agent-platform/cloud-cost.json", b"a" * (64 * 1024 + 1))
+        (hr / "etc" / "agent-platform" / "credit-feed.json").symlink_to(outside_file)
+        (hr / "etc" / "host-firewall.d").symlink_to(outside)
+        sd = hr / "etc" / "systemd" / "system"; sd.mkdir(parents=True); (sd / "ap-linked.service.d").symlink_to(outside)
+        self._write_host(hr, "etc/gitconfig", "[core]\n\tfilemode = true\n")
+        self._write_host(hr, "etc/agent-platform/observatory-allow.json", "ok\n")
+        self._write_host(hr, "etc/agent-platform/protected-worktrees.json", '{"paths":[]}\n')
+        res = self.run_copy(host_root=hr); self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(parse_summary(res.stdout), (4, 0, 0, 0, 0, 0))
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        self.assertEqual((out / "work" / "ws-task-a" / "keep.txt").read_text(encoding="utf-8"), "keep\n")
+        absent = dict(line.split(" ", 1) for line in (out / "host-state" / "ABSENT.txt").read_text(encoding="utf-8").splitlines())
+        for path, reason in (
+            ("etc/agent-platform/backup.json", "not_regular"), ("etc/agent-platform/deliver.json", "not_regular"),
+            ("etc/agent-platform/cloud-cost.json", "too_large"), ("etc/agent-platform/credit-feed.json", "symlink"),
+            ("etc/agent-platform/backup-academy.json", "absent"), ("etc/host-firewall.d", "symlink"),
+            ("etc/systemd/system/ap-linked.service.d", "symlink"), ("rclone.txt", "absent"),
+        ): self.assertEqual(absent[f"host-state/{path}"], reason, path)
+        self.assertEqual((out / "host-state" / "etc" / "gitconfig").read_text(encoding="utf-8"), "[core]\n\tfilemode = true\n")
+        hr2 = self.tmp / "hs-link-parent"; (hr2 / "etc").mkdir(parents=True)
+        (hr2 / "etc" / "agent-platform").symlink_to(outside); (outside / "backup.json").write_text('{"ok":1}\n', encoding="utf-8")
+        mod = load_script(); items2, absent2 = mod._collect_host_state(hr2)
+        self.assertEqual(items2, []); self.assertIn("host-state/etc/agent-platform/backup.json symlink", absent2)
+        self.assertIn("host-state/etc/systemd/system absent", absent2)
+        # Empty, comment-only, and UTF-8 BOM rclone.conf handling; invalid UTF-8 tested end-to-end as unreadable.
+        self.assertEqual(mod._extract_rclone_allowlist(b""), (None, "absent"))
+        self.assertEqual(mod._extract_rclone_allowlist(b"# comment only\n\n"), (None, "absent"))
+        self.assertEqual(mod._extract_rclone_allowlist(b"\xef\xbb\xbf[bom]\ntype = drive\n"), (b"[bom]\ntype = drive\n", None))
+        hr_empty_rc = self.tmp / "hs-empty-rc"; self._write_host(hr_empty_rc, "root/.config/rclone/rclone.conf", "# only comments\n")
+        self._write_host(hr_empty_rc, "etc/gitconfig", "[core]\n")
+        res_empty = self.run_copy(host_root=hr_empty_rc); self.assertEqual(res_empty.returncode, 0, res_empty.stderr)
+        enc_empty = res_empty.stdout.splitlines()[-1].split()[2]
+        (self.tmp / "restored.tar.gz").unlink(missing_ok=True)
+        out_empty = self.restore(self.remote / "gdrive-lifecycle" / "vps-live-copy-enc" / enc_empty)
+        self.assertFalse((out_empty / "host-state" / "rclone.txt").exists())
+        abs_empty = dict(line.split(" ", 1) for line in (out_empty / "host-state" / "ABSENT.txt").read_text(encoding="utf-8").splitlines())
+        self.assertEqual(abs_empty.get("host-state/rclone.txt"), "absent")
+        self.assertEqual(abs_empty.get("host-state/etc/systemd/system"), "absent")
+        hr_bad_rc = self.tmp / "hs-bad-rc"; self._write_host(hr_bad_rc, "root/.config/rclone/rclone.conf", b"\xff\xfe")
+        res_bad = self.run_copy(host_root=hr_bad_rc); self.assertEqual(res_bad.returncode, 0, res_bad.stderr)
+        enc_bad = res_bad.stdout.splitlines()[-1].split()[2]
+        (self.tmp / "restored.tar.gz").unlink(missing_ok=True)
+        out_bad = self.restore(self.remote / "gdrive-lifecycle" / "vps-live-copy-enc" / enc_bad)
+        abs_bad = dict(line.split(" ", 1) for line in (out_bad / "host-state" / "ABSENT.txt").read_text(encoding="utf-8").splitlines())
+        self.assertEqual(abs_bad.get("host-state/rclone.txt"), "unreadable")
+        real_open = os.open
+        def fail_mid(path, flags, *a, **kw):
+            name = os.fsdecode(path)
+            if name == "gitconfig": raise RuntimeError("mid-failure")
+            if name == "observatory-allow.json": raise PermissionError(errno.EACCES, "denied")
+            return real_open(path, flags, *a, **kw)
+        with mock.patch("os.open", side_effect=fail_mid): items3, absent3 = mod._collect_host_state(hr)
+        self.assertIn("host-state/etc/agent-platform/protected-worktrees.json", dict(items3))
+        self.assertIn("host-state/etc/gitconfig unreadable", absent3)
+        self.assertIn("host-state/etc/agent-platform/observatory-allow.json unreadable", absent3)
+        # Non-OSError during directory listing must not drop already-collected files.
+        hr_dir = self.tmp / "hs-dir-err"
+        self._write_host(hr_dir, "etc/gitconfig", "[core]\n")
+        self._write_host(hr_dir, "etc/host-firewall.d/a.nft", "table inet t {}\n")
+        self._write_host(hr_dir, "etc/systemd/system/ap-bad.service.d/x.conf", "[Service]\n")
+        self._write_host(hr_dir, "etc/systemd/system/ap-good.service.d/y.conf", "[Service]\n")
+        self._write_host(hr_dir, "root/.config/rclone/rclone.conf", "[ok]\ntype = local\n")
+        real_read_below = mod._read_below
+        for fail_parts in (("etc", "host-firewall.d"), ("etc", "systemd", "system"), ("etc", "systemd", "system", "ap-bad.service.d")):
+            def fail_list(root, parts, *, is_dir=False, _target=fail_parts):
+                if is_dir and parts == _target: raise RuntimeError("list-boom")
+                return real_read_below(root, parts, is_dir=is_dir)
+            with mock.patch.object(mod, "_read_below", side_effect=fail_list):
+                items_d, absent_d = mod._collect_host_state(hr_dir)
+            self.assertIn("host-state/etc/gitconfig", dict(items_d), fail_parts)
+            self.assertIn("host-state/rclone.txt", dict(items_d), fail_parts)
+            self.assertIn(f"host-state/{'/'.join(fail_parts)} unreadable", absent_d)
+            if fail_parts == ("etc", "systemd", "system", "ap-bad.service.d"):
+                self.assertIn("host-state/etc/systemd/system/ap-good.service.d/y.conf", dict(items_d))
+        # Failure in add_bytes inside add_host_state must not abort build_archive.
+        real_add_bytes = mod.add_bytes
+        def fail_host_add_bytes(tar, arcname, data, mode=0o600):
+            if arcname == "host-state/etc/gitconfig": raise tarfile.TarError("add-boom")
+            return real_add_bytes(tar, arcname, data, mode=mode)
+        tar_add_err = self.tmp / "hs-add-err.tar.gz"
+        with mock.patch.object(mod, "add_bytes", side_effect=fail_host_add_bytes):
+            _, a_files, _, _, _, _, a_unread = mod.build_archive(self.work, self.repos, tar_add_err, self.tmp, host_root=hr_dir)
+        self.assertEqual(a_unread, 0)
+        self.assertGreaterEqual(a_files, 2)
+        with tarfile.open(tar_add_err, "r:gz") as tf:
+            names = set(tf.getnames())
+            self.assertIn("work/ws-task-a/keep.txt", names)
+            self.assertIn("host-state/rclone.txt", names)
+            self.assertNotIn("host-state/etc/gitconfig", names)
+            self.assertIn("host-state/etc/gitconfig unreadable", tf.extractfile("host-state/ABSENT.txt").read().decode("utf-8").splitlines())
+        # OSError from the archive stream in add_host_state must propagate, not be swallowed.
+        def oserr_add_bytes(tar, arcname, data, mode=0o600):
+            if arcname == "host-state/etc/gitconfig": raise OSError(errno.ENOSPC, "disk full")
+            return real_add_bytes(tar, arcname, data, mode=mode)
+        with mock.patch.object(mod, "add_bytes", side_effect=oserr_add_bytes):
+            with self.assertRaises(OSError):
+                mod.build_archive(self.work, self.repos, self.tmp / "hs-oserr.tar.gz", self.tmp, host_root=hr_dir)
+
+    def test_host_state_filters_student_terms_without_leaking(self) -> None:
+        db = make_student_db(self.tmp / "hs-academy.sqlite")
+        self.write_work("ws-task-a/keep.txt", "keep\n")
+        hr = self.tmp / "hs-terms"
+        self._write_host(hr, "etc/agent-platform/가상학생갑.json", "{}\n")
+        self._write_host(hr, "etc/agent-platform/observatory-allow.json", '{"note":"SYNTH_ALPHA_01"}\n')
+        self._write_host(hr, "etc/gitconfig", "[core]\n\tuser = 9001234\n")
+        self._write_host(hr, "etc/host-firewall.d/가상학생갑.nft", "table inet t {}\n")
+        self._write_host(hr, "etc/systemd/system/ap-synth-alpha-01.service.d/a.conf", "[Service]\n")
+        self._write_host(hr, "etc/systemd/system/ont-ok.service.d/9001234.conf", "[Service]\n")
+        self._write_host(hr, "etc/systemd/system/ont-ok.service.d/clean.conf", "[Service]\nEnvironment=OK=1\n")
+        self._write_host(hr, "root/.config/rclone/rclone.conf", "[synth-alpha-01]\ntype = local\n")
+        res = self.run_copy(academy_db=db, host_root=hr)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        hs = {str(p.relative_to(out)) for p in (out / "host-state").rglob("*") if p.is_file()}
+        self.assertIn("host-state/etc/systemd/system/ont-ok.service.d/clean.conf", hs)
+        for blocked in (
+            "host-state/etc/agent-platform/가상학생갑.json",
+            "host-state/etc/agent-platform/observatory-allow.json",
+            "host-state/etc/gitconfig",
+            "host-state/etc/host-firewall.d/가상학생갑.nft",
+            "host-state/etc/systemd/system/ap-synth-alpha-01.service.d/a.conf",
+            "host-state/etc/systemd/system/ont-ok.service.d/9001234.conf",
+            "host-state/rclone.txt",
+        ): self.assertNotIn(blocked, hs, blocked)
+        absent_text = (out / "host-state" / "ABSENT.txt").read_text(encoding="utf-8")
+        absent_lines = absent_text.splitlines()
+        for fixed in ("etc/agent-platform/observatory-allow.json", "etc/gitconfig", "rclone.txt"):
+            self.assertIn(f"host-state/{fixed} student_term", absent_lines)
+        self.assertIn('"host-state/etc/agent-platform/(name-left-out)" not_listed', absent_lines)
+        self.assertIn('"host-state/etc/host-firewall.d/(name-left-out)" student_term', absent_lines)
+        self.assertIn('"host-state/etc/systemd/system/(name-left-out)" student_term', absent_lines)
+        self.assertIn('"host-state/etc/systemd/system/ont-ok.service.d/(name-left-out)" student_term', absent_lines)
+        all_bytes = b"".join(p.read_bytes() for p in (out / "host-state").rglob("*") if p.is_file())
+        for leak in ("가상학생갑", "synth-alpha-01", "SYNTH_ALPHA_01", "9001234"):
+            self.assertNotIn(leak.encode("utf-8"), all_bytes)
+            self.assertNotIn(leak, absent_text + res.stdout + res.stderr)
+
+    def test_host_state_rejects_planted_tokens_and_bad_rclone_without_leaking(self) -> None:
+        self.write_work("ws-task-a/keep.txt", "keep\n"); hr = self.tmp / "hs-cred"
+        tokens = (
+            ("etc/agent-platform/backup.json", "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"),
+            ("etc/agent-platform/deliver.json", "sk-ant-api03-INVENTED123456"), ("etc/agent-platform/cloud-cost.json", "AIza" + "A" * 35),
+            ("etc/agent-platform/credit-feed.json", "AKIA" + "0123456789ABCDEF"), ("etc/agent-platform/observatory-allow.json", "xoxb-1234567890-abcdef"),
+            ("etc/agent-platform/protected-worktrees.json", "tskey-auth-" + "a1b2c3d4e5f6g7h8"), ("etc/agent-platform/backup-recipient.asc", "-----BEGIN PGP PRIVATE KEY BLOCK-----\nAAAA\n"),
+            ("etc/agent-platform/backup-academy.json", "GOCSPX-" + "A1b2C3d4E5f6G7h8I9j0K1l2"),
+            ("etc/host-firewall.d/xapp.nft", "xapp-1-INVENTED-1234567890"),
+            ("etc/host-firewall.d/sklive.nft", "sk_live_" + "0123456789abcdefABCDEF"),
+            ("etc/gitconfig", "glpat-" + "a1B2c3D4e5F6g7H8i9J0k1"),
+            ("etc/host-firewall.d/ya29.nft", "ya29." + "a1B2c3D4e5F6g7H8i9J0k1"),
+            ("etc/host-firewall.d/rtok.nft", "1//" + "a1B2c3D4e5F6g7H8i9J0k1"),
+            ("etc/host-firewall.d/ghpat.nft", "github_pat_" + "a1B2c3D4e5F6g7H8i9J0k1L2"),
+            ("etc/host-firewall.d/asia.nft", "ASIA" + "0123456789ABCDEF"),
+            ("etc/host-firewall.d/skgen.nft", "sk-" + "a1B2c3D4e5F6g7H8i9J0k1"),
+        )
+        for rel, tok in tokens: self._write_host(hr, rel, tok)
+        self._write_host(hr, "var/lib/agent-platform/archive/held-paths.json", '{"held":[]}\n')
+        self._write_host(hr, "etc/host-firewall.d/ok.nft", "note = disk-" + "a" * 24 + "\n")
+        self._write_host(hr, "etc/host-firewall.d/bad.secret", "x\n")
+        self._write_host(hr, "etc/host-firewall.d/secret.nft", "table inet t {}\n")
+        self._write_host(hr, "root/.config/rclone/rclone.conf", f"[bad]\ntype = drive\nroot_folder_id = {tokens[0][1]}\n")
+        res = self.run_copy(host_root=hr); self.assertEqual(res.returncode, 0, res.stderr)
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        self.assertEqual((out / "work" / "ws-task-a" / "keep.txt").read_text(encoding="utf-8"), "keep\n")
+        self.assertTrue((out / "host-state" / "var" / "lib" / "agent-platform" / "archive" / "held-paths.json").is_file())
+        self.assertTrue((out / "host-state" / "etc" / "host-firewall.d" / "ok.nft").is_file())
+        absent_text = (out / "host-state" / "ABSENT.txt").read_text(encoding="utf-8")
+        absent = dict(line.split(" ", 1) for line in absent_text.splitlines())
+        for rel, tok in (*tokens, ("etc/host-firewall.d/bad.secret", ""), ("etc/host-firewall.d/secret.nft", ""), ("rclone.txt", "")):
+            self.assertEqual(absent.get(f"host-state/{rel}"), "holds_a_credential", rel)
+            self.assertFalse((out / "host-state" / rel).exists(), rel)
+            if tok: self.assertNotIn(tok.strip(), absent_text); self.assertNotIn(tok.strip(), res.stdout + res.stderr)
+        mod = load_script()
+        for bad in (b"[r]\ntype = drive\nroot_folder_id = %(secret)s\n", b"[DEFAULT]\ntype = drive\n", b"[r]\ntype = drive\n  cont\n"):
+            self.assertEqual(mod._extract_rclone_allowlist(bad), (None, "holds_a_credential"))
+        self.assertEqual(mod._extract_rclone_allowlist(b"[r]\ntype = drive\nnote = 100%raw\n"), (b"[r]\ntype = drive\n", None))
 
 if __name__ == "__main__": unittest.main()

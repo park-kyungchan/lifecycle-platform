@@ -147,7 +147,7 @@ started() { for _ in $(seq 50); do [ -s "$t/bin/sleeper.pid" ] && return 0; slee
 fails=0; ok() { echo "ok   $1"; }; bad() { echo "FAIL $1"; fails=$((fails+1)); }
 apr() { env -i PATH="$t/bin:$PATH" HOME="${HOME:-/root}" LANG=C.UTF-8 HERDR_ENV=1 HERDR_PANE_ID=w0:p0 \
   CLAUDE_CODE_ENTRYPOINT=cli CLAUDE_CONFIG_DIR=/root/.claude AP_POLICY_FILE="$t/policy.json" \
-  AP_EGRESS_LOG="$t/egress.jsonl" "$ap" run; }
+  AP_EGRESS_LOG="$t/egress.jsonl" AP_CALLS_LOG="" "$ap" run; }
 
 # 1. An answer with a forked sleeper left behind: the run ends at the answer, in agents.slice, and
 #    nothing of it remains.
@@ -396,10 +396,10 @@ said="route $rc1 $r; other $rc2 $code; bare $rc0 $n; check $rc3 $c"
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"%s","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$said" "$sid"
 DOOR
   chmod 0755 "$t/bin/claude" "$t/bin/ont" "$t/bin/tailscale"
-  printf '{"role":"implementer","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","write":["%s"],"read_only":["%s","%s","%s"]},"env":{"AP_POLICY_FILE":"%s"}}' \
+  printf '{"role":"implementer","host":"vps","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","write":["%s"],"read_only":["%s","%s","%s"]},"env":{"AP_POLICY_FILE":"%s"}}' \
     "$t/acct" "$t/dcwd" "$t/prompt.md" "$t/door.md" "$t/scratch3" "$t/dcwd" "$t/bin" "$t/policy-door.json" "$ap" "$t/policy-door.json" \
     | env -i PATH="$t/bin:$PATH" HOME="${HOME:-/root}" LANG=C.UTF-8 AP_POLICY_FILE="$t/policy-door.json" \
-      AP_DOOR_LOG="$t/door.jsonl" AP_CHECKS_LOG="$t/checks.jsonl" "$ap" run > "$t/door.out" 2> "$t/door.err"; rc=$?
+      AP_DOOR_LOG="$t/door.jsonl" AP_CHECKS_LOG="$t/checks.jsonl" AP_CALLS_LOG="" "$ap" run > "$t/door.out" 2> "$t/door.err"; rc=$?
   ans=$(cat "$t/door.md" 2> /dev/null)
   { [ "$rc" -eq 0 ] && [ "$ans" = "route 0 route-answer; other 2 not_granted; bare 2 {error:{code:whole_suite_refused,detail:null,field:command}}|; check 75 check: not run (pc_unreachable); no check host took it: say in your answer that this check did not run|" ]; } \
     && ok "door: ap fn route answered, ap fn other was refused not_granted by the engine, a whole ap check was refused whole_suite_refused, another command with a reason was not run after pc_unreachable: $ans" \
@@ -474,10 +474,10 @@ said="seen:$seen; run $runs; uid_map $uid; CapEff $eff; CapBnd $bnd; userns $ns;
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"%s","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$said" "$sid"
 VIEW
   chmod 0755 "$v/bin/claude" "$v/bin/tailscale"
-  printf '{"role":"implementer","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","write":["%s"],"read_only":["%s","%s"]},"env":{"AP_POLICY_FILE":"%s"}}' \
+  printf '{"role":"implementer","host":"vps","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","write":["%s"],"read_only":["%s","%s"]},"env":{"AP_POLICY_FILE":"%s"}}' \
     "$t/acct" "$v/wt" "$t/prompt.md" "$t/view.md" "$t/scratchV" "$v/wt" "$v/bin" "$ap" "$v/policy.json" \
     | env -i PATH="$v/bin:$PATH" HOME="${HOME:-/root}" LANG=C.UTF-8 AP_POLICY_FILE="$v/policy.json" \
-      AP_DOOR_LOG="$t/door-view.jsonl" AP_CHECKS_LOG="$t/checks-view.jsonl" "$ap" run > "$t/view.out" 2> "$t/view.err"; rc=$?
+      AP_DOOR_LOG="$t/door-view.jsonl" AP_CHECKS_LOG="$t/checks-view.jsonl" AP_CALLS_LOG="" "$ap" run > "$t/view.out" 2> "$t/view.err"; rc=$?
   ans=$(cat "$t/view.md" 2> /dev/null)
   echo "     view: $ans"
   host_map=$(tr -s ' \t' ' ' < /proc/self/uid_map | sed 's/^ //')

@@ -24,7 +24,9 @@ only the rules of these files.
 | `scripts/install-etc.sh` | Installs the policy file from a merged commit, checks it against the host, or puts a kept copy back |
 | `scripts/test-install-etc.sh` | The tests of `install-etc.sh` |
 | `bootstrap-worker.sh` | Builds a check worker (`install`) and reads one back (`verify`); `deployments/pc-account/README.md` says how it is used |
-| `git/` | The system Git configuration: the roster checks (`git/hooks/pre-commit`, `git/hooks/pre-push`), the configuration files and the alias `git task-new` (section "Git configuration") |
+| `programs.json` | The table of programs: what a program is, where it lives, which nightly copy takes it (`specs/ap/archive.md` R67). Its readers run from the checkout of this repository, so nothing installs it |
+| `private-copy.json` | The sets of `scripts/ap-private-copy`, and what is left out of every copy, by name and with the reason |
+| `git/` | The system Git configuration: the roster checks (`git/hooks/pre-commit`, `git/hooks/pre-push`) and the configuration files (section "Git configuration") |
 | `scripts/test-git-config.sh` | The tests of `git/` |
 
 The copies the inventory names are byte copies of the host files:
@@ -92,7 +94,7 @@ path for the tests. It writes no other path, never runs `systemctl` and never
 touches a login part.
 
 The policy's v3 members: `units.approval` says which unit of class contract merges on its verifier's accept (its head meets no path of `guarded`, and `sample` sets how many accepted merges are drawn for a later look); `work.slots` is how many units the dispatch pass runs at once (6); `routing` holds the tier `order`, the `large_lines` bound, the `map` of implementer and verifier tiers by kind and size, and the `bar` a tier must meet; and `measure.domain_clis` lists domain CLIs and their read/write verbs counted by `ap measure sessions` (`specs/ap/measure.md` R7).
-The member `routing.order` lists `["agy","gemini-helium-low"]`, `["agy","gemini-helium-medium"]`, `["agy","gemini-helium-high"]`, `["claude","sonnet"]`, and `["claude","opus"]` (Neon and Hydrogen are no longer in `routing.order`). The order decides: a tier is admitted where its pair stands at or after the row's pair, and `routing.map` sends implementers to `gemini-helium-{medium,high}` and verifiers to `["claude","opus"]`.
+The member `routing.order` lists `["agy","gemini-helium-low"]`, `["agy","gemini-helium-medium"]`, `["agy","gemini-helium-high"]`, `["claude","sonnet"]`, `["agy","gemini-4-neon-low"]`, `["agy","gemini-4-neon-medium"]`, `["agy","gemini-4-neon-high"]`, and `["claude","opus"]` (Hydrogen is no longer in `routing.order`). The order decides: a tier is admitted where its pair stands at or after the row's pair, and `routing.map` sends implementers to `gemini-helium-{medium,high}` and verifiers to `["claude","opus"]`.
 A unit whose tier names a runtime outside `routing.order` is refused `tier_not_in_order` until a later policy unit adds it.
 Muse left the policy on the user's word of 2026-11-24: its models and its account are no longer in the file.
 
@@ -132,15 +134,14 @@ only when the user orders it, by the user's procedure and by no timer:
 
 | File | What it is |
 | --- | --- |
-| `git/system.gitconfig` | The lines of `/etc/gitconfig`: the alias file for every repository, and the `includeIf "gitdir:…"` lines for the scopes below |
-| `git/work.gitconfig` | For a task directory: `core.hooksPath` (the hook directory), `push.default = upstream`, `agents.roster` (a glob of the pupil roster files, `roster*.json`) |
-| `git/clones.gitconfig` | For every clone under `/root/workspace/platforms/` and `/home/palantirkc/platforms/`: `core.hooksPath` and `agents.roster`, no `push.default` (a task branch tracks `origin/main`, and `upstream` would push it to `main`) |
-| `git/alias.gitconfig` | The alias `git task-new <name>` |
+| `git/system.gitconfig` | The lines of `/etc/gitconfig`: the `includeIf "gitdir:…"` lines for the scopes below |
+| `git/clones.gitconfig` | For every repository in these scopes: `core.hooksPath` (the hook directory) and `agents.roster` (a glob of the pupil roster files, `roster*.json`), no `push.default` (a task branch tracks `origin/main`, and `upstream` would push it to `main`) |
+| `git/lessons.gitconfig` | For `work/edu-lessons` only, included last: Git's default hook directory again, because that repository holds the pupils' rows, has no remote, and the check would refuse its every commit |
 | `git/hooks/pre-commit` | The commit roster check |
 | `git/hooks/pre-push` | The push roster check |
 
-**Scopes.** The task directories `work/ws-*`, `work/ap-*`, `work/ont-*`,
-`work/mem-*` and `work/studio-*` (under `/root/workspace/work/` and `/home/palantirkc/work/`), and
+**Scopes.** Every repository below `/root/workspace/work/`, `/root/workspace/archive/`
+and `/home/palantirkc/work/`, at any depth and whatever its name (but `edu-lessons`), and
 every clone under `/root/workspace/platforms/` and `/home/palantirkc/platforms/`
 with its linked worktrees (the patterns end in a slash and carry no `.git`, so
 Git matches the main checkout's `.git` and every `.git/worktrees/<n>`). A clone
@@ -157,10 +158,13 @@ so a file a stage puts into `.git/hooks` would run there. The corpus
 has a `pre-commit` hook of its own in `.git/hooks`; `scripts/ap-pupil-terms`
 counts the corpus every day.
 
-**A repository inside a scope directory is a linked worktree, never a full
-clone.** A full clone inside `work/ws-*` would match the task-directory pattern
-and get `push.default = upstream` and the hooks; a linked worktree's Git
-directory lies in its clone and matches only the clone's line.
+**A repository inside `work/` is a linked worktree of a clone in `platforms/`,
+not a full clone.** The open copy leaves `.git` out and bundles unpushed commits
+only from three repositories (`specs/ap/archive.md` R67); the private copy takes
+the `.git` of `platforms/studio` whole. So commits that exist only in a clone in
+an open home are in no copy, and neither are those of `academy-platform` and
+`phone-harness-workspace` until they are pushed. A program without a remote keeps its own repository in its home
+(`learning/program`, copied with its `.git`).
 
 **The checks** (`git/hooks/pre-commit` and `git/hooks/pre-push`) read the roster
 files named by `agents.roster`
@@ -178,7 +182,15 @@ and reach `grep` only through `-f`.
 `pre-commit` refuses with `private_term_staged` when a staged path holds a term
 (one line with a count, no path) or an added line holds a term (one line per
 path with the count). It reports `staged_unreadable` when Git cannot read the
-staged changes.
+staged changes. It also refuses with
+`not_formatted@<path>: run rustfmt --edition 2024 <path>` when a staged
+non-deleted `.rs` file fails `rustfmt --edition 2024 --check` run outside the
+worktree on standard input. When `rustfmt` is absent, fails without `Diff in`
+output (such as on a parse error), or the first line begins with
+`// Generated by `, the file refuses nothing and is counted in one line on
+stderr after all refusals:
+`format_not_checked: <n> staged .rs files (generated, not parsed, or rustfmt did not run); the hosted check decides`.
+A path that holds a roster term is neither checked nor counted.
 
 `pre-push` checks what a push brings to the remote, so that a name introduced by
 `merge`, `rebase`, `cherry-pick`, `am` or `--no-verify` is caught too:
@@ -190,22 +202,16 @@ remote-tracking ref of that remote holds and, when there is a merge-base with a
 remote-tracking ref, the difference from it. A clean push runs one stream of Git
 and one search over it; single commits and paths are inspected only after a hit.
 It refuses with `private_term_pushed@<path>: <n> added lines hold a roster name
-or id (<commit>)`, or with `private_term_pushed` and a count (no path) when a
-path itself holds a term. It refuses with `commits_unreadable` when Git cannot
+or id (<commit>)`, with `private_term_pushed` and a count (no path) when a
+path itself holds a term, or without naming the text when a commit message
+(subject or body), author or committer name or email, pushed branch or tag name, or
+annotated tag name, tagger or message holds a term (metadata is read without `--diff-filter`,
+so empty and deletion-only commits are checked too). It refuses with
+`commits_unreadable` when Git cannot
 read the commits or stdin is malformed. When `AP_DOOR` is set and not empty and
 the roster cannot be read, `pre-push` passes and prints one line on stderr that
 says the check did not run here; with a readable roster it checks there as
 everywhere.
-
-**The alias** `git task-new <name>` (`<name>` is `ws-`, `ap-`, `ont-` or `mem-`
-and lower-case words joined by `-`, at most 64 characters) makes
-`/root/workspace/work/<name>`, runs `git init -b main`, adds the remote
-`origin` (`AGENTS_TASK_REMOTE`, default the program repository), makes one empty
-commit `task <name> started` and pushes `main` to the branch `task/<name>`. It
-writes nothing else. Its own commit runs the check: while the roster cannot be
-read it stops after `remote add`, the directory holds only `.git`, and the name
-answers `task-new: exists` until that directory is removed. `AGENTS_WORK_ROOT`
-overrides the base directory (for tests).
 
 **Install and undo** (the Lead, after a merge). Check that at least one roster
 file matching `/var/lib/agent-platform/private/pupil-terms/roster*.json` (for
@@ -219,9 +225,10 @@ old=/var/lib/agent-platform/git-config-before-$(date -u +%Y%m%dT%H%M%SZ)
 install -d -m 0700 "$old"
 cp -a /etc/gitconfig /usr/local/lib/agents-git "$old/"
 install -d -m 0755 /usr/local/lib/agents-git/hooks
-install -m 0644 git/work.gitconfig git/clones.gitconfig git/alias.gitconfig /usr/local/lib/agents-git/
+install -m 0644 git/clones.gitconfig git/lessons.gitconfig /usr/local/lib/agents-git/
 install -m 0755 git/hooks/pre-commit git/hooks/pre-push /usr/local/lib/agents-git/hooks/
 install -m 0644 git/system.gitconfig /etc/gitconfig
+rm -f /usr/local/lib/agents-git/{alias,work}.gitconfig   # git task-new and its push.default, gone since 2026-12-30
 # undo (in a later shell, set old to that dated directory first)
 test -d "${old:?}" && rm -f /etc/gitconfig && rm -rf /usr/local/lib/agents-git
 [ ! -e "${old:?}/gitconfig" ] || cp -a "${old:?}/gitconfig" /etc/gitconfig
@@ -241,6 +248,15 @@ copy from `$old` (or removes those lines). Compare each installed file with
 `cmp`. Read the result with
 `git config --show-scope --show-origin --get core.hooksPath` in a scope directory.
 
+To update only `pre-push` by hand (and undo it):
+
+```bash
+cp -a /usr/local/lib/agents-git/hooks/pre-push /var/lib/agent-platform/pre-push.before
+install -m 0755 git/hooks/pre-push /usr/local/lib/agents-git/hooks/pre-push
+# undo:
+install -m 0755 /var/lib/agent-platform/pre-push.before /usr/local/lib/agents-git/hooks/pre-push
+```
+
 **`--no-verify` is not used by an agent.** If the roster file moves, change the
 glob: `git config --system agents.roster '<new glob>'` (read back with
 `git config --show-origin --get agents.roster` in a scope directory; undone with
@@ -250,11 +266,12 @@ of `/etc/gitconfig`, after the `includeIf` lines, so it wins.
 **What the check does not see.** `git push --no-verify` (and
 `git commit --no-verify` if the push is also skipped); `-c core.hooksPath=…`;
 `-c agents.roster=…`; `GIT_CONFIG_NOSYSTEM`; `ap merge` and `ap deliver` (they
-call Git with `-c core.hooksPath=/dev/null`); commit messages; names of branches
-and tags; compressed content (a packed archive, an image); a merge on GitHub
-(makes no local commit or push); a push from inside a stage sandbox where
-`AP_DOOR` is set and the roster cannot be read (`pre-push` does not run through
-the door); commits already on the remote before the push (and, for a new ref,
-commits already held by a remote-tracking ref of that remote); a clone placed
-outside the matched directories. A push to an address without a remote name, or
-to a remote that was never fetched, checks the whole history.
+call Git with `-c core.hooksPath=/dev/null`); commit messages at commit time
+(`pre-commit` does not read them; `pre-push` does); compressed content (a
+packed archive, an image); a merge on GitHub (makes no local commit or push);
+a push from inside a stage sandbox where `AP_DOOR` is set and the roster cannot
+be read (`pre-push` does not run through the door); commits already on the
+remote before the push (and, for a new ref, commits already held by a
+remote-tracking ref of that remote); a clone placed outside the matched
+directories. A push to an address without a remote name, or to a remote that
+was never fetched, checks the whole history.

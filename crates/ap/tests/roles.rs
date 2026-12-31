@@ -204,6 +204,7 @@ fn grants_hold_the_roles_of_the_table() {
             "cost",
             "share",
             "sql_archives_pending_prune",
+            "sql_builder_outcomes",
             "sql_check_host",
             "sql_forest_brief",
             "sql_merge_clearance",
@@ -491,6 +492,7 @@ fn every_service_names_its_role() {
         ("ap-watch-settings", "watch"),
         ("ap-quota-feed", "watch"),
         ("ap-credit-feed", "watch"),
+        ("ap-cloud-cost", "watch"),
         ("ap-bypass-audit", "watch"),
         ("ap-record-triage", "watch"),
         ("ap-measure-sessions", "measure"),
@@ -498,9 +500,25 @@ fn every_service_names_its_role() {
         ("ap-restore-drill-academy", "measure"),
         ("ap-storage-check", "verifier"),
         ("ap-observatory-record", "verifier"),
+        ("ap-morning", "verifier"),
+        ("ap-place", "verifier"),
+        ("ap-observatory-page", "none"),
+        ("ap-disk-auto-prune", "prune_runner"),
         ("ap-merge", "train"),
         ("ap-merge@", "train"),
+        ("ap-battery-guard", "watch"),
     ]);
+    let none_services: Vec<&str> = table
+        .iter()
+        .filter(|(_, role)| **role == "none")
+        .map(|(service, _)| *service)
+        .collect();
+    assert_eq!(none_services, ["ap-observatory-page"]);
+    let roles_file: Value =
+        serde_json::from_slice(&fs::read(repo("deploy/roles.json")).unwrap()).unwrap();
+    for (principal, roles) in roles_file["principals"].as_object().unwrap() {
+        assert!(!strings(roles).contains(&"none".to_owned()), "{principal}");
+    }
     let mut seen = BTreeSet::new();
     for entry in fs::read_dir(repo("deploy")).unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
@@ -519,7 +537,9 @@ fn every_service_names_its_role() {
                 | "ont-serve"
                 | "ap-disk-series"
                 | "ap-live-copy"
+                | "ap-private-copy"
                 | "ap-pupil-terms"
+                | "ap-pupil-texts"
                 | "ap-load-series"
                 | "ap-pc-memory"
                 | "ap-pg"
@@ -527,6 +547,7 @@ fn every_service_names_its_role() {
                 | "ap-pg-dump-hot"
                 | "ap-door"
                 | "ap-dashboard-feed"
+                | "ap-login-alarm"
         ) {
             assert!(lines.is_empty(), "{service}");
             continue;
@@ -586,6 +607,7 @@ impl Bed {
                 format!("{}:/usr/bin:/bin", self.dir.join("bin").display()),
             )
             .env("HOME", &self.dir)
+            .env("AP_CALLS_LOG", "")
             .env("AP_POLICY_FILE", self.dir.join("no-policy.json"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

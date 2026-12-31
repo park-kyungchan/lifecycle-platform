@@ -309,15 +309,18 @@ pub trait System {
     fn units(&self) -> bool {
         Path::new("/run/systemd/system").is_dir()
     }
-    /// Whether the named systemd unit file is installed on this host. Defaults to `true` on test
-    /// fakes that do not model unit files so existing store-only tests are unaffected.
-    fn unit_installed(&self, _name: &str) -> bool {
-        true
-    }
     /// The host's policy file (`specs/ap/policy.md`): none unless the real host names one, so a
     /// test fake that reads the real file system is never subject to the host's file.
     fn policy_file(&self) -> Option<PathBuf> {
         None
+    }
+    /// The table of programs (`crate::programs`): none unless the real host names one, as with the policy.
+    fn programs_file(&self) -> Option<PathBuf> {
+        None
+    }
+    /// Whether an Antigravity conversation runs this call, so that its answer goes to a model of Google.
+    fn antigravity(&self) -> bool {
+        false
     }
     /// The directory of the host's Git hooks (`specs/ap/run-limits.md` R4, R16 (k)): none unless
     /// the real host names one, so a test fake is never subject to the host's hooks.
@@ -505,6 +508,18 @@ impl System for Host {
     fn policy_file(&self) -> Option<PathBuf> {
         Some(policy_path(std::env::var_os("AP_POLICY_FILE")))
     }
+    /// `AP_PROGRAMS_FILE` when set and not empty, else the host's table.
+    fn programs_file(&self) -> Option<PathBuf> {
+        let named = std::env::var_os("AP_PROGRAMS_FILE").filter(|v| !v.is_empty());
+        Some(named.map_or_else(
+            || PathBuf::from("/root/workspace/platforms/lifecycle-platform/host/programs.json"),
+            PathBuf::from,
+        ))
+    }
+    /// Antigravity names its conversation in the environment of every command it runs.
+    fn antigravity(&self) -> bool {
+        std::env::var_os("ANTIGRAVITY_CONVERSATION_ID").is_some_and(|v| !v.is_empty())
+    }
     fn parallel_quota_probes(&self) -> bool {
         true
     }
@@ -520,20 +535,6 @@ impl System for Host {
     }
     fn git_hooks(&self) -> Option<PathBuf> {
         Some(PathBuf::from(GIT_HOOKS))
-    }
-    fn unit_installed(&self, name: &str) -> bool {
-        if !self.units() {
-            return true;
-        }
-        unit_installed_in(
-            &[
-                Path::new("/etc/systemd/system"),
-                Path::new("/run/systemd/system"),
-                Path::new("/usr/lib/systemd/system"),
-                Path::new("/lib/systemd/system"),
-            ],
-            name,
-        )
     }
     fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
         let out_limit =
@@ -819,25 +820,6 @@ pub(crate) fn refusal_json(e: &Failure) -> Value {
     json!({"error": {"code": e.code, "field": e.field, "detail": e.detail}})
 }
 
-/// Whether a systemd unit file exists and is not masked (linked to `/dev/null`) under `dirs`.
-fn unit_installed_in(dirs: &[&Path], name: &str) -> bool {
-    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
-        return false;
-    }
-    let template = name.split_once('@').and_then(|(head, tail)| {
-        tail.rsplit_once('.')
-            .map(|(_, ext)| format!("{head}@.{ext}"))
-    });
-    let present = |unit: &str| {
-        dirs.iter().any(|dir| {
-            let path = dir.join(unit);
-            path.exists()
-                && std::fs::read_link(&path).ok().as_deref() != Some(Path::new("/dev/null"))
-        })
-    };
-    present(name) || template.as_deref().is_some_and(present)
-}
-
 /// The most bytes of a `gh` reply that a detail keeps: its end, where `gh` says why.
 const REPLY: usize = 200;
 /// What replaces a credential in a reply.
@@ -989,7 +971,7 @@ fn token_value(b: &[u8], i: usize) -> Option<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{policy_path, redact, redact_full, unit_installed_in};
+    use super::{policy_path, redact, redact_full};
     use std::path::PathBuf;
     // spec: specs/ap/policy.md#R1
     #[test]
@@ -1001,23 +983,6 @@ mod tests {
             policy_path(Some("/tmp/p.json".into())),
             PathBuf::from("/tmp/p.json")
         );
-    }
-
-    #[test]
-    fn unit_installed_checks_unit_files_templates_and_masks() {
-        let dir = std::env::temp_dir().join(format!("ap-unit-installed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("ap-deliver.service"), b"[Unit]\n").unwrap();
-        std::fs::write(dir.join("worker@.service"), b"[Unit]\n").unwrap();
-        std::os::unix::fs::symlink("/dev/null", dir.join("masked.service")).unwrap();
-        let dirs = [dir.as_path()];
-        assert!(unit_installed_in(&dirs, "ap-deliver.service"));
-        assert!(unit_installed_in(&dirs, "worker@1.service"));
-        assert!(!unit_installed_in(&dirs, "ap-disk-auto-prune.service"));
-        assert!(!unit_installed_in(&dirs, "masked.service"));
-        assert!(!unit_installed_in(&dirs, "../etc/passwd"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Every pattern of the redaction, each replaced whole (or, after `token` and `Bearer`, its

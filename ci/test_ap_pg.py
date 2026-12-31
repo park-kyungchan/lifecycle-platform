@@ -52,10 +52,16 @@ while argv[:1] == ["exec"] and rest and rest[0].startswith("-"):
         opts["user"], rest = rest[1], rest[2:]
     else:
         opts[rest[0]], rest = True, rest[1:]
-if "-i" in opts:
+def _log(entry):
+    with open(os.environ["FAKE_LOG"], "a") as fh:
+        fh.write(json.dumps(entry) + "\n")
+interactive_psql = (
+    argv[:1] == ["exec"] and "-i" in opts and len(rest) >= 2 and rest[1] == "psql"
+)
+if "-i" in opts and not interactive_psql:
     stdin = sys.stdin.read()
-with open(os.environ["FAKE_LOG"], "a") as fh:
-    fh.write(json.dumps({"prog": "docker", "argv": argv, "stdin": stdin}) + "\n")
+if not interactive_psql:
+    _log({"prog": "docker", "argv": argv, "stdin": stdin})
 
 def rules(name):
     path = os.path.join(env("AP_PG_DIR"), "data", name)
@@ -88,6 +94,11 @@ if argv[:1] == ["exec"]:
         sys.exit(2)
     if cmd[0] == "pg_dump":
         db = cmd[cmd.index("-d") + 1]
+        if env("FAKE_SNAPSHOT_MODE") in ("die_after_export", "session_lives_after_export") and any(a.startswith("--snapshot=") for a in cmd):
+            sys.stdout.buffer.write(b"stale partial")
+            sys.stdout.buffer.flush()
+            sys.stderr.write("pg_dump: error: could not import the requested snapshot\n")
+            sys.exit(1)
         sys.stdout.buffer.write(b"PGDMP fake archive of " + db.encode())
         sys.exit(int(env("FAKE_DUMP_RC", "0")))
     if cmd[0] == "pg_restore":
@@ -95,8 +106,125 @@ if argv[:1] == ["exec"]:
     if cmd[0] == "psql":
         rc = int(env("FAKE_PSQL_RC", "0"))
         if rc:
+            if interactive_psql:
+                stdin = sys.stdin.read()
+                _log({"prog": "docker", "argv": argv, "stdin": stdin})
             sys.stderr.write("ERROR:  fake failure\n")
             sys.exit(rc)
+        if interactive_psql:
+            first_line = sys.stdin.readline()
+            if "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" in first_line:
+                mode = env("FAKE_SNAPSHOT_MODE", "ok")
+                db_name = cmd[cmd.index("-d") + 1]
+                all_tables = [
+                    ["public", "docs", 10],
+                    ["work", "action_log", 4],
+                    ["work", "heads", 3],
+                    ["work", "history", 5],
+                ]
+                if env("FAKE_DB_TABLES_JSON"):
+                    all_tables = json.loads(env("FAKE_DB_TABLES_JSON")).get(db_name, all_tables)
+                elif env("FAKE_TABLES_JSON"):
+                    all_tables = json.loads(env("FAKE_TABLES_JSON"))
+                _log({"prog": "docker-snap-open", "argv": argv, "stdin": first_line})
+                if mode == "eof":
+                    sys.exit(1)
+                if mode == "hang":
+                    import time
+                    time.sleep(5)
+                    sys.exit(0)
+                def pg_ident(ident):
+                    return '"' + ident.replace('"', '""') + '"'
+                def pg_lit(val):
+                    return "'" + val.replace("'", "''") + "'"
+                buf = ""
+                while True:
+                    line = sys.stdin.readline()
+                    if not line or line.strip() == "\\q":
+                        break
+                    buf += line
+                    if not line.strip().endswith(";"):
+                        continue
+                    q = buf
+                    buf = ""
+                    if "SET LOCAL " in q:
+                        _log({"prog": "docker-snap-set", "argv": argv, "stdin": q})
+                    elif "pg_export_snapshot" in q:
+                        _log({"prog": "docker-snap-export", "argv": argv, "stdin": q})
+                        if mode == "hang_export":
+                            import time
+                            time.sleep(10)
+                            sys.exit(0)
+                        if "json_build_object" in q:
+                            if mode == "no_snapshot":
+                                print(json.dumps({"snapshot": "", "tables": [["work", "heads"]]}), flush=True)
+                                continue
+                            chosen = []
+                            for s, t, n in all_tables:
+                                if s in ("pg_catalog", "information_schema", "pg_toast"):
+                                    continue
+                                if "NOT IN" in q and pg_lit(s) in q:
+                                    continue
+                                chosen.append([s, t])
+                            print(json.dumps({"snapshot": f"snap-{db_name}-1", "tables": chosen}), flush=True)
+                            if mode == "die_after_export":
+                                _log({"prog": "docker-snap-died", "argv": argv, "stdin": ""})
+                                sys.exit(1)
+                        else:
+                            if mode == "no_snapshot":
+                                print("not a valid snapshot!", flush=True)
+                                continue
+                            print(f"snap-{db_name}-1", flush=True)
+                            if mode == "die_after_export":
+                                _log({"prog": "docker-snap-died", "argv": argv, "stdin": ""})
+                                sys.exit(1)
+                    elif "FROM pg_catalog.pg_class" in q:
+                        _log({"prog": "docker-snap-list", "argv": argv, "stdin": q})
+                        chosen = []
+                        for s, t, n in all_tables:
+                            if s in ("pg_catalog", "information_schema", "pg_toast"):
+                                continue
+                            if "NOT IN" in q and pg_lit(s) in q:
+                                continue
+                            chosen.append([s, t])
+                        print(json.dumps(chosen), flush=True)
+                        if mode == "stall_stdin_on_count":
+                            import time
+                            time.sleep(30)
+                            sys.exit(0)
+                    elif "json_agg(json_build_array(" in q:
+                        _log({"prog": "docker-snap-sql", "argv": argv, "stdin": q})
+                        if mode == "lock_timeout":
+                            sys.stderr.write("ERROR:  canceling statement due to lock timeout\n")
+                            sys.exit(1)
+                        if mode == "cut_counts":
+                            sys.stdout.write('[["work","heads",')
+                            sys.stdout.flush()
+                            sys.exit(0)
+                        if mode == "bad_counts_form":
+                            print(json.dumps({"wrong": "form"}), flush=True)
+                            continue
+                        if mode == "hang_counts":
+                            import time
+                            time.sleep(10)
+                            sys.exit(0)
+                        if mode == "first_db_count_fails" and db_name == env("FAKE_FAIL_DB", "corpus"):
+                            sys.stderr.write("ERROR:  canceling statement due to lock timeout\n")
+                            sys.exit(1)
+                        counts = []
+                        for s, t, n in all_tables:
+                            if f"FROM {pg_ident(s)}.{pg_ident(t)}" in q:
+                                counts.append([s, t, n])
+                        print(json.dumps(counts), flush=True)
+                    elif q.strip().startswith(("COMMIT", "ROLLBACK")):
+                        _log({"prog": "docker-snap-end", "argv": argv, "stdin": q})
+                        if mode == "hang_after_commit" and q.strip().startswith("COMMIT"):
+                            import time
+                            time.sleep(60)
+                _log({"prog": "docker-snap-closed", "argv": argv, "stdin": ""})
+                sys.exit(0)
+            stdin = first_line + sys.stdin.read()
+            _log({"prog": "docker", "argv": argv, "stdin": stdin})
         if "pg_available_extensions" in stdin:
             print("1\t17.12 (Debian 17.12-1.pgdg120+1)\t%s" % env("FAKE_VECTOR", "1.0.0"))
         elif "FROM pg_database WHERE datallowconn" in stdin:
@@ -438,6 +566,11 @@ class Roles(Bed):
         self.assertIn("CREATE ROLE ont_engine;", cluster)
         self.assertIn("ALTER ROLE ont_engine WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
                       " PASSWORD NULL;", cluster)
+        self.assertIn("CREATE ROLE kcpalantir_ro;", cluster)
+        self.assertIn("ALTER ROLE kcpalantir_ro WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+                      " PASSWORD NULL;", cluster)
+        self.assertNotIn("kcpalantir_ro", database)
+        self.assertFalse(re.search(r"(?m)^(GRANT|REVOKE)\b.*\bkcpalantir_ro\b", cluster))
         self.assertIn("GRANT CONNECT, CREATE ON DATABASE corpus TO ont_engine;", cluster)
         self.assertIn("GRANT USAGE ON SCHEMA corpus TO ont_engine;", database)
         self.assertNotIn("ont_engine", database.replace("TO ont_engine;", ""))
@@ -594,6 +727,35 @@ class Probe(Bed):
 
 
 class Dump(Bed):
+    def write_archive_record(self, state_dir, rid, paths, *, state="restorable", cls="pg-dumps-old",
+                             manifest_sha=None, manifest_bytes=None, row_overrides=None):
+        import gzip
+        state_dir.mkdir(parents=True, exist_ok=True)
+        rows = []
+        for idx, p in enumerate(paths):
+            st = os.lstat(p)
+            row = {
+                "path": os.path.abspath(str(p)).lstrip("/"),
+                "size": st.st_size,
+                "mtime_ns": st.st_mtime_ns,
+                "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+            }
+            if row_overrides and idx in row_overrides:
+                row.update(row_overrides[idx])
+            rows.append(row)
+        raw = ("\n".join(json.dumps(r, separators=(",", ":")) for r in rows) + "\n").encode()
+        sha = hashlib.sha256(raw).hexdigest() if manifest_sha is None else manifest_sha
+        mp = state_dir / f"{rid}.manifest.gz"
+        if manifest_bytes is not None:
+            mp.write_bytes(manifest_bytes)
+        else:
+            mp.write_bytes(gzip.compress(raw, mtime=0))
+        rec = {"id": rid, "class": cls, "state": state, "sha256": sha}
+        with (state_dir / "log.jsonl").open("ab") as fh:
+            fh.write((json.dumps(rec, separators=(",", ":")) + "\n").encode())
+        return rec
+
+    # spec: specs/ap/archive.md#R61
     def test_dump_writes_every_database_and_keeps_the_newest_three(self):
         self.ap_pg("prepare")
         dumps = self.pg / "dumps"
@@ -601,23 +763,408 @@ class Dump(Bed):
         for n in old:
             (dumps / n).write_bytes(b"old")
         (dumps / "other.dump").write_bytes(b"not ours")
-        code, out, _ = self.ap_pg("dump")
+        state = Path(self.tmp.name) / "archive-state"
+        self.write_archive_record(state, "pg-dumps-old-1", [dumps / old[0]], state="restorable")
+        self.write_archive_record(state, "pg-dumps-old-2", [dumps / old[1]], state="pruned")
+        db_tables = {
+            "corpus": [["public", "docs", 10], ["work", "action_log", 4], ["work", "heads", 3], ["work", "history", 5]],
+            "postgres": [["public", "notes", 7]],
+        }
+        code, out, _ = self.ap_pg(
+            "dump",
+            AP_ARCHIVE_STATE=str(state),
+            FAKE_DB_TABLES_JSON=json.dumps(db_tables),
+        )
         self.assertEqual((code, out["ok"]), (0, True), out)
+        self.assertNotIn("counts_missing", out)
         self.assertEqual(out["databases"], ["corpus", "postgres"])
         name = Path(out["file"]).name
         self.assertRegex(name, r"^ap-pg-\d{8}T\d{6}Z\.dump$")
         self.assertEqual(out["removed"], old[:2])
+        self.assertEqual(out["kept_not_on_drive"], [])
         self.assertEqual(
             sorted(n for n in os.listdir(dumps) if n != ".dump-daily.lock"),
             sorted([*old[2:], name, "other.dump"]),
         )
         self.assertEqual(stat.S_IMODE((dumps / name).stat().st_mode), 0o600)
         with tarfile.open(dumps / name) as tar:
-            self.assertEqual(tar.getnames(), ["corpus.dump", "postgres.dump"])
+            self.assertEqual(tar.getnames(), ["corpus.dump", "corpus.counts.json", "postgres.dump", "postgres.counts.json"])
             self.assertEqual(tar.extractfile("corpus.dump").read(), b"PGDMP fake archive of corpus")
+            c_counts = json.loads(tar.extractfile("corpus.counts.json").read())
+            p_counts = json.loads(tar.extractfile("postgres.counts.json").read())
+            self.assertEqual(c_counts, {
+                "schema": 1, "database": "corpus",
+                "tables": {'"public"."docs"': 10, '"work"."action_log"': 4, '"work"."heads"': 3, '"work"."history"': 5},
+            })
+            self.assertEqual(p_counts, {
+                "schema": 1, "database": "postgres",
+                "tables": {'"public"."notes"': 7},
+            })
         dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
-        self.assertEqual(dumped, [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-U", "postgres", "-d", db]
+        self.assertEqual(dumped, [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc",
+                                   f"--snapshot=snap-{db}-1", "-U", "postgres", "-d", db]
                                   for db in ("corpus", "postgres")])
+        # Order in the calls for every database: export, pg_dump, count, commit.
+        entries = [json.loads(l) for l in self.log.read_text().splitlines() if l]
+        seq = []
+        for e in entries:
+            if e["prog"] == "docker-snap-export":
+                seq.append("export")
+            elif e["prog"] == "docker" and "pg_dump" in e["argv"]:
+                seq.append("pg_dump")
+            elif e["prog"] == "docker-snap-sql":
+                seq.append("count")
+            elif e["prog"] == "docker-snap-end":
+                seq.append("end")
+        self.assertEqual(seq, ["export", "pg_dump", "count", "end"] * 2, seq)
+        # SET LOCAL lock_timeout and statement_timeout below session limit were sent before counting.
+        sets = [c["stdin"] for c in self.calls("docker-snap-set")]
+        self.assertTrue(any("lock_timeout = '5s'" in s for s in sets), sets)
+        self.assertTrue(any("statement_timeout =" in s for s in sets), sets)
+        # Both snapshot sessions were closed cleanly.
+        self.assertEqual(len(self.calls("docker-snap-open")), 2)
+        self.assertEqual(len(self.calls("docker-snap-closed")), 2)
+
+    # spec: specs/ap/archive.md#R61
+    def test_dump_deletes_only_proved_and_keeps_unproved_on_drive(self):
+        import gzip
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        state = Path(self.tmp.name) / "archive-state"
+        # 15 old dumps -> 16 after dump(); keep newest 3, inspect oldest 13
+        names = [f"ap-pg-202001{d:02d}T034000Z.dump" for d in range(1, 16)]
+        for n in names:
+            (dumps / n).write_bytes(b"old-dump-" + n.encode())
+        # Proved: restorable, pruned, closed (deleted)
+        self.write_archive_record(state, "rec-restorable", [dumps / names[0]], state="restorable")
+        self.write_archive_record(state, "rec-pruned", [dumps / names[1]], state="pruned")
+        self.write_archive_record(state, "rec-closed", [dumps / names[2]], state="closed")
+        # names[3]: no record
+        # names[4]: state uploaded
+        self.write_archive_record(state, "rec-uploaded", [dumps / names[4]], state="uploaded")
+        # names[5]: state verified
+        self.write_archive_record(state, "rec-verified", [dumps / names[5]], state="verified")
+        # names[6]: other size
+        self.write_archive_record(state, "rec-size", [dumps / names[6]], row_overrides={0: {"size": 1}})
+        # names[7]: other mtime_ns
+        self.write_archive_record(state, "rec-mtime", [dumps / names[7]], row_overrides={0: {"mtime_ns": 1}})
+        # names[8]: missing manifest
+        self.write_archive_record(state, "rec-missing-mf", [dumps / names[8]])
+        (state / "rec-missing-mf.manifest.gz").unlink()
+        # names[9]: damaged manifest (bad gzip)
+        self.write_archive_record(state, "rec-bad-gz", [dumps / names[9]], manifest_bytes=b"not-gzip")
+        # names[10]: damaged manifest (sha256 mismatch)
+        self.write_archive_record(state, "rec-bad-sha", [dumps / names[10]], manifest_sha="0" * 64)
+        # names[11]: damaged manifest (bad json)
+        self.write_archive_record(state, "rec-bad-json", [dumps / names[11]],
+                                  manifest_bytes=gzip.compress(b"{bad json\n", mtime=0),
+                                  manifest_sha=hashlib.sha256(b"{bad json\n").hexdigest())
+        # names[12]: damaged log line (valid manifest written, truncated JSON line in log)
+        rec12 = self.write_archive_record(state, "rec-damaged-line", [dumps / names[12]])
+        with (state / "log.jsonl").open("r+b") as fh:
+            lines = fh.read().splitlines(keepends=True)
+            lines[-1] = lines[-1][:len(lines[-1]) // 2] + b"\n"
+            fh.seek(0)
+            fh.truncate()
+            fh.writelines(lines)
+        self.assertEqual(rec12["id"], "rec-damaged-line")
+        # > KEEP + 3 fails while keeping the new dump and all unproved dumps.
+        code, out, cp = self.ap_pg("dump", AP_ARCHIVE_STATE=str(state), INVOCATION_ID="inv-unproved-0001")
+        self.assertEqual((code, out["ok"], out["error"]), (1, False, "dumps_not_on_drive"), out)
+        self.assertEqual(out["kept_not_on_drive"], names[3:13])
+        remaining = sorted(n for n in os.listdir(dumps) if appg.DUMP_NAME.match(n))
+        self.assertEqual(len(remaining), 13)
+        for n in names[:3]:
+            self.assertNotIn(n, remaining)
+        for n in names[3:]:
+            self.assertIn(n, remaining)
+        ap_pass = json.loads(cp.stderr.strip().removeprefix("AP_PASS "))
+        self.assertEqual(ap_pass["members"][0]["member_result"], "failed")
+        self.assertEqual(ap_pass["members"][0]["reason_code"], "dumps_not_on_drive")
+
+        # Last line per id wins: restorable followed by uploaded -> NOT proved.
+        state2 = Path(self.tmp.name) / "archive-state-2"
+        self.write_archive_record(state2, "rec-last-wins", [dumps / names[3]], state="restorable")
+        self.write_archive_record(state2, "rec-last-wins", [dumps / names[3]], state="uploaded")
+        with mock.patch.dict(os.environ, {"AP_ARCHIVE_STATE": str(state2)}):
+            self.assertEqual(appg._proved_pg_dumps(), set())
+
+    # spec: specs/ap/archive.md#R61
+    def test_dump_no_record_stays(self):
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        state = Path(self.tmp.name) / "empty-archive-state"
+        old = [f"ap-pg-2020010{d}T034000Z.dump" for d in range(1, 5)]
+        for n in old:
+            (dumps / n).write_bytes(b"old")
+        code, out, _ = self.ap_pg("dump", AP_ARCHIVE_STATE=str(state))
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        self.assertEqual(out["removed"], [])
+        self.assertEqual(out["kept_not_on_drive"], old[:2])
+        for n in old:
+            self.assertTrue((dumps / n).exists())
+
+    # spec: specs/ap/archive.md#R61
+    def test_dump_dumps_not_on_drive_names_file_and_removed(self):
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        state = Path(self.tmp.name) / "state-p1"
+        old = [f"ap-pg-2020010{d}T034000Z.dump" for d in range(1, 8)]
+        for n in old:
+            (dumps / n).write_bytes(b"old-" + n.encode())
+        self.write_archive_record(state, "rec-p1", [dumps / old[0]], state="restorable")
+        code, out, _ = self.ap_pg("dump", AP_ARCHIVE_STATE=str(state))
+        self.assertEqual((code, out["ok"], out["error"]), (1, False, "dumps_not_on_drive"), out)
+        self.assertIn("file", out, out)
+        self.assertTrue(Path(out["file"]).is_file(), out)
+        self.assertRegex(Path(out["file"]).name, r"^ap-pg-\d{8}T\d{6}Z\.dump$")
+        self.assertEqual(out.get("removed"), [old[0]], out)
+        self.assertEqual(out["kept_not_on_drive"], old[1:5])
+
+    # spec: specs/ap/archive.md#R61, R62
+    def test_dump_dumps_not_on_drive_reports_counts_missing(self):
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        state = Path(self.tmp.name) / "state-missing-counts"
+        old = [f"ap-pg-2020010{d}T034000Z.dump" for d in range(1, 7)]
+        for n in old:
+            (dumps / n).write_bytes(b"old-" + n.encode())
+        code, out, _ = self.ap_pg(
+            "dump",
+            AP_ARCHIVE_STATE=str(state),
+            FAKE_DATABASES="corpus",
+            FAKE_SNAPSHOT_MODE="lock_timeout",
+        )
+        self.assertEqual((code, out["ok"], out["error"]), (1, False, "dumps_not_on_drive"), out)
+        self.assertEqual(out.get("counts_missing"), ["corpus"], out)
+        self.assertTrue(Path(out["file"]).is_file(), out)
+        self.assertEqual(len([n for n in os.listdir(dumps) if appg.DUMP_NAME.match(n)]), 7)
+
+    # spec: specs/ap/archive.md#R61
+    def test_dump_low_disk_prunes_proved_dumps_first_and_rechecks(self):
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        state = Path(self.tmp.name) / "state-p2"
+        old = [f"ap-pg-2020010{d}T034000Z.dump" for d in range(1, 6)]
+        for n in old:
+            (dumps / n).write_bytes(b"old-" + n.encode())
+        # Prove oldest (beyond KEEP=3) and newest (inside KEEP=3: must stay).
+        self.write_archive_record(state, "rec-old", [dumps / old[0]], state="restorable")
+        self.write_archive_record(state, "rec-new", [dumps / old[4]], state="restorable")
+        low = type("Usage", (), {"free": appg.MIN_FREE_BYTES - 1})()
+        with mock.patch.dict(os.environ, {**self.env, "AP_ARCHIVE_STATE": str(state)}), \
+             mock.patch.object(appg.shutil, "disk_usage", return_value=low):
+            with self.assertRaises(appg.Fail) as ctx:
+                appg.dump([])
+        self.assertEqual(ctx.exception.code, "low_disk")
+        self.assertEqual(ctx.exception.fields.get("removed"), [old[0]], ctx.exception.fields)
+        self.assertEqual(ctx.exception.fields.get("kept_not_on_drive"), [old[1]], ctx.exception.fields)
+        self.assertFalse((dumps / old[0]).exists())
+        for n in old[1:]:
+            self.assertTrue((dumps / n).exists(), n)
+        self.assertFalse(any("pg_dump" in c["argv"] for c in self.calls("docker")))
+
+        # Recovering after pre-prune proceeds to write the new dump and reports removed.
+        old2 = [f"ap-pg-2020020{d}T034000Z.dump" for d in range(1, 6)]
+        for n in old:
+            (dumps / n).unlink(missing_ok=True)
+        for n in old2:
+            (dumps / n).write_bytes(b"old-" + n.encode())
+        state2 = Path(self.tmp.name) / "state-p2b"
+        self.write_archive_record(state2, "rec-old2", [dumps / old2[0]], state="restorable")
+        ok_usage = type("Usage", (), {"free": appg.MIN_FREE_BYTES + 1024})()
+        emitted = {}
+        with mock.patch.dict(os.environ, {**self.env, "AP_ARCHIVE_STATE": str(state2)}), \
+             mock.patch.object(appg.shutil, "disk_usage", side_effect=[low, ok_usage]), \
+             mock.patch.object(appg, "emit", side_effect=emitted.update):
+            rc = appg.dump([])
+        self.assertEqual((rc, emitted.get("ok"), emitted.get("removed")), (0, True, [old2[0]]))
+        self.assertTrue(Path(emitted["file"]).is_file())
+        self.assertFalse((dumps / old2[0]).exists())
+        for n in old2[1:]:
+            self.assertTrue((dumps / n).exists(), n)
+
+    # spec: specs/ap/archive.md#R61
+    def test_dump_ap_pass_detail_counts_unproved_and_distinguishes_unreadable_log(self):
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        old = [f"ap-pg-2020010{d}T034000Z.dump" for d in range(1, 5)]
+        for n in old:
+            (dumps / n).write_bytes(b"old-" + n.encode())
+        absent_state = Path(self.tmp.name) / "absent-archive-state"
+        code, out, cp = self.ap_pg("dump", AP_ARCHIVE_STATE=str(absent_state), INVOCATION_ID="inv-norec-1")
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        p_norec = json.loads(cp.stderr.strip().removeprefix("AP_PASS "))
+        d_norec = p_norec["members"][0]["detail"]
+        self.assertIn("kept_not_on_drive=2", d_norec)
+        self.assertNotIn("unreadable", d_norec)
+
+        # Unreadable log.jsonl (symlink refused by O_NOFOLLOW even as root) -> told apart from no record.
+        bad_state = Path(self.tmp.name) / "bad-archive-state"
+        bad_state.mkdir(parents=True)
+        target = bad_state / "real.jsonl"
+        target.write_text("")
+        (bad_state / "log.jsonl").symlink_to(target)
+        # Keep total <= 6 so the run still exits 0.
+        for n in os.listdir(dumps):
+            if appg.DUMP_NAME.match(n):
+                (dumps / n).unlink()
+        for n in old:
+            (dumps / n).write_bytes(b"old-" + n.encode())
+        code, out, cp = self.ap_pg("dump", AP_ARCHIVE_STATE=str(bad_state), INVOCATION_ID="inv-unread-1")
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        p_bad = json.loads(cp.stderr.strip().removeprefix("AP_PASS "))
+        d_bad = p_bad["members"][0]["detail"]
+        self.assertIn("kept_not_on_drive=2", d_bad)
+        self.assertIn("archive_log=unreadable", d_bad)
+
+    # spec: specs/ap/archive.md#R61
+    def test_dump_fifo_in_archive_state_does_not_hang_and_is_not_proved(self):
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        old = [f"ap-pg-2020010{d}T034000Z.dump" for d in range(1, 5)]
+        for n in old:
+            (dumps / n).write_bytes(b"old-" + n.encode())
+        # Case 1: FIFO in place of log.jsonl
+        fifo_log_state = Path(self.tmp.name) / "fifo-log-state"
+        fifo_log_state.mkdir(parents=True)
+        os.mkfifo(fifo_log_state / "log.jsonl")
+        cp = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPT), "dump"],
+            capture_output=True, text=True,
+            env={**self.env, "AP_ARCHIVE_STATE": str(fifo_log_state), "INVOCATION_ID": "inv-fifo-log-1"},
+            timeout=5,
+        )
+        out = json.loads(cp.stdout.strip())
+        self.assertEqual((cp.returncode, out["ok"]), (0, True), out)
+        self.assertEqual(out["removed"], [])
+        self.assertEqual(out["kept_not_on_drive"], old[:2])
+        p_log = json.loads(cp.stderr.strip().removeprefix("AP_PASS "))
+        self.assertIn("archive_log=unreadable", p_log["members"][0]["detail"])
+
+        # Case 2: FIFO in place of <id>.manifest.gz
+        for n in os.listdir(dumps):
+            if appg.DUMP_NAME.match(n):
+                (dumps / n).unlink()
+        for n in old:
+            (dumps / n).write_bytes(b"old-" + n.encode())
+        fifo_mf_state = Path(self.tmp.name) / "fifo-mf-state"
+        self.write_archive_record(fifo_mf_state, "rec-fifo-mf", [dumps / old[0]], state="restorable")
+        (fifo_mf_state / "rec-fifo-mf.manifest.gz").unlink()
+        os.mkfifo(fifo_mf_state / "rec-fifo-mf.manifest.gz")
+        cp2 = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPT), "dump"],
+            capture_output=True, text=True,
+            env={**self.env, "AP_ARCHIVE_STATE": str(fifo_mf_state), "INVOCATION_ID": "inv-fifo-mf-1"},
+            timeout=5,
+        )
+        out2 = json.loads(cp2.stdout.strip())
+        self.assertEqual((cp2.returncode, out2["ok"]), (0, True), out2)
+        self.assertEqual(out2["removed"], [])
+        self.assertEqual(out2["kept_not_on_drive"], old[:2])
+
+    # spec: specs/ap/archive.md#R61
+    def test_dump_non_string_state_or_class_counts_as_not_proved(self):
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        old = [f"ap-pg-2020010{d}T034000Z.dump" for d in range(1, 5)]
+        for n in old:
+            (dumps / n).write_bytes(b"old-" + n.encode())
+        state = Path(self.tmp.name) / "non-str-state"
+        self.write_archive_record(state, "rec-list-state", [dumps / old[0]], state=["restorable"])
+        self.write_archive_record(state, "rec-dict-class", [dumps / old[1]], cls={"c": "pg-dumps-old"}, state="restorable")
+        self.write_archive_record(state, "rec-int-state", [dumps / old[0]], state=1)
+        self.write_archive_record(state, "rec-none-class", [dumps / old[1]], cls=None, state="restorable")
+        with mock.patch.dict(os.environ, {"AP_ARCHIVE_STATE": str(state)}):
+            self.assertEqual(appg._proved_pg_dumps(), set())
+        code, out, _ = self.ap_pg("dump", AP_ARCHIVE_STATE=str(state))
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        self.assertEqual(out["removed"], [])
+        self.assertEqual(out["kept_not_on_drive"], old[:2])
+
+    # spec: specs/ap/archive.md#R61
+    def test_dump_log_content_without_readable_lines_is_unreadable_in_all_outcomes(self):
+        import io
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        old4 = [f"ap-pg-2020010{d}T034000Z.dump" for d in range(1, 5)]
+
+        def reset_dumps(names):
+            for n in os.listdir(dumps):
+                if appg.DUMP_NAME.match(n):
+                    (dumps / n).unlink()
+            for n in names:
+                (dumps / n).write_bytes(b"old-" + n.encode())
+
+        # Empty log.jsonl (0 bytes) and absent log.jsonl are NOT unreadable.
+        for label, content in (("absent", None), ("empty", b"")):
+            reset_dumps(old4)
+            st = Path(self.tmp.name) / f"log-{label}"
+            if content is not None:
+                st.mkdir(parents=True, exist_ok=True)
+                (st / "log.jsonl").write_bytes(content)
+            code, out, cp = self.ap_pg("dump", AP_ARCHIVE_STATE=str(st), INVOCATION_ID=f"inv-{label}")
+            self.assertEqual((code, out["ok"]), (0, True), (label, out))
+            detail = json.loads(cp.stderr.strip().removeprefix("AP_PASS "))["members"][0]["detail"]
+            self.assertIn("kept_not_on_drive=2", detail, label)
+            self.assertNotIn("archive_log=unreadable", detail, label)
+
+        # Non-empty log.jsonl with zero readable record lines IS unreadable on exit 0.
+        for label, content in (("garbage", b"not json\n"), ("spaces", b"   \n"), ("no_id", b'{"state":"restorable"}\n')):
+            reset_dumps(old4)
+            st = Path(self.tmp.name) / f"log-{label}"
+            st.mkdir(parents=True, exist_ok=True)
+            (st / "log.jsonl").write_bytes(content)
+            code, out, cp = self.ap_pg("dump", AP_ARCHIVE_STATE=str(st), INVOCATION_ID=f"inv-{label}")
+            self.assertEqual((code, out["ok"]), (0, True), (label, out))
+            detail = json.loads(cp.stderr.strip().removeprefix("AP_PASS "))["members"][0]["detail"]
+            self.assertIn("kept_not_on_drive=2", detail, label)
+            self.assertIn("archive_log=unreadable", detail, label)
+
+        # Unreadable log.jsonl on dumps_not_on_drive (> KEEP + 3 dumps).
+        old7 = [f"ap-pg-2020010{d}T034000Z.dump" for d in range(1, 8)]
+        reset_dumps(old7)
+        st_bad = Path(self.tmp.name) / "log-bad-many"
+        st_bad.mkdir(parents=True, exist_ok=True)
+        (st_bad / "log.jsonl").write_bytes(b"corrupt\n")
+        code, out, cp = self.ap_pg("dump", AP_ARCHIVE_STATE=str(st_bad), INVOCATION_ID="inv-many-unread")
+        self.assertEqual((code, out["ok"], out["error"]), (1, False, "dumps_not_on_drive"), out)
+        p_many = json.loads(cp.stderr.strip().removeprefix("AP_PASS "))["members"][0]["detail"]
+        self.assertIn("archive_log=unreadable", p_many)
+        self.assertIn("archive_log=unreadable", out.get("detail") or "")
+
+        # Unreadable log.jsonl on low_disk vs empty log.jsonl on low_disk.
+        low = type("Usage", (), {"free": appg.MIN_FREE_BYTES - 1})()
+        for label, content, expect in (("bad", b"corrupt\n", True), ("empty", b"", False)):
+            reset_dumps(old4)
+            st_ld = Path(self.tmp.name) / f"log-ld-{label}"
+            st_ld.mkdir(parents=True, exist_ok=True)
+            (st_ld / "log.jsonl").write_bytes(content)
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, {**self.env, "AP_ARCHIVE_STATE": str(st_ld),
+                                              "INVOCATION_ID": f"inv-ld-{label}"}), \
+                 mock.patch.object(appg.shutil, "disk_usage", return_value=low), \
+                 contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = appg.main(["dump"])
+            ld_out = json.loads(out_buf.getvalue().strip())
+            self.assertEqual((rc, ld_out["ok"], ld_out["error"]), (1, False, "low_disk"), ld_out)
+            ld_pass = json.loads(err_buf.getvalue().strip().removeprefix("AP_PASS "))["members"][0]["detail"]
+            if expect:
+                self.assertIn("archive_log=unreadable", ld_pass)
+                self.assertIn("archive_log=unreadable", ld_out.get("detail") or "")
+            else:
+                self.assertNotIn("archive_log=unreadable", ld_pass)
+                self.assertNotIn("archive_log=unreadable", ld_out.get("detail") or "")
+
+    # spec: specs/ap/archive.md#R61
+    def test_runbook_scripts_ap_pg_row_matches_dump_low_disk(self):
+        text = (REPO_ROOT / "docs" / "runbooks" / "ap-pg.md").read_text()
+        rows = [line for line in text.splitlines() if line.startswith("| `scripts/ap-pg` |")]
+        self.assertEqual(len(rows), 1, rows)
+        row = rows[0]
+        self.assertNotIn("Both refuse with `low_disk`", row)
+        self.assertIn("low_disk", row)
+        self.assertIn("proved", row)
 
     def test_dump_hot_excludes_public_and_leaves_full_dumps_alone(self):
         self.ap_pg("prepare")
@@ -628,19 +1175,231 @@ class Dump(Bed):
         (dumps / full).write_bytes(b"full")
         for n in old_hot:
             (dumps / n).write_bytes(b"old-hot")
-        code, out, _ = self.ap_pg("dump-hot")
+        db_tables = {
+            "corpus": [["public", "docs", 10], ["work", "heads", 3]],
+            "postgres": [["public", "notes", 7]],
+        }
+        code, out, _ = self.ap_pg("dump-hot", FAKE_DB_TABLES_JSON=json.dumps(db_tables))
         self.assertEqual((code, out["ok"], out["verb"]), (0, True, "dump-hot"), out)
         name = Path(out["file"]).name
         self.assertRegex(name, r"^ap-pg-hot-\d{8}T\d{6}Z\.dump$")
         self.assertIn(full, os.listdir(dumps))
         # Day 1 03:00 is pruned (superseded by 03:40 in same hour/day, and 24 newer hourly buckets exist)
         self.assertIn("ap-pg-hot-20200101T030000Z.dump", out["removed"])
+        with tarfile.open(dumps / name) as tar:
+            self.assertEqual(tar.getnames(), ["corpus.dump", "corpus.counts.json", "postgres.dump", "postgres.counts.json"])
+            c_counts = json.loads(tar.extractfile("corpus.counts.json").read())
+            p_counts = json.loads(tar.extractfile("postgres.counts.json").read())
+            self.assertEqual(c_counts["tables"], {'"work"."heads"': 3})
+            self.assertNotIn('"public"."docs"', c_counts["tables"])
+            self.assertEqual(p_counts["tables"], {})
+        self.assertNotIn("counts_missing", out)
         dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
         self.assertEqual(
             dumped,
-            [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-N", "public", "-U", "postgres", "-d", db]
+            [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-N", "public", "-Z", "zstd:9",
+              f"--snapshot=snap-{db}-1", "-U", "postgres", "-d", db]
              for db in ("corpus", "postgres")],
         )
+
+    def test_dump_counts_table_name_needing_quotes(self):
+        # spec: specs/ap/archive.md#R62
+        self.ap_pg("prepare")
+        tables = [["My Schema", "Odd Table", 9], ["work", "heads", 3], ["a.b", "c", 1], ["a", "b.c", 2]]
+        code, out, _ = self.ap_pg("dump", FAKE_TABLES_JSON=json.dumps(tables), FAKE_DATABASES="corpus")
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        self.assertNotIn("counts_missing", out)
+        with tarfile.open(out["file"]) as tar:
+            c_counts = json.loads(tar.extractfile("corpus.counts.json").read())
+        self.assertEqual(
+            c_counts["tables"],
+            {'"My Schema"."Odd Table"': 9, '"a"."b.c"': 2, '"a.b"."c"': 1, '"work"."heads"': 3},
+        )
+        sqls = [c["stdin"] for c in self.calls("docker-snap-sql")]
+        self.assertTrue(any('"My Schema"."Odd Table"' in s for s in sqls), sqls)
+        self.assertTrue(any('"a.b"."c"' in s and '"a"."b.c"' in s for s in sqls), sqls)
+
+    def test_dump_fails_when_pg_dump_fails_and_closes_session(self):
+        # spec: specs/ap/archive.md#R62
+        self.ap_pg("prepare")
+        dumps = self.pg / "dumps"
+        code, out, _ = self.ap_pg("dump", FAKE_DUMP_RC="1", FAKE_DATABASES="corpus")
+        self.assertEqual((code, out["error"]), (1, "pg_dump_failed"))
+        dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
+        self.assertEqual(len(dumped), 2, dumped)
+        self.assertEqual([n for n in os.listdir(dumps) if n != ".dump-daily.lock"], [])
+        self.assertEqual(len(self.calls("docker-snap-open")), 1)
+        self.assertEqual(len(self.calls("docker-snap-closed")), 1)
+
+    def test_dump_keeps_backup_when_session_dies_after_export(self):
+        # spec: specs/ap/archive.md#R62
+        self.ap_pg("prepare")
+        code, out, _ = self.ap_pg("dump", FAKE_SNAPSHOT_MODE="die_after_export", FAKE_DATABASES="corpus")
+        self.assertEqual((code, out["ok"], out.get("counts_missing")), (0, True, ["corpus"]), out)
+        dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
+        self.assertEqual(dumped, [
+            ["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "--snapshot=snap-corpus-1", "-U", "postgres",
+             "-d", "corpus"],
+            ["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-U", "postgres", "-d", "corpus"],
+        ])
+        with tarfile.open(out["file"]) as tar:
+            self.assertEqual(tar.getnames(), ["corpus.dump"])
+            self.assertEqual(tar.extractfile("corpus.dump").read(), b"PGDMP fake archive of corpus")
+
+    def test_dump_keeps_backup_when_session_lives_after_pg_dump_fails(self):
+        # spec: specs/ap/archive.md#R62
+        self.ap_pg("prepare")
+        code, out, _ = self.ap_pg("dump", FAKE_SNAPSHOT_MODE="session_lives_after_export", FAKE_DATABASES="corpus")
+        self.assertEqual((code, out["ok"], out.get("counts_missing")), (0, True, ["corpus"]), out)
+        entries = [json.loads(l) for l in self.log.read_text().splitlines() if l]
+        dumped = [e["argv"] for e in entries if e["prog"] == "docker" and "pg_dump" in e["argv"]]
+        self.assertEqual(dumped, [
+            ["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "--snapshot=snap-corpus-1", "-U", "postgres",
+             "-d", "corpus"],
+            ["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc", "-U", "postgres", "-d", "corpus"],
+        ])
+        dump_idx = [i for i, e in enumerate(entries) if e["prog"] == "docker" and "pg_dump" in e["argv"]]
+        closed_idx = [i for i, e in enumerate(entries) if e["prog"] == "docker-snap-closed"]
+        self.assertEqual(len(closed_idx), 1, entries)
+        self.assertLess(dump_idx[1], closed_idx[0], "session was still alive during retry")
+        with tarfile.open(out["file"]) as tar:
+            self.assertEqual(tar.getnames(), ["corpus.dump"])
+            self.assertEqual(tar.extractfile("corpus.dump").read(), b"PGDMP fake archive of corpus")
+
+    def test_snapshot_timeout_huge_values_capped(self):
+        # spec: specs/ap/archive.md#R62
+        for raw in ("1e10", "1e300"):
+            with self.subTest(raw=raw), mock.patch.dict(os.environ, {"AP_PG_SNAPSHOT_TIMEOUT": raw}):
+                self.assertEqual(appg.snapshot_timeout(), 3600.0, raw)
+
+    def test_dump_with_huge_snapshot_timeout_succeeds_with_counts(self):
+        # spec: specs/ap/archive.md#R62
+        self.ap_pg("prepare")
+        code, out, cp = self.ap_pg("dump", AP_PG_SNAPSHOT_TIMEOUT="1e300", FAKE_DATABASES="corpus")
+        self.assertEqual((code, out["ok"]), (0, True), (out, cp.stderr))
+        self.assertNotIn("counts_missing", out)
+        with tarfile.open(out["file"]) as tar:
+            self.assertEqual(tar.getnames(), ["corpus.dump", "corpus.counts.json"])
+            c_counts = json.loads(tar.extractfile("corpus.counts.json").read())
+        self.assertEqual(
+            c_counts["tables"],
+            {'"public"."docs"': 10, '"work"."action_log"': 4, '"work"."heads"': 3, '"work"."history"': 5},
+        )
+
+    def test_snapshot_timeout_non_finite_uses_default(self):
+        default = float(appg.SNAPSHOT_TIMEOUT)
+        for bad in ("inf", "-inf", "Inf", "INFINITY", "nan", "NaN", "-nan", "abc"):
+            with mock.patch.dict(os.environ, {"AP_PG_SNAPSHOT_TIMEOUT": bad}):
+                self.assertEqual(appg.snapshot_timeout(), default, bad)
+        for raw, expected in (("0", 0.0), ("-5", 0.0), ("12.5", 12.5)):
+            with mock.patch.dict(os.environ, {"AP_PG_SNAPSHOT_TIMEOUT": raw}):
+                self.assertEqual(appg.snapshot_timeout(), expected, raw)
+
+    def test_dump_keeps_backup_when_snapshot_write_stalls(self):
+        # spec: specs/ap/archive.md#R62
+        import time
+        self.ap_pg("prepare")
+        tables = [["work", f"t_{i:04d}", 1] for i in range(2500)]
+        t0 = time.monotonic()
+        cp = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPT), "dump"],
+            capture_output=True, text=True, timeout=6,
+            env={**self.env, "FAKE_SNAPSHOT_MODE": "stall_stdin_on_count",
+                 "AP_PG_SNAPSHOT_TIMEOUT": "1", "FAKE_DATABASES": "corpus",
+                 "FAKE_TABLES_JSON": json.dumps(tables)},
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(cp.returncode, 0, (cp.stdout, cp.stderr))
+        out = json.loads(cp.stdout)
+        self.assertEqual((out["ok"], out.get("counts_missing")), (True, ["corpus"]), out)
+        self.assertLess(elapsed, 5.5, elapsed)
+        with tarfile.open(out["file"]) as tar:
+            self.assertEqual(tar.getnames(), ["corpus.dump"])
+            self.assertEqual(tar.extractfile("corpus.dump").read(), b"PGDMP fake archive of corpus")
+
+    def test_dump_runs_without_snapshot_when_export_never_answers(self):
+        # spec: specs/ap/archive.md#R62
+        import time
+        self.ap_pg("prepare")
+        for mode in ("no_snapshot", "eof", "hang_export"):
+            with self.subTest(mode=mode):
+                if self.log.exists():
+                    self.log.unlink()
+                t0 = time.monotonic()
+                code, out, _ = self.ap_pg(
+                    "dump", FAKE_SNAPSHOT_MODE=mode, AP_PG_SNAPSHOT_TIMEOUT="1", FAKE_DATABASES="corpus"
+                )
+                elapsed = time.monotonic() - t0
+                self.assertEqual((code, out["ok"], out.get("counts_missing")), (0, True, ["corpus"]), out)
+                dumped = [c["argv"] for c in self.calls("docker") if "pg_dump" in c["argv"]]
+                self.assertEqual(dumped, [["exec", "--user", "postgres", "ap-pg", "pg_dump", "-Fc",
+                                           "-U", "postgres", "-d", "corpus"]])
+                with tarfile.open(out["file"]) as tar:
+                    self.assertEqual(tar.getnames(), ["corpus.dump"])
+                if mode == "hang_export":
+                    self.assertLess(elapsed, 6.0, elapsed)
+
+    def test_dump_keeps_backup_when_count_fails_or_times_out(self):
+        # spec: specs/ap/archive.md#R62
+        import time
+        self.ap_pg("prepare")
+        for mode in ("lock_timeout", "cut_counts", "bad_counts_form", "hang_counts"):
+            with self.subTest(mode=mode):
+                if self.log.exists():
+                    self.log.unlink()
+                t0 = time.monotonic()
+                code, out, _ = self.ap_pg(
+                    "dump", FAKE_SNAPSHOT_MODE=mode, AP_PG_SNAPSHOT_TIMEOUT="1", FAKE_DATABASES="corpus"
+                )
+                elapsed = time.monotonic() - t0
+                self.assertEqual((code, out["ok"], out.get("counts_missing")), (0, True, ["corpus"]), out)
+                with tarfile.open(out["file"]) as tar:
+                    self.assertEqual(tar.getnames(), ["corpus.dump"])
+                    self.assertEqual(tar.extractfile("corpus.dump").read(), b"PGDMP fake archive of corpus")
+                if mode == "hang_counts":
+                    self.assertLess(elapsed, 6.0, elapsed)
+
+    def test_dump_kills_psql_after_commit_hang_and_keeps_counts(self):
+        # spec: specs/ap/archive.md#R62
+        import time
+        self.ap_pg("prepare")
+        t0 = time.monotonic()
+        code, out, _ = self.ap_pg(
+            "dump", FAKE_SNAPSHOT_MODE="hang_after_commit", AP_PG_SNAPSHOT_TIMEOUT="30", FAKE_DATABASES="corpus"
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        self.assertNotIn("counts_missing", out)
+        with tarfile.open(out["file"]) as tar:
+            self.assertEqual(tar.getnames(), ["corpus.dump", "corpus.counts.json"])
+            c_counts = json.loads(tar.extractfile("corpus.counts.json").read())
+        self.assertEqual(
+            c_counts["tables"],
+            {'"public"."docs"': 10, '"work"."action_log"': 4, '"work"."heads"': 3, '"work"."history"': 5},
+        )
+        self.assertEqual(len(self.calls("docker-snap-end")), 1)
+        self.assertEqual(len(self.calls("docker-snap-closed")), 0)
+        self.assertGreaterEqual(elapsed, 8.0, elapsed)
+        self.assertLess(elapsed, 25.0, elapsed)
+
+    def test_dump_two_databases_first_count_fails_second_kept(self):
+        # spec: specs/ap/archive.md#R62
+        self.ap_pg("prepare")
+        db_tables = {
+            "corpus": [["work", "heads", 3]],
+            "postgres": [["public", "notes", 7]],
+        }
+        code, out, _ = self.ap_pg(
+            "dump",
+            FAKE_SNAPSHOT_MODE="first_db_count_fails",
+            FAKE_FAIL_DB="corpus",
+            FAKE_DB_TABLES_JSON=json.dumps(db_tables),
+        )
+        self.assertEqual((code, out["ok"], out.get("counts_missing")), (0, True, ["corpus"]), out)
+        with tarfile.open(out["file"]) as tar:
+            self.assertEqual(tar.getnames(), ["corpus.dump", "postgres.dump", "postgres.counts.json"])
+            p_counts = json.loads(tar.extractfile("postgres.counts.json").read())
+        self.assertEqual(p_counts["tables"], {'"public"."notes"': 7})
 
     def test_dump_hot_skips_scratch_and_refuses_empty_or_low_disk(self):
         import importlib.machinery, importlib.util
@@ -799,11 +1558,16 @@ class Dump(Bed):
         finished = threading.Event()
         result = {}
 
+        @contextlib.contextmanager
+        def fake_snap(_db, _excluded):
+            yield "snap-1", lambda: {'"work"."heads"': 1}
+
         def worker():
             started.set()
             with mock.patch.object(appg, "pg_dir", return_value=str(self.pg)), \
                  mock.patch.object(appg, "check_disk_free"), \
                  mock.patch.object(appg, "psql", return_value="corpus\n"), \
+                 mock.patch.object(appg, "_snapshot_session", side_effect=fake_snap), \
                  mock.patch.object(appg, "run", return_value=fake_cp), \
                  mock.patch.object(appg, "emit", side_effect=lambda obj: result.update(obj)), \
                  mock.patch("builtins.open", side_effect=tracking_open):
@@ -832,7 +1596,8 @@ class Dump(Bed):
 
         # Distinct PIDs yield distinct .part temp filenames.
         seen_pids = []
-        with mock.patch.object(appg, "run", return_value=fake_cp), \
+        with mock.patch.object(appg, "_snapshot_session", side_effect=fake_snap), \
+             mock.patch.object(appg, "run", return_value=fake_cp), \
              mock.patch("builtins.open", side_effect=tracking_open):
             for fake_pid in (11111, 22222):
                 with mock.patch.object(appg.os, "getpid", return_value=fake_pid):
@@ -1007,7 +1772,7 @@ class PrivateDatabase(Bed):
             code, out, _ = self.ap_pg(verb, FAKE_DATABASES="corpus\npostgres\nrehearse_copy")
             self.assertEqual((code, out["databases"]), (0, ["corpus", "postgres"]), verb)
             with tarfile.open(out["file"]) as tar:
-                self.assertEqual(tar.getnames(), ["corpus.dump", "postgres.dump"])
+                self.assertEqual(tar.getnames(), ["corpus.dump", "corpus.counts.json", "postgres.dump", "postgres.counts.json"])
 
     def test_the_private_dump_holds_that_database_alone_in_a_directory_of_its_own(self):
         self.created()
@@ -1018,8 +1783,34 @@ class PrivateDatabase(Bed):
         self.assertRegex(path.name, r"^ap-pg-academy-\d{8}T\d{6}Z\.dump$")
         self.assertEqual((stat.S_IMODE(path.stat().st_mode), stat.S_IMODE(path.parent.stat().st_mode)), (0o600, 0o700))
         with tarfile.open(path) as tar:
-            self.assertEqual(tar.getnames(), ["academy.dump"])
+            self.assertEqual(tar.getnames(), ["academy.dump", "academy.counts.json"])
         self.assertEqual([n for n in os.listdir(self.pg / "dumps") if n.endswith(".dump")], [])
+
+    def test_dump_hot_alone_passes_zstd9(self):
+        self.created()
+        for verb, want_zstd in (("dump", False), ("dump-hot", True), ("dump-private", False)):
+            with self.subTest(verb=verb):
+                before = len(self.calls("docker"))
+                code, out, _ = self.ap_pg(verb)
+                self.assertEqual((code, out["ok"]), (0, True), out)
+                dumped = [c["argv"] for c in self.calls("docker")[before:] if "pg_dump" in c["argv"]]
+                self.assertTrue(dumped, verb)
+                for argv in dumped:
+                    if want_zstd:
+                        idx = argv.index("-Z")
+                        self.assertEqual(argv[idx + 1], "zstd:9", argv)
+                    else:
+                        self.assertNotIn("-Z", argv, argv)
+                        self.assertNotIn("zstd:9", argv, argv)
+
+    def test_restore_handles_tar_with_counts_member(self):
+        # spec: specs/ap/archive.md#R62
+        self.created()
+        _, own, _ = self.ap_pg("dump-private")
+        with tarfile.open(own["file"]) as tar:
+            self.assertEqual(tar.getnames(), ["academy.dump", "academy.counts.json"])
+        code, out, _ = self.ap_pg("restore", "--file", own["file"], "--database", "academy", "--into", "rehearse_cnt")
+        self.assertEqual((code, out["ok"]), (0, True), out)
 
     def test_a_private_dump_that_cannot_be_read_back_leaves_no_file(self):
         self.created()
@@ -1380,7 +2171,9 @@ class RunbooksTest(unittest.TestCase):
         lines = text.splitlines()
         self.assertLessEqual(len(lines), 70, f"recover-host.md has {len(lines)} lines, limit is 70")
         self.assertIn(
-            "proven on 2026-12-22 up to step 10 in 13 minutes on an empty cloud machine; steps 11 to 14 not yet",
+            "proven on 2026-12-22 up to step 10 in 13 minutes on an empty cloud machine; "
+            "steps 4-5, 7 (`ap-pg restore`, no manual role) and 13 changed since (step 7 proven only by the drill); "
+            "steps 11 to 14 not yet",
             text,
         )
         self.assertNotIn("not yet proven as a whole", text.lower())
@@ -1400,6 +2193,7 @@ class RunbooksTest(unittest.TestCase):
             "host/etc/agent-platform/policy.json",
             "deploy/deliver.json",
             "deploy/ap-pg.service",
+            "scripts/ap-pg",
             "deploy/roles.json",
             "engine/scripts/install-ont.sh",
             "scripts/install-ap.sh",
@@ -1430,7 +2224,7 @@ class RunbooksTest(unittest.TestCase):
         self.assertEqual(cp.returncode, 0, cp.stderr)
         self.assertEqual(cp.stdout.strip(), "pg-hot-20261222T140023Z-c92984fc9ecd.dump.gpg")
 
-        # Execute Steps 4-5 in a non-`-e` bash -c shell: a hash mismatch MUST stop before tar extracts corpus.dump.
+        # Execute Steps 4-5 in a non-`-e` bash -c shell: a hash mismatch MUST stop without leaving f.tar or f.tar.part.
         w_start = b1.find("W=$(")
         self.assertNotEqual(w_start, -1, "W=$(...) missing in Steps 1-5 block")
         steps_4_5 = b1[w_start:]
@@ -1445,7 +2239,8 @@ class RunbooksTest(unittest.TestCase):
             dump_src.write_bytes(b"synthetic-corpus-dump")
             with tarfile.open(tar_src, "w") as tf:
                 tf.add(dump_src, arcname="corpus.dump")
-            good_hash = hashlib.sha256(tar_src.read_bytes()).hexdigest()[:12]
+            tar_bytes = tar_src.read_bytes()
+            good_hash = hashlib.sha256(tar_bytes).hexdigest()[:12]
             bad_hash = "000000000000" if good_hash != "000000000000" else "111111111111"
             (bins / "rclone").write_text(
                 "#!/bin/sh\n"
@@ -1474,25 +2269,28 @@ class RunbooksTest(unittest.TestCase):
             script_4_5 = steps_4_5.replace("/dev/shm", str(shm))
             base_env = {"PATH": f"{bins}:/usr/bin:/bin", "HOME": str(root)}
 
-            # Mismatch: must exit non-zero and never extract corpus.dump.
+            # Mismatch: must exit non-zero and leave neither f.tar nor f.tar.part (and never extract corpus.dump).
             cp_bad = subprocess.run(
                 ["bash", "-c", script_4_5],
                 env={**base_env, "STUB_REMOTE_FILE": f"pg-hot-20261222T140023Z-{bad_hash}.dump.gpg"},
                 capture_output=True, text=True, check=False,
             )
             self.assertNotEqual(cp_bad.returncode, 0, "hash mismatch must fail Steps 4-5 in plain bash -c")
+            self.assertEqual(list(shm.glob("r.*/f.tar*")), [], "hash mismatch must not leave f.tar or f.tar.part")
             self.assertEqual(list(shm.glob("r.*/corpus.dump")), [], "hash mismatch must not extract corpus.dump")
 
-            # Match: must succeed and extract corpus.dump.
+            # Match: must succeed and keep verified f.tar without extracting corpus.dump.
             cp_ok = subprocess.run(
                 ["bash", "-c", script_4_5],
                 env={**base_env, "STUB_REMOTE_FILE": f"pg-hot-20261222T140023Z-{good_hash}.dump.gpg"},
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(cp_ok.returncode, 0, cp_ok.stderr)
-            extracted = list(shm.glob("r.*/corpus.dump"))
-            self.assertEqual(len(extracted), 1)
-            self.assertEqual(extracted[0].read_bytes(), b"synthetic-corpus-dump")
+            kept = list(shm.glob("r.*/f.tar"))
+            self.assertEqual(len(kept), 1)
+            self.assertEqual(kept[0].read_bytes(), tar_bytes)
+            self.assertEqual(list(shm.glob("r.*/f.tar.part")), [])
+            self.assertEqual(list(shm.glob("r.*/corpus.dump")), [])
 
         # Execute the entire Steps 6-8 block in a non-`-e` bash -c shell: guards MUST stop every later command.
         with tempfile.TemporaryDirectory(prefix="test-recover-b2-") as td:
@@ -1505,15 +2303,21 @@ class RunbooksTest(unittest.TestCase):
             bins = root / "bin"
             for d in (etc_ap, var_ap, var_ont / "v2", systemd, work_w, bins):
                 d.mkdir(parents=True, exist_ok=True)
-            (work_w / "corpus.dump").write_bytes(b"dump-bytes")
+            dump_src = root / "corpus.dump"
+            dump_src.write_bytes(b"dump-bytes")
+            with tarfile.open(work_w / "f.tar", "w") as tf:
+                tf.add(dump_src, arcname="corpus.dump")
             calls_log = root / "calls.log"
             (bins / "systemctl").write_text(
                 f'#!/bin/sh\necho "systemctl $*" >> "{calls_log}"\nexit 0\n', encoding="utf-8"
             )
             (bins / "docker").write_text(
                 f'#!/bin/sh\necho "docker $*" >> "{calls_log}"\n'
-                'case "$*" in *pg_namespace*) echo "${STUB_NS_COUNT:-0}"; exit 0 ;; esac\n'
-                'cat >/dev/null 2>&1 || true\nexit 0\n',
+                'case " $* " in\n'
+                '  *" pg_restore "*) cat >/dev/null 2>&1 || true; exit 0 ;;\n'
+                '  *" psql "*) cat >/dev/null 2>&1 || true; echo "0\t${STUB_NS_COUNT:-0}"; exit 0 ;;\n'
+                'esac\n'
+                'exit 0\n',
                 encoding="utf-8",
             )
             for p in bins.iterdir():
@@ -1530,7 +2334,7 @@ class RunbooksTest(unittest.TestCase):
             (etc_ap / "deliver.json").write_text('{"pc":"keep-live"}\n', encoding="utf-8")
             (var_ont / "roles.json").write_text('{"live":true}\n', encoding="utf-8")
             (var_ap / "pg" / "data").mkdir(parents=True)
-            cp_a = subprocess.run(["bash", "-c", b2_sub], cwd=REPO_ROOT, env=b2_env, capture_output=True, text=True, check=False)
+            cp_a = subprocess.run(["bash", "-c", b2_sub], cwd=REPO_ROOT, env=b2_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
             self.assertNotEqual(cp_a.returncode, 0, "existing pg/data must fail Steps 6-8 in plain bash -c")
             self.assertEqual((etc_ap / "deliver.json").read_text(encoding="utf-8"), '{"pc":"keep-live"}\n')
             self.assertEqual((var_ont / "roles.json").read_text(encoding="utf-8"), '{"live":true}\n')
@@ -1538,36 +2342,49 @@ class RunbooksTest(unittest.TestCase):
             self.assertFalse(calls_log.exists(), "no systemctl/docker call may run when pg/data exists")
             shutil.rmtree(var_ap / "pg")
 
+            # Subcase A2: dangling symlink at pg/data must also stop the entire block.
+            (var_ap / "pg").mkdir(parents=True)
+            (var_ap / "pg" / "data").symlink_to(root / "nonexistent-pg-data")
+            cp_a2 = subprocess.run(["bash", "-c", b2_sub], cwd=REPO_ROOT, env=b2_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+            self.assertNotEqual(cp_a2.returncode, 0, "dangling symlink at pg/data must fail Steps 6-8")
+            self.assertFalse(calls_log.exists(), "no systemctl/docker call may run when pg/data is a symlink")
+            shutil.rmtree(var_ap / "pg")
+
             # Subcase B: existing backend.json must stop the entire block without overwriting deliver.json or backend.json.
             (var_ont / "v2" / "backend.json").write_text('{"live_backend":true}\n', encoding="utf-8")
-            cp_b = subprocess.run(["bash", "-c", b2_sub], cwd=REPO_ROOT, env=b2_env, capture_output=True, text=True, check=False)
+            cp_b = subprocess.run(["bash", "-c", b2_sub], cwd=REPO_ROOT, env=b2_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
             self.assertNotEqual(cp_b.returncode, 0, "existing backend.json must fail Steps 6-8 in plain bash -c")
             self.assertEqual((etc_ap / "deliver.json").read_text(encoding="utf-8"), '{"pc":"keep-live"}\n')
             self.assertEqual((var_ont / "v2" / "backend.json").read_text(encoding="utf-8"), '{"live_backend":true}\n')
             self.assertFalse(calls_log.exists(), "no systemctl/docker call may run when backend.json exists")
             (var_ont / "v2" / "backend.json").unlink()
 
-            # Subcase C: non-empty work schema at step 7 must stop before pg_restore and backend.json write.
+            # Subcase C: non-empty corpus at step 7 must fail inside real scripts/ap-pg restore before pg_restore and backend.json write.
             cp_c = subprocess.run(
                 ["bash", "-c", b2_sub],
                 cwd=REPO_ROOT,
                 env={**b2_env, "STUB_NS_COUNT": "1"},
+                stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, check=False,
             )
-            self.assertNotEqual(cp_c.returncode, 0, "existing work schema must fail Steps 6-8 before pg_restore")
+            self.assertNotEqual(cp_c.returncode, 0, "non-empty corpus must fail Steps 6-8 before pg_restore")
+            self.assertIn("target_not_empty", cp_c.stdout)
             calls = calls_log.read_text(encoding="utf-8") if calls_log.exists() else ""
             self.assertNotIn("pg_restore", calls)
             self.assertFalse((var_ont / "v2" / "backend.json").exists())
 
-            # Subcase D: bare host (no pg/data, no backend.json, empty work schema) completes Steps 6-8 cleanly.
+            # Subcase D: bare host (no pg/data, no backend.json, empty corpus) completes Steps 6-8 cleanly via real scripts/ap-pg restore.
             calls_log.unlink()
-            cp_d = subprocess.run(["bash", "-c", b2_sub], cwd=REPO_ROOT, env=b2_env, capture_output=True, text=True, check=False)
-            self.assertEqual(cp_d.returncode, 0, cp_d.stderr)
+            cp_d = subprocess.run(["bash", "-c", b2_sub], cwd=REPO_ROOT, env=b2_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+            self.assertEqual(cp_d.returncode, 0, cp_d.stderr or cp_d.stdout)
             self.assertTrue((etc_ap / "policy.json").is_file())
             self.assertTrue((etc_ap / "deliver.json").is_file())
             self.assertTrue((systemd / "ap-pg.service").is_file())
             self.assertTrue((var_ont / "v2" / "backend.json").is_file())
-            self.assertIn("pg_restore", calls_log.read_text(encoding="utf-8"))
+            d_calls = calls_log.read_text(encoding="utf-8")
+            self.assertIn("pg_restore", d_calls)
+            self.assertIn("--exit-on-error --single-transaction", d_calls)
+            self.assertNotIn("--clean", d_calls)
 
         # Verify backend.json literal parses with required fields.
         m_json = re.search(r"(\{\"backend\":\"postgresql\"[^\n']+\})", text)
@@ -1577,13 +2394,14 @@ class RunbooksTest(unittest.TestCase):
             set(payload.keys()),
             {"backend", "socket_dir", "port", "database", "user", "domains"},
         )
-        # Verify pinned docker pull precedes systemctl start ap-pg, kcpalantir_ro precedes pg_restore --exit-on-error, no --clean.
+        # Verify pinned docker pull precedes systemctl start ap-pg, ap-pg restore runs without CREATE ROLE or --clean.
         self.assertIn(f"docker pull pgvector/pgvector@{DIGEST}", b2)
         self.assertLess(b2.find("docker pull"), b2.find("systemctl start ap-pg"))
-        self.assertIn("kcpalantir_ro", b2)
-        self.assertIn("--exit-on-error", b2)
-        self.assertLess(b2.find("kcpalantir_ro"), b2.find("pg_restore"))
-        self.assertNotIn("pg_restore -U postgres -d corpus --clean", b2)
+        self.assertIn('scripts/ap-pg restore --file "$W/f.tar" --database corpus --into corpus', b2)
+        self.assertLess(b2.find("systemctl start ap-pg"), b2.find("scripts/ap-pg restore"))
+        self.assertNotIn("CREATE ROLE", b2)
+        self.assertNotIn("--clean", b2.replace("never --clean", ""))
+        self.assertIn("What no copy holds", text)
 
         # Verify Step 1 installs curl + rustup 1.100.0, Step 9 exports cargo PATH, Step 10 exports backup-recipient.asc
         # before removing $W, partial-failure reset is documented, and all three shell blocks pass bash -n.
@@ -1650,25 +2468,31 @@ class RunbooksTest(unittest.TestCase):
             syn = subprocess.run(["bash", "-n"], input=block, capture_output=True, text=True, check=False)
             self.assertEqual(syn.returncode, 0, f"{label} bash -n failed: {syn.stderr}")
 
-        # Verify Step 13 installs ont-backup.service and states live backup.json retention/remote/recipient settings.
+        # Verify Step 13 installs ont-backup.service and omits legacy keep/keep_daily settings.
+        self.assertNotIn("keep_daily", text)
+        self.assertNotIn('"keep"', text)
         m_s13 = re.search(r"^- \*\*13:\*\* (.+)$", text, flags=re.M)
         self.assertIsNotNone(m_s13, "Step 13 line missing in recover-host.md")
         s13 = m_s13.group(1)
         self.assertIn("deploy/ont-backup.service", s13)
         self.assertIn("scripts/backup-store.sh", s13)
         self.assertIn("systemctl daemon-reload", s13)
-        m_bcfg = re.search(r"(\{\"keep\":[^\n`]+\})", s13)
+        m_bcfg = re.search(r"(\{\"remote\":[^\n`]+\})", s13)
         self.assertIsNotNone(m_bcfg, "backup.json JSON payload missing in Step 13")
         bcfg = json.loads(m_bcfg.group(1))
         self.assertEqual(
             bcfg,
             {
-                "keep": 24,
-                "keep_daily": 30,
                 "remote": "gdrive-lifecycle:vps-store-backup-enc",
                 "recipient": "/etc/agent-platform/backup-recipient.asc",
             },
         )
+        # deploy/README.md keeps the schedule table and points to recover-host.md without copying its steps.
+        readme = (REPO_ROOT / "deploy" / "README.md").read_text(encoding="utf-8")
+        self.assertIn("### Dump and drill schedule (UTC)", readme)
+        self.assertIn("docs/runbooks/recover-host.md", readme)
+        self.assertNotIn("Recovery on a new server (in order)", readme)
+        self.assertNotIn("gcloud secrets versions access latest --secret vps-store-backup-key-2026-12", readme)
 
     def test_ontology_use_points_to_recover_host(self):
         text = (REPO_ROOT / "content" / "runtime-references" / "ONTOLOGY-USE.md").read_text(encoding="utf-8")

@@ -51,6 +51,7 @@ struct F {
     unqualified: Option<&'static str>,
     truncated: bool,
     refuse: Option<(&'static str, Value)>,
+    refuse_search: Option<(&'static str, Value)>,
     read_override: Option<(bool, Vec<u8>)>,
     /// A review the view lists and `get` does not know.
     ghost: Option<String>,
@@ -79,12 +80,19 @@ struct F {
     policy: Option<String>,
     /// An object a pause puts into the store: what changes while a wait sleeps.
     later: Option<(&'static str, &'static str, Value)>,
-    /// When set, limits which systemd unit names `unit_installed` reports as installed.
-    installed_units: Option<BTreeSet<String>>,
     /// Pairs `(clone_path, head)` where `git merge-base --is-ancestor <head> <main>` succeeds.
     git_ancestors: BTreeSet<(String, String)>,
     /// Pairs `(clone_path, pr)` where `git log` finds a merge commit for `<pr>` on main.
     git_merged_prs: BTreeSet<(String, u64)>,
+    /// Current wall clock in seconds since the Unix epoch.
+    now: u64,
+    /// The path of the table of programs, read from `files`; none by default.
+    programs: Option<String>,
+    antigravity: bool,
+    home: Option<std::path::PathBuf>,
+    /// What Git says of a worktree: its commits that are not in main, and its changed files.
+    trees: BTreeMap<String, (&'static str, &'static str)>,
+    git_seen: Vec<Vec<String>>,
 }
 impl F {
     fn empty() -> Self {
@@ -98,6 +106,7 @@ impl F {
             unqualified: None,
             truncated: false,
             refuse: None,
+            refuse_search: None,
             read_override: None,
             ghost: None,
             skew: false,
@@ -112,9 +121,14 @@ impl F {
             fn_refusals: BTreeMap::new(),
             policy: None,
             later: None,
-            installed_units: None,
             git_ancestors: BTreeSet::new(),
             git_merged_prs: BTreeSet::new(),
+            now: NOW,
+            programs: None,
+            antigravity: false,
+            home: None,
+            trees: BTreeMap::new(),
+            git_seen: vec![],
         }
     }
     fn put(&mut self, kind: &str, key: &str, fields: Value) {
@@ -143,6 +157,36 @@ impl F {
             (k.clone(), wrapped)
         })
         .collect()
+    }
+    /// The one aggregate the verb asks: units by intent and state, with the zero groups of the enum.
+    fn aggregate(&self, b: &Value) -> Answer {
+        assert_eq!(b["object_type"], "unit");
+        assert_eq!(b["group_by"], json!(["intent", "state"]));
+        assert_eq!(b["metrics"], json!(["count"]));
+        let all = b["where"]["all"].as_array().unwrap();
+        let (states, intents) = (&all[0]["in"], &all[1]["in"]);
+        assert_eq!(
+            (&states[0], &intents[0]),
+            (&json!("state"), &json!("intent"))
+        );
+        let mut groups = vec![];
+        for i in intents[1].as_array().unwrap() {
+            let of_state = |state: &str| {
+                let units = self.objects.iter().filter(|((k, _), _)| k == "unit");
+                let mine = units.filter(|(_, u)| u["intent"] == *i && u["state"] == state);
+                let count = mine.count();
+                let asked = states[1].as_array().unwrap().iter().any(|s| s == state);
+                if asked { count } else { 0 }
+            };
+            let all = ["draft", "running", "merged", "done", "dropped"];
+            if all.iter().any(|state| of_state(state) > 0) {
+                groups.extend(all.iter().map(
+                    |state| json!({"key": {"intent": i, "state": state}, "count": of_state(state)}),
+                ));
+            }
+        }
+        let qualified = self.unqualified != Some("unit");
+        self.ok(json!({"kind": "aggregation", "groups": groups, "basis": {"qualified": qualified}}))
     }
     fn search(&self, b: &Value) -> Answer {
         self.search_with(b, false)
@@ -184,7 +228,7 @@ impl F {
             let ok = match (c.get("eq"), c.get("in")) {
                 (Some(e), _) => val == &e[1],
                 (_, Some(i)) => i[1].as_array().unwrap().contains(val),
-                _ => panic!("filter {c}"),
+                _ => val.as_str().unwrap() >= c["ge"][1].as_str().unwrap(),
             };
             if ok { 2 } else { 0 }
         };
@@ -366,6 +410,21 @@ impl System for F {
     fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
         if program == "git" {
             let strs: Vec<&str> = args.iter().map(String::as_str).collect();
+            if let ["--no-optional-locks", "-C", tree, _, _, _, _, ask, ..] = strs.as_slice() {
+                self.git_seen.push(args.to_vec());
+                let said = self.trees.get(*tree).map(|(ahead, changed)| match *ask {
+                    "rev-list" => *ahead,
+                    "status" => *changed,
+                    other => panic!("git {other}"),
+                });
+                let out = said.unwrap_or_default().as_bytes().to_vec();
+                return Ok(Reply {
+                    success: said.is_some(),
+                    exit: Some(i32::from(said.is_none())),
+                    bytes: out.clone(),
+                    stdout: out,
+                });
+            }
             match strs.as_slice() {
                 [
                     "--no-replace-objects",
@@ -440,7 +499,15 @@ impl System for F {
         }
         match args[0].as_str() {
             "get" => self.get(input),
-            "search" => self.search(input),
+            "search" => {
+                if let Some((kind, answer)) = &self.refuse_search
+                    && input["object_type"] == *kind
+                {
+                    return refused(answer.clone());
+                }
+                self.search(input)
+            }
+            "aggregate" => self.aggregate(input),
             "read" => self.read_list(input),
             "render" => self.render(input),
             "log" => self.log(input),
@@ -475,8 +542,20 @@ impl System for F {
     fn policy_file(&self) -> Option<std::path::PathBuf> {
         self.policy.as_ref().map(std::path::PathBuf::from)
     }
+    fn programs_file(&self) -> Option<std::path::PathBuf> {
+        self.programs.as_ref().map(std::path::PathBuf::from)
+    }
+    fn antigravity(&self) -> bool {
+        self.antigravity
+    }
+    fn home(&self) -> Option<std::path::PathBuf> {
+        self.home.clone()
+    }
+    fn proc_stat(&self, pid: u64) -> std::io::Result<Option<(char, u64)>> {
+        Ok((pid == 41).then_some(('S', 77)))
+    }
     fn wall(&self) -> std::time::SystemTime {
-        std::time::UNIX_EPOCH + std::time::Duration::from_secs(NOW)
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(self.now)
     }
     fn work_root(&self) -> std::path::PathBuf {
         (self.work.clone()).unwrap_or_else(|| self.workspace_root().join("work"))
@@ -486,11 +565,6 @@ impl System for F {
             Some(d) => Ok(d.into()),
             None => Err(std::io::ErrorKind::NotFound.into()),
         }
-    }
-    fn unit_installed(&self, name: &str) -> bool {
-        self.installed_units
-            .as_ref()
-            .is_none_or(|units| units.contains(name))
     }
 }
 
@@ -796,6 +870,7 @@ fn status(args: &[&str]) -> (Option<i32>, Vec<u8>, Value) {
         .arg("status")
         .args(args)
         .env("PATH", "/nonexistent")
+        .env("AP_CALLS_LOG", "")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -880,7 +955,7 @@ fn r2_the_verb_only_reads() {
         assert!(
             names
                 .iter()
-                .all(|n| ["get", "search", "read", "render"].contains(n)),
+                .all(|n| ["get", "search", "aggregate", "read", "render"].contains(n)),
             "{names:?}"
         );
         // Only the host's two files are read, and nothing is written (the host trait has no write).
@@ -948,15 +1023,20 @@ fn r3_every_list_is_complete_qualified_and_filtered_by_required_properties() {
     let v = run(&mut f, &Call::Overview);
     assert_eq!(v["requests_unrouted"]["count"], 223);
     assert_eq!(v["findings"].as_array().unwrap().len(), 226);
-    // Units of every state are read for the counts: all 220 merged ones are counted.
+    // The closed units are counted by the engine and none is read: all 220 merged ones are counted.
     let alpha = &v["intents"].as_array().unwrap()[0];
     assert_eq!(alpha["units"]["merged"], 221);
-    let pages = f
+    let of_units: Vec<&(Vec<String>, Value)> = f
         .calls
         .iter()
-        .filter(|c| c.0[0] == "search" && c.1["object_type"] == "unit")
-        .count();
-    assert!(pages >= 3, "{pages} pages of units");
+        .filter(|c| c.1["object_type"] == "unit")
+        .collect();
+    let names: Vec<&str> = of_units.iter().map(|c| c.0[0].as_str()).collect();
+    assert_eq!(names, ["search", "aggregate"]);
+    assert_eq!(
+        of_units[0].1["where"]["all"],
+        json!([{"in": ["state", ["stopped", "accepted", "running", "ready", "draft"]]}])
+    );
     for (args, body) in &f.calls {
         if args[0] != "search" {
             continue;
@@ -1000,7 +1080,7 @@ fn r4_the_time_and_the_schema_are_the_first_answers_of_the_store() {
     let v = run(&mut f, &Call::Overview);
     // The fake's clock moves with every answer: the first one is the verb's `at`.
     assert_eq!(v["at"], "2026-11-17T12:00:00Z");
-    assert_eq!(v["schema"], 62);
+    assert_eq!(v["schema"], 64);
     let first_schema = v["schema"].clone();
     let members: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(
@@ -1400,6 +1480,47 @@ fn r11_delivery_is_the_last_record_where_the_request_of_delivery_names_it() {
     }
 }
 
+// spec: specs/ap/status.md#R11
+#[test]
+fn r11_delivery_shows_checkouts_that_stayed() {
+    let mut f = fixture();
+    let tip = "a".repeat(40);
+    f.files.insert(
+        LAST.into(),
+        json!({
+            "at": "2026-11-17T11:30:00Z",
+            "end": "current",
+            "tip": tip,
+            "target": "/usr/local/bin/ap",
+            "checkouts": [
+                {"path": "/root/workspace/platforms/lifecycle-platform", "result": "forwarded"},
+                {"path": "/root/workspace/platforms/academy-platform", "result": "not_accepted", "detail": "1234567"},
+                {"path": "/root/workspace/external/reference-docs", "result": "store_unreadable"}
+            ]
+        })
+        .to_string(),
+    );
+    let v = run(&mut f, &Call::Overview);
+    assert_eq!(
+        v["delivery"]["stayed"],
+        json!([
+            "not_accepted academy-platform",
+            "store_unreadable reference-docs"
+        ])
+    );
+    let text = text_of(&Call::Overview, &v);
+    assert!(
+        text.contains("not_accepted academy-platform store_unreadable reference-docs\n"),
+        "{text}"
+    );
+    let last = brief(&mut f, "alpha-report").pop().unwrap();
+    assert!(last.len() < 120, "{last}");
+    assert!(
+        last.ends_with("not_accepted academy-platform store_unreadable reference-docs"),
+        "{last}"
+    );
+}
+
 // spec: specs/ap/status.md#R12
 #[test]
 fn r12_what_the_lead_acts_on_first_comes_in_a_fixed_order() {
@@ -1737,7 +1858,7 @@ fn r17_the_overview_text_is_one_golden_text() {
     assert!(text.is_ascii());
 }
 const GOLDEN: &str = "\
-status 2026-11-17T12:00:00Z schema work@62
+status 2026-11-17T12:00:00Z schema work@64
 NEEDS THE LEAD
 finding f-urgent: Summary of f-urgent.
 unit u-stop: ci_failed
@@ -1868,7 +1989,7 @@ fn r17_the_text_stays_within_80_lines_and_says_what_it_cut() {
     assert!(text.ends_with("DELIVERY\nunreadable\n"), "{text}");
     assert_eq!(
         text.lines().next(),
-        Some("status 2026-11-17T12:00:00Z schema work@62")
+        Some("status 2026-11-17T12:00:00Z schema work@64")
     );
 }
 
@@ -2227,6 +2348,7 @@ fn r23_an_intent_the_store_does_not_have_is_unknown_exit_2_at_once() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(["status", "--wait", "nobody"])
         .env("PATH", &bin)
+        .env("AP_CALLS_LOG", "")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -4286,8 +4408,8 @@ fn r43_the_brief_takes_an_intent_or_a_directory_and_a_store_and_only_reads() {
             "{names:?}"
         );
     }
-    assert!(f.reads.borrow().iter().all(|p| p == CONFIG || p == LAST));
-    assert!(f.reads.borrow().iter().any(|p| p == LAST));
+    let known = |p: &String| p == CONFIG || p == LAST || p.ends_with("/AGENTS.md");
+    assert!(f.reads.borrow().iter().all(known));
     // A key that is no intent, or that names only a unit, is `unknown_intent` with exit 2.
     for k in ["no-such", "u-run"] {
         let e = refusal(&mut f, &Call::Brief(k.into()));
@@ -4919,683 +5041,6 @@ fn a_carried_review_is_not_a_round() {
     );
 }
 
-// spec: specs/ap/status.md#R58
-#[test]
-fn r58_sql_brief_runs_sql_functions_and_formats_json_and_text() {
-    let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
-    // Valid argument forms.
-    assert!(matches!(
-        parse(&args(&["--sql-brief"])).unwrap(),
-        ap::status::Args {
-            store: None,
-            text: false,
-            call: Call::SqlBrief
-        }
-    ));
-    assert!(matches!(
-        parse(&args(&["--sql-brief", "--text", "--store", "/s"])).unwrap(),
-        ap::status::Args {
-            store: Some(ref s),
-            text: true,
-            call: Call::SqlBrief
-        } if s == "/s"
-    ));
-    // Invalid argument combinations are refused `usage` before any store call.
-    for bad in [
-        vec!["--sql-brief", "--sql-brief"],
-        vec!["--sql-brief", "intent-a"],
-        vec!["--sql-brief", "--brief"],
-        vec!["--sql-brief", "--term", "unit"],
-        vec!["--sql-brief", "--wait", "intent-a"],
-        vec!["--sql-brief", "--indicators"],
-        vec!["--sql-brief", "--requests"],
-        vec!["--sql-brief", "--directory", "/w"],
-    ] {
-        let err = parse(&args(&bad)).err().expect("usage refusal");
-        assert_eq!((err.code, err.field.as_str()), ("usage", "args"), "{bad:?}");
-    }
-
-    let mut f = F::empty();
-    f.fns.insert(
-        "sql_work_brief".into(),
-        json!([
-            {
-                "intent_key": "psul-v32",
-                "status": "confirmed",
-                "outcome": "Fast SQL brief\nwith newline",
-                "units_merged": 2,
-                "units_draft": 1,
-                "units_owing_use": 1,
-                "active_holds": 1,
-                "open_findings": 3,
-                "top_credit_pool": "agy-ultra-5h"
-            }
-        ]),
-    );
-    f.fns.insert(
-        "sql_route_model".into(),
-        json!([
-            {
-                "pool_key": "agy-ultra-5h",
-                "provider": "provider-a",
-                "pool_kind": "rolling_5h",
-                "remaining_pct": 85,
-                "remaining_units": "85pct",
-                "expires_at": "",
-                "priority": 10,
-                "tier_rank": 1,
-                "recommended_tier": "frontier_high",
-                "route_reason": "rolling_5h_preferred"
-            }
-        ]),
-    );
-    f.fns.insert(
-        "sql_write_set_overlap".into(),
-        json!([
-            {
-                "unit": "u-a",
-                "other_unit": "u-b",
-                "intent": "i-1",
-                "other_intent": "i-2",
-                "state": "draft",
-                "other_state": "running",
-                "pattern": "crates/ap/src/**"
-            },
-            {
-                "unit": "u-a",
-                "other_unit": "u-b",
-                "intent": "i-1",
-                "other_intent": "i-2",
-                "state": "draft",
-                "other_state": "running",
-                "pattern": "specs/ap/status.md"
-            },
-            {
-                "unit": "u-c",
-                "other_unit": "u-d",
-                "intent": "i-2",
-                "other_intent": "i-3",
-                "state": "ready",
-                "other_state": "draft",
-                "pattern": "docs/foo.md\nbar"
-            }
-        ]),
-    );
-
-    let v = execute(&mut f, Some("/tmp/store"), &Call::SqlBrief).unwrap();
-    assert_eq!(f.calls.len(), 5, "must execute 5 SQL functions");
-    assert_eq!(f.calls[0].0, vec!["fn", "sql_work_brief"]);
-    assert_eq!(f.calls[0].1, json!({"parameters": {}}));
-    assert_eq!(f.calls[1].0, vec!["fn", "sql_route_model"]);
-    assert_eq!(f.calls[1].1, json!({"parameters": {"risk_tier": "high"}}));
-    assert_eq!(f.calls[2].0, vec!["fn", "sql_write_set_overlap"]);
-    assert_eq!(f.calls[2].1, json!({"parameters": {}}));
-    assert_eq!(f.calls[3].0, vec!["fn", "sql_next_units"]);
-    assert_eq!(f.calls[3].1, json!({"parameters": {}}));
-    assert_eq!(f.calls[4].0, vec!["fn", "sql_service_health"]);
-    assert_eq!(f.calls[4].1, json!({"parameters": {}}));
-    assert_eq!(f.stores, vec![Some("/tmp/store".into()); 5]);
-    assert_eq!(v["active_holds"], 1);
-    assert_eq!(v["open_findings"], 3);
-    assert_eq!(v["top_pool"]["pool_key"], "agy-ultra-5h");
-    assert_eq!(v["intents"][0]["intent_key"], "psul-v32");
-    assert_eq!(
-        v["write_set_overlaps"],
-        json!([
-            {
-                "unit": "u-a",
-                "other_unit": "u-b",
-                "intent": "i-1",
-                "other_intent": "i-2",
-                "state": "draft",
-                "other_state": "running",
-                "pattern": "crates/ap/src/**"
-            },
-            {
-                "unit": "u-c",
-                "other_unit": "u-d",
-                "intent": "i-2",
-                "other_intent": "i-3",
-                "state": "ready",
-                "other_state": "draft",
-                "pattern": "docs/foo.md\nbar"
-            }
-        ])
-    );
-
-    let rendered = text_of(&Call::SqlBrief, &v);
-    assert!(rendered.contains("sql-brief intents=1 active_holds=1 open_findings=3 top_pool=agy-ultra-5h (frontier_high, 85%) overlaps=2 next=unreadable services=unreadable\n"), "{rendered}");
-    assert!(rendered.contains("intent psul-v32 [confirmed] merged=2 draft=1 owing_use=1: Fast SQL brief with newline\n"), "{rendered}");
-    assert!(rendered.contains("owed: 1 units_owing_use\n"), "{rendered}");
-    assert!(
-        rendered.contains(
-            "route agy-ultra-5h rank=1 tier=frontier_high pct=85 reason=rolling_5h_preferred\n"
-        ),
-        "{rendered}"
-    );
-    assert!(
-        rendered.contains("overlap u-a [i-1] (draft) <-> u-b [i-2] (running): crates/ap/src/**\n"),
-        "{rendered}"
-    );
-    assert!(
-        rendered.contains("overlap u-c [i-2] (ready) <-> u-d [i-3] (draft): docs/foo.md bar\n"),
-        "{rendered}"
-    );
-    assert!(
-        !rendered.contains("specs/ap/status.md"),
-        "only first shared pattern should be kept: {rendered}"
-    );
-
-    // Empty overlaps produces [] and no overlap lines; >50 pairs caps at 50.
-    f.fns.insert("sql_write_set_overlap".into(), json!([]));
-    let empty = run(&mut f, &Call::SqlBrief);
-    assert_eq!(empty["write_set_overlaps"], json!([]));
-    assert!(!text_of(&Call::SqlBrief, &empty).contains("overlap "));
-
-    let many: Vec<Value> = (0..55)
-        .map(|i| {
-            json!({
-                "unit": format!("u-{i:02}"),
-                "other_unit": format!("v-{i:02}"),
-                "intent": "i-1",
-                "other_intent": "i-2",
-                "pattern": format!("src/f{i:02}.rs")
-            })
-        })
-        .collect();
-    f.fns.insert("sql_write_set_overlap".into(), json!(many));
-    let capped = run(&mut f, &Call::SqlBrief);
-    assert_eq!(capped["write_set_overlaps"].as_array().unwrap().len(), 50);
-
-    // Refusal from `ont fn` propagates cleanly.
-    let mut f_err = F::empty();
-    f_err.refuse = Some(("fn", json!({"code": "not_granted"})));
-    let err = execute(&mut f_err, None, &Call::SqlBrief).unwrap_err();
-    assert_eq!(ap::store::code(&err), "not_granted");
-}
-
-// spec: specs/ap/status.md#R58
-#[test]
-fn r58_sql_brief_includes_next_units_queue() {
-    let mut f = F::empty();
-    f.fns.insert("sql_work_brief".into(), json!([]));
-    f.fns.insert("sql_route_model".into(), json!([]));
-    f.fns.insert("sql_write_set_overlap".into(), json!([]));
-    let row = |pos: u64, unit: &str, decision: &str, constraint: &str, blocker: &str| {
-        json!({"unit": unit, "intent": "i-1", "wave": "w-1", "repository": "o/r", "priority": 1,
-            "ready_at": format!("2026-12-15T00:00:0{pos}Z"), "decision": decision,
-            "constraint": constraint, "blocker": blocker, "queue_pos": pos})
-    };
-    let queue = json!([
-        row(1, "u-old", "start_now", "", ""),
-        row(2, "u-young", "wait", "write_set_wait", "u-old"),
-        row(3, "u-held", "wait", "held", "hold-1\nx"),
-        row(4, "u-pool", "wait", "pool_soft", "quota-claude"),
-    ]);
-    f.fns.insert("sql_next_units".into(), queue.clone());
-    let v = execute(&mut f, None, &Call::SqlBrief).unwrap();
-    assert_eq!(f.calls[3].0, vec!["fn", "sql_next_units"]);
-    assert_eq!(f.calls[3].1, json!({"parameters": {}}));
-    assert_eq!(f.calls[4].0, vec!["fn", "sql_service_health"]);
-    assert_eq!(f.calls[4].1, json!({"parameters": {}}));
-    assert_eq!(f.calls.len(), 5);
-    // The rows as the store gives them, in its order, whole.
-    assert_eq!(v["next_units"], queue);
-    let members: BTreeSet<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(
-        members,
-        BTreeSet::from([
-            "intents",
-            "intents_total",
-            "active_holds",
-            "open_findings",
-            "top_pool",
-            "routes",
-            "routes_total",
-            "write_set_overlaps",
-            "next_units",
-            "services",
-            "services_total",
-            "services_unhealthy"
-        ])
-    );
-    let rendered = text_of(&Call::SqlBrief, &v);
-    let next: Vec<&str> = rendered
-        .lines()
-        .filter(|l| l.starts_with("next "))
-        .collect();
-    assert_eq!(
-        next,
-        [
-            "next 1 u-old [i-1] start_now ready 2026-12-15T00:00:01Z",
-            "next 2 u-young [i-1] wait write_set_wait on u-old ready 2026-12-15T00:00:02Z",
-            "next 3 u-held [i-1] wait held on hold-1 x ready 2026-12-15T00:00:03Z",
-            "next 4 u-pool [i-1] wait pool_soft on quota-claude ready 2026-12-15T00:00:04Z",
-        ],
-        "{rendered}"
-    );
-    // An empty queue prints no line.
-    f.fns.insert("sql_next_units".into(), json!([]));
-    let empty = run(&mut f, &Call::SqlBrief);
-    assert_eq!(empty["next_units"], json!([]));
-    assert!(!text_of(&Call::SqlBrief, &empty).contains("next "));
-    // A store whose schema has no `sql_next_units` (before version 43): null and the rest of the packet.
-    f.fns.remove("sql_next_units");
-    let old = run(&mut f, &Call::SqlBrief);
-    assert_eq!(old["next_units"], Value::Null);
-    assert_eq!(old["write_set_overlaps"], json!([]));
-    assert!(
-        text_of(&Call::SqlBrief, &old).ends_with("next unreadable\n"),
-        "{}",
-        text_of(&Call::SqlBrief, &old)
-    );
-    // Any other refusal of the function is the verb's.
-    f.fn_refusals
-        .insert("sql_next_units".into(), json!({"code": "not_granted"}));
-    let err = execute(&mut f, None, &Call::SqlBrief).unwrap_err();
-    assert_eq!(ap::store::code(&err), "not_granted");
-}
-
-// spec: specs/ap/status.md#R58
-// spec: specs/ap/policy.md#R24
-#[test]
-fn shared_docs_are_no_overlap_in_the_brief() {
-    let mut f = F::empty();
-    f.fns.insert("sql_work_brief".into(), json!([]));
-    f.fns.insert("sql_route_model".into(), json!([]));
-    let row = |unit: &str, other: &str, pattern: &str| {
-        json!({"unit": unit, "other_unit": other, "intent": "i-1", "other_intent": "i-2",
-            "state": "ready", "other_state": "running", "pattern": pattern})
-    };
-    let rows = json!([
-        row("u-a", "u-b", "crates/ap/README.md"),
-        row("u-a", "u-b", "crates/ap/src/**"),
-        row("u-c", "u-d", "deploy/README.md"),
-        row("u-e", "u-f", "docs/x.md"),
-    ]);
-    f.fns.insert("sql_write_set_overlap".into(), rows.clone());
-    // Without a policy every row is read as before.
-    let v = run(&mut f, &Call::SqlBrief);
-    assert_eq!(v["write_set_overlaps"].as_array().unwrap().len(), 3, "{v}");
-    let policy = json!({"repositories": {
-        "o/r": {"clone": "/srv/r", "shared_docs": ["crates/ap/README.md", "deploy/README.md"]},
-        "o/s": {"clone": "/srv/s"}}});
-    f.policy = Some("/etc/invented-policy.json".into());
-    f.files
-        .insert("/etc/invented-policy.json".into(), policy.to_string());
-    let v = run(&mut f, &Call::SqlBrief);
-    assert_eq!(f.calls.len(), 5, "the five functions, no more");
-    assert_eq!(
-        v["write_set_overlaps"],
-        json!([
-            row("u-a", "u-b", "crates/ap/src/**"),
-            row("u-e", "u-f", "docs/x.md")
-        ])
-    );
-    let rendered = text_of(&Call::SqlBrief, &v);
-    assert!(!rendered.contains("README"), "{rendered}");
-    // A policy that cannot be read leaves every row.
-    f.files
-        .insert("/etc/invented-policy.json".into(), "not json".into());
-    let v = run(&mut f, &Call::SqlBrief);
-    assert_eq!(v["write_set_overlaps"].as_array().unwrap().len(), 3, "{v}");
-}
-
-// spec: specs/ap/status.md#R58
-#[test]
-fn r58_sql_brief_caps_intents_routes_and_text_lines() {
-    let mut f = F::empty();
-    let intent_row = |i: usize, draft: u64, owing: u64, holds: u64, findings: u64| {
-        json!({
-            "intent_key": format!("intent-{i:02}"),
-            "status": "confirmed",
-            "outcome": format!("outcome {i}"),
-            "units_merged": i,
-            "units_draft": draft,
-            "units_owing_use": owing,
-            "active_holds": holds,
-            "open_findings": findings,
-        })
-    };
-    let route_row = |i: usize| {
-        json!({
-            "pool_key": format!("pool-{i:02}"),
-            "tier_rank": i + 1,
-            "recommended_tier": "frontier_high",
-            "remaining_pct": 90 - i * 10,
-            "route_reason": format!("reason_{i}"),
-        })
-    };
-
-    // 10 intents (row 0 holds active_holds=2/open_findings=5 but is inactive; rows 7, 8, 9 are active).
-    let intents_10: Vec<Value> = (0..10)
-        .map(|i| match i {
-            0 => intent_row(i, 0, 0, 2, 5),
-            7 => intent_row(i, 1, 0, 0, 0),
-            8 => intent_row(i, 0, 2, 0, 0),
-            9 => intent_row(i, 1, 1, 0, 0),
-            _ => intent_row(i, 0, 0, 0, 0),
-        })
-        .collect();
-    let routes_6: Vec<Value> = (0..6).map(route_row).collect();
-    let overlaps_50: Vec<Value> = (0..50)
-        .map(|i| {
-            json!({
-                "unit": format!("u-{i:02}"),
-                "other_unit": format!("v-{i:02}"),
-                "intent": "i-1",
-                "other_intent": "i-2",
-                "state": "ready",
-                "other_state": "running",
-                "pattern": format!("src/f{i:02}.rs"),
-            })
-        })
-        .collect();
-    let next_20: Vec<Value> = (0..20)
-        .map(|i| {
-            json!({
-                "unit": format!("n-{i:02}"),
-                "intent": "i-1",
-                "wave": "w-1",
-                "repository": "o/r",
-                "priority": 1,
-                "ready_at": format!("2026-12-15T00:00:{i:02}Z"),
-                "decision": if i == 0 { "start_now" } else { "wait" },
-                "constraint": if i == 0 { "" } else { "held" },
-                "blocker": if i == 0 { "" } else { "h-1" },
-                "queue_pos": i + 1,
-            })
-        })
-        .collect();
-
-    f.fns.insert("sql_work_brief".into(), json!(intents_10));
-    f.fns.insert("sql_route_model".into(), json!(routes_6));
-    f.fns
-        .insert("sql_write_set_overlap".into(), json!(overlaps_50));
-    f.fns.insert("sql_next_units".into(), json!(next_20));
-
-    let v = execute(&mut f, None, &Call::SqlBrief).unwrap();
-    assert_eq!(v["intents_total"], 10);
-    assert_eq!(v["intents"].as_array().unwrap().len(), 6);
-    assert_eq!(v["active_holds"], 2);
-    assert_eq!(v["open_findings"], 5);
-    let shown_keys: Vec<&str> = v["intents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["intent_key"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        shown_keys,
-        [
-            "intent-07",
-            "intent-08",
-            "intent-09",
-            "intent-00",
-            "intent-01",
-            "intent-02"
-        ]
-    );
-    assert_eq!(v["routes_total"], 6);
-    assert_eq!(v["routes"].as_array().unwrap().len(), 3);
-    assert_eq!(v["top_pool"]["pool_key"], "pool-00");
-    assert_eq!(v["top_pool"], v["routes"][0]);
-
-    let rendered = text_of(&Call::SqlBrief, &v);
-    let line_count = rendered.lines().count();
-    assert!(
-        line_count <= 40,
-        "expected <= 40 lines, got {line_count}:\n{rendered}"
-    );
-    assert!(rendered.contains("intents (+4 more)\n"), "{rendered}");
-    assert!(rendered.contains("routes (+3 more)\n"), "{rendered}");
-    assert!(
-        rendered.contains("wait: 19 waiting, 1 start_now; owed: 3 units_owing_use\n"),
-        "{rendered}"
-    );
-    assert!(rendered.contains("overlaps (+"), "{rendered}");
-    assert!(rendered.contains("next (+"), "{rendered}");
-
-    // Under-cap fixtures keep exact order and omit truncation markers.
-    let intents_3: Vec<Value> = (0..3).map(|i| intent_row(i, 0, 0, 0, 0)).collect();
-    let routes_2: Vec<Value> = (0..2).map(route_row).collect();
-    f.fns.insert("sql_work_brief".into(), json!(intents_3));
-    f.fns.insert("sql_route_model".into(), json!(routes_2));
-    f.fns.insert("sql_write_set_overlap".into(), json!([]));
-    f.fns.insert("sql_next_units".into(), json!([]));
-
-    let under = execute(&mut f, None, &Call::SqlBrief).unwrap();
-    assert_eq!(under["intents_total"], 3);
-    assert_eq!(under["routes_total"], 2);
-    let under_keys: Vec<&str> = under["intents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["intent_key"].as_str().unwrap())
-        .collect();
-    assert_eq!(under_keys, ["intent-00", "intent-01", "intent-02"]);
-    let under_text = text_of(&Call::SqlBrief, &under);
-    assert!(!under_text.contains("more)"), "{under_text}");
-    assert!(!under_text.contains("wait:"), "{under_text}");
-    assert!(!under_text.contains("owed:"), "{under_text}");
-}
-
-// spec: specs/ap/status.md#R58
-#[test]
-fn r58_sql_brief_reports_service_health() {
-    let svc = |name: &str, outcome: &str, silent: bool, reasons: &str, repeated: &str| {
-        json!({
-            "service": name,
-            "last_outcome": outcome,
-            "last_ended_at": "2026-12-19T00:10:00Z",
-            "last_ok_at": "2026-12-18T23:00:00Z",
-            "next_due_by": "2026-12-19T00:20:00Z",
-            "silent": silent,
-            "failed_reasons": reasons,
-            "repeated_failed_reasons": repeated,
-        })
-    };
-
-    // (a) unknown_function -> services/services_total/services_unhealthy are null.
-    let mut f = F::empty();
-    f.fns.insert("sql_work_brief".into(), json!([]));
-    f.fns.insert("sql_route_model".into(), json!([]));
-    f.fns.insert("sql_write_set_overlap".into(), json!([]));
-    f.fns.insert("sql_next_units".into(), json!([]));
-    let old = run(&mut f, &Call::SqlBrief);
-    assert_eq!(old["services"], Value::Null);
-    assert_eq!(old["services_total"], Value::Null);
-    assert_eq!(old["services_unhealthy"], Value::Null);
-    let old_text = text_of(&Call::SqlBrief, &old);
-    assert!(old_text.contains("services=unreadable\n"), "{old_text}");
-    assert!(!old_text.contains("\nservice "), "{old_text}");
-
-    // (b) Unhealthy services (degraded/failed/silent) rendered even with 0 open intents.
-    f.fns.insert(
-        "sql_service_health".into(),
-        json!([
-            svc(
-                "ap-deliver.service",
-                "degraded",
-                false,
-                "pc_sync",
-                "pc_sync"
-            ),
-            svc("ap-merge.service", "ok", false, "", ""),
-            svc(
-                "ont-backup.service",
-                "failed",
-                false,
-                "remote_copy\nerr",
-                ""
-            ),
-            svc("ap-watch.service", "ok", true, "", ""),
-        ]),
-    );
-    let v = run(&mut f, &Call::SqlBrief);
-    assert_eq!(v["intents"], json!([]));
-    assert_eq!(v["services_total"], 4);
-    assert_eq!(v["services_unhealthy"], 3);
-    let bad_names: Vec<&str> = v["services"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["service"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        bad_names,
-        [
-            "ap-deliver.service",
-            "ont-backup.service",
-            "ap-watch.service"
-        ]
-    );
-    let rendered = text_of(&Call::SqlBrief, &v);
-    assert!(rendered.contains("intents=0 "), "{rendered}");
-    assert!(rendered.contains("services=3/4\n"), "{rendered}");
-    assert!(
-        rendered.contains(
-            "service ap-deliver.service degraded reasons=pc_sync repeated=pc_sync ended=2026-12-19T00:10:00Z\n"
-        ),
-        "{rendered}"
-    );
-    assert!(
-        rendered.contains(
-            "service ont-backup.service failed reasons=remote_copy err ended=2026-12-19T00:10:00Z\n"
-        ),
-        "{rendered}"
-    );
-    assert!(
-        rendered.contains("service ap-watch.service ok silent ended=2026-12-19T00:10:00Z\n"),
-        "{rendered}"
-    );
-    assert!(!rendered.contains("ap-merge.service"), "{rendered}");
-
-    // (c) Healthy-only services stay compact/bounded (empty array, no per-service lines).
-    f.fns.insert(
-        "sql_service_health".into(),
-        json!([
-            svc("ap-deliver.service", "ok", false, "", ""),
-            svc("ont-backup.service", "ok", false, "", ""),
-        ]),
-    );
-    let healthy = run(&mut f, &Call::SqlBrief);
-    assert_eq!(healthy["services"], json!([]));
-    assert_eq!(healthy["services_total"], 2);
-    assert_eq!(healthy["services_unhealthy"], 0);
-    let healthy_text = text_of(&Call::SqlBrief, &healthy);
-    assert!(healthy_text.contains("services=0/2\n"), "{healthy_text}");
-    assert!(!healthy_text.contains("\nservice "), "{healthy_text}");
-
-    // Cap unhealthy services to 6 and emit truncation marker.
-    let many: Vec<Value> = (0..8)
-        .map(|i| svc(&format!("svc-{i:02}.service"), "failed", false, "boom", ""))
-        .collect();
-    f.fns.insert("sql_service_health".into(), json!(many));
-    let capped = run(&mut f, &Call::SqlBrief);
-    assert_eq!(capped["services"].as_array().unwrap().len(), 6);
-    assert_eq!(capped["services_total"], 8);
-    assert_eq!(capped["services_unhealthy"], 8);
-    let capped_text = text_of(&Call::SqlBrief, &capped);
-    assert!(capped_text.contains("services=8/8\n"), "{capped_text}");
-    assert!(
-        capped_text.contains("services (+2 more)\n"),
-        "{capped_text}"
-    );
-    assert!(capped_text.lines().count() <= 40, "{capped_text}");
-
-    // Any refusal other than unknown_function passes through.
-    f.fn_refusals
-        .insert("sql_service_health".into(), json!({"code": "not_granted"}));
-    let err = execute(&mut f, None, &Call::SqlBrief).unwrap_err();
-    assert_eq!(ap::store::code(&err), "not_granted");
-}
-
-// spec: specs/ap/status.md#R55
-#[test]
-fn sql_brief_marks_any_non_ok_or_silent_service_degraded() {
-    let svc = |name: &str, outcome: &str, silent: bool| {
-        json!({
-            "service": name,
-            "last_outcome": outcome,
-            "last_ended_at": "2026-12-20T00:10:00Z",
-            "last_ok_at": "2026-12-19T23:00:00Z",
-            "next_due_by": "2026-12-20T00:20:00Z",
-            "silent": silent,
-            "failed_reasons": "",
-            "repeated_failed_reasons": "",
-        })
-    };
-    let mut f = F::empty();
-    f.fns.insert("sql_work_brief".into(), json!([]));
-    f.fns.insert("sql_route_model".into(), json!([]));
-    f.fns.insert("sql_write_set_overlap".into(), json!([]));
-    f.fns.insert("sql_next_units".into(), json!([]));
-    f.fns.insert(
-        "sql_service_health".into(),
-        json!([
-            svc("ap-deliver.service", "stale", false),
-            svc("ap-watch.service", "ok", true),
-            svc("ap-merge.service", "ok", false),
-        ]),
-    );
-    let v = run(&mut f, &Call::SqlBrief);
-    assert_eq!(v["services_total"], 3);
-    assert_eq!(v["services_unhealthy"], 2);
-    let rows = v["services"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0]["service"], "ap-deliver.service");
-    assert_eq!(rows[0]["service_degraded"], true);
-    assert_eq!(rows[1]["service"], "ap-watch.service");
-    assert_eq!(rows[1]["service_degraded"], true);
-}
-
-// spec: specs/ap/status.md#R58
-#[test]
-fn sql_brief_ignores_uninstalled_services() {
-    let svc = |name: &str, outcome: &str, silent: bool| {
-        json!({
-            "service": name,
-            "last_outcome": outcome,
-            "last_ended_at": "2026-12-20T00:10:00Z",
-            "last_ok_at": "2026-12-19T23:00:00Z",
-            "next_due_by": "2026-12-20T00:20:00Z",
-            "silent": silent,
-            "failed_reasons": "",
-            "repeated_failed_reasons": "",
-        })
-    };
-    let mut f = F::empty();
-    f.installed_units = Some(BTreeSet::from([
-        "ap-deliver.service".into(),
-        "ap-watch.service".into(),
-    ]));
-    f.fns.insert("sql_work_brief".into(), json!([]));
-    f.fns.insert("sql_route_model".into(), json!([]));
-    f.fns.insert("sql_write_set_overlap".into(), json!([]));
-    f.fns.insert("sql_next_units".into(), json!([]));
-    f.fns.insert(
-        "sql_service_health".into(),
-        json!([
-            svc("ap-deliver.service", "ok", false),
-            svc("ap-watch.service", "ok", true),
-            svc("ap-disk-auto-prune.service", "ok", true),
-        ]),
-    );
-    let v = run(&mut f, &Call::SqlBrief);
-    assert_eq!(v["services_total"], 2, "{v}");
-    assert_eq!(v["services_unhealthy"], 1, "{v}");
-    let rows = v["services"].as_array().unwrap();
-    assert_eq!(rows.len(), 1, "{v}");
-    assert_eq!(rows[0]["service"], "ap-watch.service");
-    let rendered = text_of(&Call::SqlBrief, &v);
-    assert!(rendered.contains("services=1/2\n"), "{rendered}");
-    assert!(
-        !rendered.contains("ap-disk-auto-prune.service"),
-        "{rendered}"
-    );
-}
-
 fn merged(f: &mut F, key: &str, repository: &str, pr: u64, queued: &str, more: Value) {
     let mut fields = json!({"repository": repository, "pull_request": pr, "queued_at": queued,
         "status": "closed", "outcome": "landed", "check_conclusion": "success", "merged_commit": "c1",
@@ -5822,713 +5267,591 @@ fn r62_a_unit_is_answered_short_with_its_stop_and_its_last_review() {
     );
 }
 
-// ---- the first answer of a session (R63 to R66) ----
+// ---- the first answer of a session (R63, R64, R66) ----
 
-fn front_row(section: &str, key: &str, text: &str, at: &str) -> Value {
-    json!({"section": section, "key": key, "text": text, "at": at, "rank": 1})
-}
-/// The answer of `ap status` in `dir` for a store whose `sql_front_door` answers `rows` and holds no
-/// units outside those rows.
-fn front(rows: &[Value], dir: &str) -> (F, Vec<String>) {
-    let mut f = fixture();
-    f.objects.retain(|(t, _), _| t != "unit");
-    f.fns.insert("sql_front_door".into(), json!(rows));
-    f.cwd = Some(dir.into());
-    let lines = brief_of(&mut f, &Call::Open(None));
-    (f, lines)
-}
 fn bytes_of(lines: &[String]) -> usize {
     lines.iter().map(|l| l.len() + 1).sum()
 }
 
-// spec: specs/ap/status.md#R63
-#[test]
-fn r63_the_first_answer_is_one_call_and_its_sections_in_order() {
-    let rows = [
-        front_row(
-            "intent",
-            "beta-index",
-            "install the reader (criteria: 1 open, 2 passed)",
-            "2026-11-17T10:00:00Z",
-        ),
-        front_row(
-            "intent",
-            "alpha-report",
-            "write\nthe page",
-            "2026-11-14T10:00:00Z",
-        ),
-        front_row(
-            "owner",
-            "q-old",
-            "question: Which way?",
-            "2026-11-10T09:00:00Z",
-        ),
-        front_row(
-            "broken",
-            "act-rq-1",
-            "pull request 9 of o/r did not land: failed",
-            "2026-11-17T11:15:00Z",
-        ),
-        front_row(
-            "hold",
-            "act-rq-2",
-            "Use of the stage key",
-            "2026-11-17T11:59:30Z",
-        ),
-        front_row("more", "intent", "3 not shown", ""),
-        front_row(
-            "more",
-            "finding",
-            "21 not shown, 12 of them to act on: ont fn sql_decisions_due",
-            "",
-        ),
-    ];
-    let (f, lines) = front(&rows, "/w/one");
-    assert_eq!(
-        lines,
-        [
-            "next steps of the open intents:",
-            "beta-index 2h: install the reader (criteria: 1 open, 2 passed)",
-            "alpha-report 3d: write the page",
-            "waits for the owner:",
-            "q-old 7d: question: Which way?",
-            "broken:",
-            "- 45m: pull request 9 of o/r did not land: failed",
-            "active holds:",
-            "- 0m: Use of the stage key",
-            "installed: the last delivery ended current at 2026-11-17T11:30:00Z, main 0123abc",
-            "left out: intent: 3 not shown; finding: 21 not shown, 12 of them to act on: ont fn sql_decisions_due. Everything: ap status --all; one: ap status <key>",
-        ]
-    );
-    // `sql_front_door` is asked first with the working directory, or the one named.
-    assert_eq!(f.calls[0].0, ["fn", "sql_front_door"]);
-    assert_eq!(f.calls[0].1, json!({"parameters": {"directory": "/w/one"}}));
-    let mut f = f;
-    run(&mut f, &Call::Open(Some("/w/two".into())));
-    assert_eq!(f.calls[0].1["parameters"]["directory"], "/w/two");
-    // A section without a row says so, and a host without a record of delivery too.
-    f.fns.insert("sql_front_door".into(), json!([]));
-    f.files.remove(LAST);
-    assert_eq!(
-        brief_of(&mut f, &Call::Open(None)),
-        [
-            "next steps of the open intents: none",
-            "waits for the owner: none",
-            "broken: none",
-            "active holds: none",
-            "installed: no record of a delivery can be read here",
-            "left out: nothing. Everything: ap status --all; one: ap status <key>",
-        ]
-    );
-    // While `sql_front_door` does not return units, stopped units still appear under `broken`, and
-    // accepted units and owed uses are counted in `left out:`.
-    let mut fu = fixture();
-    unit(
-        &mut fu,
-        "u-owed",
-        "merged",
-        json!({"intent": oid("intent", "beta-index"), "use": "run the command"}),
-    );
-    fu.fns.insert("sql_front_door".into(), json!([]));
-    fu.cwd = Some("/w/one".into());
-    let ulines = brief_of(&mut fu, &Call::Open(None));
-    assert!(
-        ulines.contains(&"u-stop 3h: unit stopped: ci_failed".to_owned()),
-        "{ulines:#?}"
-    );
-    assert!(
-        ulines
-            .last()
-            .unwrap()
-            .contains("unit: 1 accepted, 1 owed use"),
-        "{ulines:#?}"
-    );
-    // When `sql_front_door` already includes the stopped unit and unit count, neither is duplicated.
-    fu.fns.insert(
-        "sql_front_door".into(),
-        json!([
-            front_row(
-                "broken",
-                "u-stop",
-                "unit stopped: ci_failed",
-                "2026-11-17T09:00:00Z"
-            ),
-            front_row("more", "unit", "1 accepted, 1 owed use", ""),
-        ]),
-    );
-    let ulines = brief_of(&mut fu, &Call::Open(None));
-    assert_eq!(
-        ulines.iter().filter(|l| l.starts_with("u-stop ")).count(),
-        1,
-        "{ulines:#?}"
-    );
-    assert_eq!(
-        ulines.last().unwrap().matches("unit:").count(),
-        1,
-        "{ulines:#?}"
-    );
-    // When `sql_units_owing_use` is present on the store, its rows give the owed-use count directly;
-    // any error other than `unknown_function` is returned rather than hidden.
-    fu.fns.insert("sql_front_door".into(), json!([]));
-    fu.fns.insert(
-        "sql_units_owing_use".into(),
-        json!([{"unit_key": "u-1"}, {"unit_key": "u-2"}]),
-    );
-    let ulines = brief_of(&mut fu, &Call::Open(None));
-    assert!(
-        ulines
-            .last()
-            .unwrap()
-            .contains("unit: 1 accepted, 2 owed use"),
-        "{ulines:#?}"
-    );
-    fu.fns.remove("sql_units_owing_use");
-    fu.fn_refusals
-        .insert("sql_units_owing_use".into(), json!({"code": "not_granted"}));
-    let e = refusal(&mut fu, &Call::Open(None));
-    assert_eq!(ap::store::code(&e), "not_granted");
-    // A working directory that cannot be read is `io_error`; an answer that is no list is unreadable.
-    f.cwd = None;
-    let e = refusal(&mut f, &Call::Open(None));
-    assert_eq!((e.code, e.field.as_str()), ("io_error", "directory"));
-    f.fns.insert("sql_front_door".into(), json!("a word"));
-    let e = refusal(&mut f, &Call::Open(Some("/w".into())));
-    assert_eq!(e.code, "store_answer_unreadable");
+fn question(f: &mut F, key: &str, state: &str, to: &str, asked_at: &str, text: &str, more: Value) {
+    let mut o = json!({
+        "from": "lead",
+        "state": state,
+        "to": to,
+        "class": "clarification",
+        "text": text,
+        "asked_at": asked_at,
+    });
+    for (k, v) in more.as_object().unwrap() {
+        o[k] = v.clone();
+    }
+    f.put("question", key, o);
 }
 
-// spec: specs/ap/status.md#R64
-#[test]
-fn r64_the_first_answer_stays_under_two_kilobytes_and_counts_what_it_leaves_out() {
-    let step = "\u{3042}".repeat(50) + " and so on (criteria: 1 open, 2 passed)";
-    let many = |section: &str, n: usize| -> Vec<Value> {
-        let row = |i| {
-            front_row(
-                section,
-                &format!("{section}-{i:02}"),
-                &step,
-                "2026-11-17T10:00:00Z",
-            )
-        };
-        (0..n).map(row).collect()
-    };
-    let with = |intents: usize| {
-        [
-            many("intent", intents),
-            many("owner", 9),
-            many("broken", 20),
-            many("hold", 5),
-        ]
-        .concat()
-    };
-    let shown = |lines: &[String], section: &str| {
-        lines
-            .iter()
-            .filter(|l| l.starts_with(&format!("{section}-")))
-            .count()
-    };
-    // At the work root: all five holds stay shown, at least three of owner and broken, and fourteen
-    // intents fit inside 2,048 bytes (the 15th intent yields to holds 4 and 5).
-    let root = fixture().work_root().to_str().unwrap().to_owned();
-    let (_, lines) = front(&with(15), &root);
-    assert!(bytes_of(&lines) <= 2048, "{} {lines:?}", bytes_of(&lines));
-    assert_eq!(shown(&lines, "intent"), 14);
-    assert_eq!(shown(&lines, "hold"), 5);
-    assert!(
-        !lines.last().unwrap().contains("hold:"),
-        "{}",
-        lines.last().unwrap()
-    );
-    for (section, all) in [("owner", 9), ("broken", 20)] {
-        let n = shown(&lines, section);
-        assert!(n >= 3, "{section} {n}");
-        let last = lines.last().unwrap();
-        let left = format!("{section}: {} not shown", all - n);
-        assert_eq!(last.contains(&left), n < all, "{last}");
+/// A work root on disk with the homes of three programs, and a fake whose table names them.
+struct Desk(std::path::PathBuf);
+impl Drop for Desk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
-    assert!(lines[1].ends_with("..."), "{}", lines[1]);
-    // In a task directory the first intents, which are its own, keep their whole step and criteria.
-    let (_, lines) = front(&with(15), &format!("{root}/ws-one/wt/x"));
-    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
-    assert!(
-        lines[1..=4]
-            .iter()
-            .all(|l| l.ends_with("(criteria: 1 open, 2 passed)"))
-    );
-    let n = shown(&lines, "intent");
-    assert!((4..15).contains(&n), "{n}");
-    assert!(
-        lines
-            .last()
-            .unwrap()
-            .contains(&format!("intent: {} not shown", 15 - n))
-    );
-    // Whatever the store holds.
-    let (_, lines) = front(&[with(50), with(50)].concat(), &root);
-    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
-    // A section with omitted rows but zero shown rows never claims `none`; an unknown section whose
-    // key matches a section name is not miscounted into `out`; and `left out:` counts dropped entries.
-    let rows = [
-        front_row("more", "owner", "3 not shown", ""),
-        front_row("unexpected", "broken", "something odd", ""),
-        front_row(
-            "more",
-            "finding",
-            "21 not shown, 12 of them to act on: ont fn sql_decisions_due",
-            "",
-        ),
-        front_row(
-            "more",
-            "decision",
-            "4 due to be judged: ont fn sql_decisions_due",
-            "",
-        ),
-        front_row("more", "alpha", &"x".repeat(80), ""),
-        front_row("more", "beta", &"y".repeat(80), ""),
-    ];
-    let (_, lines) = front(&rows, &root);
-    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
-    assert!(
-        lines.contains(&"waits for the owner: 3 not shown".to_owned()),
-        "{lines:?}"
-    );
-    assert!(
-        lines.contains(&"broken: none".to_owned()),
-        "unknown section must not count as broken: {lines:?}"
-    );
-    let last = lines.last().unwrap();
-    assert!(last.contains("owner: 3 not shown"), "{last}");
-    assert!(last.contains("broken: something odd"), "{last}");
-    assert!(last.contains("; (+2 more). Everything:"), "{last}");
 }
-
-// spec: specs/ap/status.md#R63
-// spec: specs/ap/status.md#R64
-// spec: specs/ap/status.md#R65
-#[test]
-fn active_holds_are_never_dropped_and_include_subjectless_holds() {
-    let root = fixture().work_root().to_str().unwrap().to_owned();
-    let long_text = "x".repeat(120);
-    let many = |section: &str, n: usize, text: &str| -> Vec<Value> {
-        (0..n)
-            .map(|i| {
-                front_row(
-                    section,
-                    &format!("{section}-{i:02}"),
-                    text,
-                    "2026-11-17T10:00:00Z",
-                )
-            })
-            .collect()
-    };
-    let count_prefix =
-        |lines: &[String], prefix: &str| lines.iter().filter(|l| l.starts_with(prefix)).count();
-    let hold_bytes = |lines: &[String]| -> usize {
-        lines
-            .iter()
-            .filter(|l| l.starts_with("hold-"))
-            .map(|l| l.len() + 1)
-            .sum()
-    };
-
-    // Five holds beside many broken, owner, and intent rows: all five shown with their effects.
-    let five = [
-        many("intent", 15, &long_text),
-        many("owner", 9, &long_text),
-        many("broken", 20, &long_text),
-        (0..5)
-            .map(|i| {
-                front_row(
-                    "hold",
-                    &format!("hold-{i:02}"),
-                    &format!("effect-{i:02} {}", "h".repeat(80)),
-                    "2026-11-17T10:00:00Z",
-                )
-            })
-            .collect(),
-    ]
-    .concat();
-    let (_, lines) = front(&five, &root);
-    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
-    assert_eq!(count_prefix(&lines, "hold-"), 5, "{lines:#?}");
-    for i in 0..5 {
-        let line = lines
-            .iter()
-            .find(|l| l.starts_with(&format!("hold-{i:02} ")))
-            .unwrap();
-        assert!(line.contains(&format!("effect-{i:02}")), "{line}");
-        assert!(line.len() + 1 >= 64, "{line}");
-    }
-    assert!(
-        !lines.last().unwrap().contains("hold:"),
-        "{}",
-        lines.last().unwrap()
-    );
-
-    // Twenty holds beside many broken, owner, and intent rows: all twenty shown within 2,048 bytes.
-    let twenty = [
-        many("intent", 15, &long_text),
-        many("owner", 9, &long_text),
-        many("broken", 20, &long_text),
-        many("hold", 20, &format!("eff {}", "h".repeat(80))),
-    ]
-    .concat();
-    let (_, lines) = front(&twenty, &root);
-    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
-    assert_eq!(count_prefix(&lines, "hold-"), 20, "{lines:#?}");
-    assert!(
-        !lines.last().unwrap().contains("hold:"),
-        "{}",
-        lines.last().unwrap()
-    );
-
-    // When `sql_front_door` emits a `more` row for `hold` (e.g. 25 active holds > limit 20), all
-    // active holds are read directly from the store, including holds without a subject.
-    let mut f = fixture();
-    f.objects.retain(|(t, _), _| t != "unit" && t != "hold");
-    let hold_effect = |i: usize| {
-        if i.is_multiple_of(5) {
-            format!("subjectless-{i:02} {}", "h".repeat(80))
-        } else {
-            format!("scoped-{i:02} {}", "h".repeat(80))
+impl Desk {
+    fn new(f: &mut F) -> Self {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("ap-brief-{}-{n}", std::process::id()));
+        let desk = Self(root);
+        for d in ["loom/wt", "loom-old/wt", "class", "talk", "hub", "lead"] {
+            std::fs::create_dir_all(desk.0.join(d)).unwrap();
         }
-    };
-    for i in 0..25 {
-        let more = if i % 5 == 0 {
-            json!({"effect": hold_effect(i)})
-        } else {
-            json!({"subject": oid("intent", "beta-index"), "effect": hold_effect(i)})
+        let row = |name: &str, also: &[&str], intent: &str, data: &str| {
+            let also: Vec<String> = also.iter().map(|a| desk.at(a)).collect();
+            json!({"name": name, "directory": desk.at(name), "also": also, "intent": intent,
+                "repositories": [format!("{name}-app")], "data": data, "copy": "open"})
         };
-        hold(
-            &mut f,
-            &format!("hold-{i:02}"),
-            "active",
-            "2026-11-17T10:00:00Z",
-            more,
+        let rows = json!([
+            row("loom", &["loom-old"], "loom-goal", "none"),
+            row("class", &["talk"], "class", "pupils"),
+            row("hub", &["lead"], "hub", "none"),
+        ]);
+        f.files.insert(TABLE.into(), rows.to_string());
+        f.programs = Some(TABLE.into());
+        f.work = Some(desk.0.clone());
+        f.home = Some(desk.0.join("nobody"));
+        intent(
+            f,
+            "loom-goal",
+            "confirmed",
+            json!({"directory": desk.at("loom"), "lead_session": "5e551011-dead",
+            "notes": "where it stands\nnext: weave the second thread.\ndue: 11-20 the first cloth"}),
         );
+        intent(
+            f,
+            "class",
+            "assumed",
+            json!({"directory": desk.at("class"), "notes": "next: teach."}),
+        );
+        intent(
+            f,
+            "hub",
+            "assumed",
+            json!({"directory": desk.at("hub"), "notes": "next: keep it alive."}),
+        );
+        desk
     }
-    let mut capped = [
-        many("intent", 15, &long_text),
-        many("owner", 9, &long_text),
-        many("broken", 20, &long_text),
-        (0..20)
-            .map(|i| {
-                front_row(
-                    "hold",
-                    &format!("hold-{i:02}"),
-                    &hold_effect(i),
-                    "2026-11-17T10:00:00Z",
-                )
-            })
-            .collect(),
-    ]
-    .concat();
-    capped.push(front_row("more", "hold", "5 not shown", ""));
-    f.fns.insert("sql_front_door".into(), json!(capped));
-    f.cwd = Some(root.clone());
-    let lines = brief_of(&mut f, &Call::Open(None));
-    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
-    assert_eq!(count_prefix(&lines, "hold-"), 25, "{lines:#?}");
-    assert!(
-        !lines.last().unwrap().contains("hold:"),
-        "{}",
-        lines.last().unwrap()
-    );
-    for i in (0..25).step_by(5) {
-        let line = lines
-            .iter()
-            .find(|l| l.starts_with(&format!("hold-{i:02} ")))
-            .unwrap();
-        assert!(line.contains(&format!("subjectless-{i:02}")), "{line}");
+    fn at(&self, below: &str) -> String {
+        self.0.join(below).to_str().unwrap().to_owned()
     }
-
-    // Holds alone exceeding 2,048 bytes: every hold stays shown (cut to at least 64 bytes), and
-    // everything else still obeys 2,048 bytes.
-    let thirty_five = [
-        many("intent", 10, &long_text),
-        many("owner", 10, &long_text),
-        many("broken", 10, &long_text),
-        many("hold", 35, &long_text),
-    ]
-    .concat();
-    let (_, lines) = front(&thirty_five, &root);
-    assert_eq!(count_prefix(&lines, "hold-"), 35, "{lines:#?}");
-    assert!(bytes_of(&lines) > 2048, "{}", bytes_of(&lines));
-    assert!(
-        bytes_of(&lines) - hold_bytes(&lines) <= 2048,
-        "{}",
-        bytes_of(&lines) - hold_bytes(&lines)
-    );
-    assert!(
-        !lines.last().unwrap().contains("hold:"),
-        "{}",
-        lines.last().unwrap()
-    );
-    for i in 0..35 {
-        let line = lines
-            .iter()
-            .find(|l| l.starts_with(&format!("hold-{i:02} ")))
-            .unwrap();
-        assert!(line.len() + 1 >= 64, "{line}");
-    }
-
-    // Without a hold (`sql_front_door`), the answer is byte for byte what it was.
-    let no_holds = [
-        front_row(
-            "intent",
-            "beta-index",
-            "install the reader (criteria: 1 open, 2 passed)",
-            "2026-11-17T10:00:00Z",
-        ),
-        front_row(
-            "owner",
-            "q-old",
-            "question: Which way?",
-            "2026-11-10T09:00:00Z",
-        ),
-        front_row(
-            "broken",
-            "act-rq-1",
-            "pull request 9 of o/r did not land: failed",
-            "2026-11-17T11:15:00Z",
-        ),
-    ];
-    let (_, lines) = front(&no_holds, &root);
-    assert_eq!(
-        lines,
-        [
-            "next steps of the open intents:",
-            "beta-index 2h: install the reader (criteria: 1 open, 2 passed)",
-            "waits for the owner:",
-            "q-old 7d: question: Which way?",
-            "broken:",
-            "- 45m: pull request 9 of o/r did not land: failed",
-            "active holds: none",
-            "installed: the last delivery ended current at 2026-11-17T11:30:00Z, main 0123abc",
-            "left out: nothing. Everything: ap status --all; one: ap status <key>",
-        ]
-    );
-
-    // Fallback path (no `sql_front_door`): 5 holds and 20 holds (with subjectless holds) are all
-    // shown beside many intents, questions, and findings; without a hold, `active holds: none`.
-    for hold_count in [5usize, 20usize] {
-        let mut fb = F::empty();
-        fb.cwd = Some(root.clone());
-        fb.files.insert(
-            CONFIG.into(),
-            json!({"state": "/var/lib/agent-platform/deliver"}).to_string(),
-        );
-        fb.files.insert(
-            LAST.into(),
-            json!({"at": "2026-11-17T11:30:00Z", "end": "current", "tip": "0123abc", "target": "/usr/local/bin/ap", "code": null}).to_string(),
-        );
-        for i in 0..15 {
-            intent(
-                &mut fb,
-                &format!("intent-{i:02}"),
-                "confirmed",
-                json!({"notes": format!("NEXT: {long_text}")}),
-            );
-        }
-        for i in 0..9 {
-            fb.put(
-                "question",
-                &format!("owner-{i:02}"),
-                json!({"state": "open", "to": "user", "class": "decision", "asked_at": "2026-11-17T10:00:00Z", "text": long_text}),
-            );
-        }
-        for i in 0..20 {
-            finding(
-                &mut fb,
-                &format!("broken-{i:02}"),
-                "act",
-                "open",
-                "2026-11-17T10:00:00Z",
-                json!({"summary": long_text}),
-            );
-        }
-        for i in 0..hold_count {
-            let more = if i % 2 == 0 {
-                json!({"effect": format!("nosubj-{i:02} {}", "h".repeat(80))})
-            } else {
-                json!({"subject": oid("intent", "intent-00"), "effect": format!("eff-{i:02} {}", "h".repeat(80))})
-            };
-            hold(
-                &mut fb,
-                &format!("hold-{i:02}"),
-                "active",
-                "2026-11-17T10:00:00Z",
-                more,
-            );
-        }
-        let fb_lines = brief_of(&mut fb, &Call::Open(None));
-        assert!(bytes_of(&fb_lines) <= 2048, "{}", bytes_of(&fb_lines));
-        assert_eq!(
-            count_prefix(&fb_lines, "hold-"),
-            hold_count,
-            "{fb_lines:#?}"
-        );
+    fn open(&self, f: &mut F, below: &str) -> Vec<String> {
+        let dir = self.at(below).trim_end_matches('/').to_owned();
+        let lines = brief_of(f, &Call::Open(Some(dir)));
         assert!(
-            !fb_lines.last().unwrap().contains("hold:"),
-            "{}",
-            fb_lines.last().unwrap()
+            bytes_of(&lines) <= 1500,
+            "{} bytes: {lines:#?}",
+            bytes_of(&lines)
         );
-        for i in 0..hold_count {
-            let line = fb_lines
-                .iter()
-                .find(|l| l.starts_with(&format!("hold-{i:02} ")))
-                .unwrap();
-            let want = if i % 2 == 0 {
-                format!("nosubj-{i:02}")
-            } else {
-                format!("eff-{i:02}")
-            };
-            assert!(line.contains(&want), "{line}");
-        }
+        lines
     }
-
-    let mut fb_none = F::empty();
-    fb_none.cwd = Some(root);
-    fb_none.files.insert(
-        CONFIG.into(),
-        json!({"state": "/var/lib/agent-platform/deliver"}).to_string(),
-    );
-    fb_none.files.insert(
-        LAST.into(),
-        json!({"at": "2026-11-17T11:30:00Z", "end": "current", "tip": "0123abc", "target": "/usr/local/bin/ap", "code": null}).to_string(),
-    );
-    let fb_lines = brief_of(&mut fb_none, &Call::Open(None));
-    assert_eq!(
-        fb_lines,
-        [
-            "next steps of the open intents: none",
-            "waits for the owner: none",
-            "broken: none",
-            "active holds: none",
-            "installed: the last delivery ended current at 2026-11-17T11:30:00Z, main 0123abc",
-            "left out: not read: merges and installs (no sql_front_door). Everything: ap status --all; one: ap status <key>",
-        ]
-    );
+}
+const TABLE: &str = "/etc/programs.json";
+fn said(f: &mut F, key: &str, at: &str, topic: &str, words: &str, more: Value) {
+    let mut o = json!({"topic": topic, "kind": "order", "said_at": at, "status": "current", "route": "unrouted",
+        "words_verified": true, "words": words, "reading": "invented"});
+    for (k, v) in more.as_object().unwrap() {
+        o[k] = v.clone();
+    }
+    f.put("request", key, o);
+}
+fn starting<'a>(lines: &'a [String], with: &str) -> Vec<&'a str> {
+    let all = lines.iter().map(String::as_str);
+    all.filter(|l| l.starts_with(with)).collect()
 }
 
-// spec: specs/ap/status.md#R65
+// spec: specs/ap/status.md#R63
 #[test]
-fn r65_a_store_without_the_function_is_read_by_a_search_for_each_section() {
-    let mut f = fixture();
-    let mut put = |k: &str, more: Value| {
-        let mut o = f_object(&f, "intent", k);
-        o.as_object_mut()
-            .unwrap()
-            .extend(more.as_object().unwrap().clone());
-        f.put("intent", k, o);
-    };
-    put(
-        "alpha-report",
-        json!({"directory": "/w/one/", "amended_at": "2026-11-17T09:00:00Z", "notes": "Wave 2.\nNEXT: write the page\nmore"}),
+fn r63_a_program_shows_what_is_half_done_next_held_and_his_last_words() {
+    let mut f = F::empty();
+    let desk = Desk::new(&mut f);
+    for tree in [
+        "loom/wt/ahead",
+        "loom/wt/landed",
+        "loom/wt/broken",
+        "loom-old/wt/a",
+        "loom-old/wt/b",
+    ] {
+        std::fs::create_dir_all(desk.0.join(tree)).unwrap();
+    }
+    f.trees.insert(desk.at("loom/wt/ahead"), ("c0ffee\n", ""));
+    f.trees.insert(desk.at("loom/wt/landed"), ("", ""));
+    std::fs::create_dir_all(desk.0.join("loom/try/cloth/plan.json.d")).unwrap();
+    f.files.insert(
+        desk.at("loom/try/cloth/plan.json"),
+        json!({"pieces": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}).to_string(),
     );
-    put(
-        "beta-index",
-        json!({"directory": "/w/two", "amended_at": "2026-11-17T10:00:00Z", "notes": "PARKED until the user's word."}),
+    let ledger = [
+        json!({"at": NOW - 9000, "event": "checked", "digest": "d"}),
+        json!({"at": NOW - 7500, "event": "given", "lease": "L1", "pieces": ["a", "b"]}),
+        json!({"at": NOW - 60, "event": "taken", "piece": "a", "lease": "L1"}),
+    ];
+    let ledger: Vec<String> = ledger.iter().map(Value::to_string).collect();
+    let state = desk.at("loom/try/cloth/plan.json.d/ledger.jsonl");
+    f.files.insert(state.clone(), ledger.join("\n"));
+    f.files.insert(
+        desk.at("loom/AGENTS.md"),
+        "# loom\n- For: weavers.\n- Must not: cut a thread.\n".into(),
     );
     unit(
         &mut f,
-        "u-owed",
-        "merged",
-        json!({"intent": oid("intent", "beta-index"), "use": "run the command"}),
+        "u-stop",
+        "stopped",
+        json!({"intent": oid("intent", "loom-goal")}),
     );
-    for (k, state, to, at) in [
-        ("q-new", "open", "user", "2026-11-17T09:00:00Z"),
-        ("q-old", "open", "user", "2026-11-10T09:00:00Z"),
-        ("q-lead", "open", "design_lead", "2026-11-01T09:00:00Z"),
-        ("q-done", "answered", "user", "2026-11-01T09:00:00Z"),
+    unit(
+        &mut f,
+        "u-else",
+        "stopped",
+        json!({"intent": oid("intent", "class")}),
+    );
+    // One waits for an approval of its head; the other has it, and waits for its merge.
+    for (key, class, approved) in [
+        ("u-approve", "contract", "1111111deadbeef"),
+        ("u-merge", "effect", "4be19c2deadbeef"),
     ] {
-        f.put("question", k, json!({"state": state, "to": to, "class": "decision", "asked_at": at, "text": "Which\nway?"}));
+        let more = json!({"intent": oid("intent", "loom-goal"), "class": class, "head": "4be19c2deadbeef",
+            "approved_head": approved});
+        unit(&mut f, key, "accepted", more);
     }
-    // An intent of the directory, or of one above it, comes first; then the newest. Stopped units
-    // appear under `broken`, and drafts, accepted units, owed uses, unrouted requests, hidden
-    // findings and unread merges/installs are counted in the `left out:` line.
-    f.cwd = Some("/w/one/wt".into());
-    let lines = brief_of(&mut f, &Call::Open(None));
-    assert_eq!(
-        lines[..15],
-        [
-            "next steps of the open intents:",
-            "alpha-report 3h: write the page",
-            "beta-index 2h: PARKED until the user's word.",
-            "waits for the owner:",
-            "q-old 7d: question: Which way?",
-            "q-new 3h: question: Which way?",
-            "broken:",
-            "u-stop 3h: unit stopped: ci_failed",
-            "f-urgent 3h: Summary of f-urgent.",
-            "f-act-new 1h: Summary of f-act-new.",
-            "f-act-old 4h: Summary of f-act-old.",
-            "active holds:",
-            "h-other 7h: effect of h-other",
-            "h-intent 6h: effect of h-intent",
-            "h-user 5h: effect of h-user",
-        ],
-        "{lines:#?}"
-    );
-    let last = lines.last().unwrap();
-    for expected in [
-        "draft: 1 not shown",
-        "unit: 1 accepted, 1 owed use",
-        "request: 3 unrouted",
-        "finding: 3 not shown",
-        "not read: merges and installs (no sql_front_door)",
-    ] {
-        assert!(last.contains(expected), "missing `{expected}` in `{last}`");
-    }
-    f.cwd = Some("/w".into());
-    let lines = brief_of(&mut f, &Call::Open(None));
-    assert!(lines[1].starts_with("beta-index "), "{}", lines[1]);
-    // On an empty store without `sql_front_door`, `left out:` never falsely claims `nothing`.
-    let mut empty = F::empty();
-    empty.cwd = Some("/w".into());
-    let elines = brief_of(&mut empty, &Call::Open(None));
-    let elast = elines.last().unwrap();
-    assert!(!elast.contains("left out: nothing"), "{elast}");
-    assert!(
-        elast.contains("not read: merges and installs (no sql_front_door)"),
-        "{elast}"
-    );
-    // Any text cut at 200 bytes on the fallback path ends with `...`, even when spare bytes exist.
-    let long = "a".repeat(260);
-    let utf8_long = "\u{3042}".repeat(70);
-    intent(
-        &mut empty,
-        "i-long",
-        "confirmed",
-        json!({"notes": format!("NEXT: {long}")}),
-    );
-    empty.put(
-        "question",
-        "q-long",
-        json!({"state": "open", "to": "user", "class": "decision", "asked_at": "2026-11-17T10:00:00Z", "text": long}),
-    );
     hold(
-        &mut empty,
-        "h-long",
+        &mut f,
+        "h-1",
         "active",
-        "2026-11-17T10:00:00Z",
-        json!({"effect": utf8_long}),
+        "2026-11-17T08:00:00Z",
+        json!({"effect": "start no cloud machine.", "until": "his word"}),
     );
-    let llines = brief_of(&mut empty, &Call::Open(None));
-    for prefix in ["i-long ", "q-long ", "h-long "] {
-        let line = llines
-            .iter()
-            .find(|l| l.starts_with(prefix))
-            .unwrap_or_else(|| panic!("missing {prefix} in {llines:#?}"));
-        let text = line.split_once(": ").unwrap().1;
-        assert!(text.ends_with("..."), "cut text must end with ...: {line}");
-        assert!(text.len() <= 200, "cut text over 200 bytes: {}", text.len());
+    question(
+        &mut f,
+        "q-1",
+        "open",
+        "user",
+        "2026-11-17T09:00:00Z",
+        "Blue?",
+        json!({"intent": oid("intent", "loom-goal")}),
+    );
+    question(
+        &mut f,
+        "q-2",
+        "open",
+        "user",
+        "2026-11-17T09:00:00Z",
+        "Red?",
+        json!({}),
+    );
+    said(
+        &mut f,
+        "w-1",
+        "2026-11-17T10:00:00Z",
+        "loom",
+        "make it\nblue",
+        json!({}),
+    );
+    said(
+        &mut f,
+        "w-2",
+        "2026-11-17T11:00:00Z",
+        "work",
+        "loom: and wide",
+        json!({"route": "subject", "subject": oid("intent", "loom-goal")}),
+    );
+    // Not his for certain, set aside, of another program, or too long ago.
+    said(
+        &mut f,
+        "w-3",
+        "2026-11-17T11:10:00Z",
+        "loom",
+        "an agent's",
+        json!({"words_verified": false}),
+    );
+    said(
+        &mut f,
+        "w-4",
+        "2026-11-17T11:20:00Z",
+        "loom",
+        "a remark",
+        json!({"route": "aside"}),
+    );
+    said(
+        &mut f,
+        "w-5",
+        "2026-11-17T11:30:00Z",
+        "class",
+        "a lesson",
+        json!({}),
+    );
+    said(
+        &mut f,
+        "w-6",
+        "2026-11-10T11:30:00Z",
+        "loom",
+        "long ago",
+        json!({"route": "aside"}),
+    );
+    let expected = [
+        "program: loom | intent loom-goal (confirmed, lead 5e551011 not running here) | repositories: loom-app",
+        "waits for approval (1): u-approve of 4be19c2",
+        "half done: plan cloth/plan out 2 h, 1 of 3 back | units stopped or waiting: u-merge, u-stop | 2 of 3 worktrees with work not in main (ahead, broken?) | 2 worktrees in old homes",
+        "next: weave the second thread.",
+        "due: 11-20 the first cloth",
+        "must not (until: his word): start no cloud machine",
+        "must not here: cut a thread.",
+        "questions that wait for the owner: 2, 1 of this program (ont fn sql_open_questions to=user)",
+        "his words 11-17 11:00Z: \"loom: and wide\"",
+        "his words 11-17 10:00Z: \"make it blue\"",
+        "unfiled: 2",
+        "rules: the owner's first rules bind you; read them once: ap status --rules",
+        "more: ap status <key> | ap status --all --text | ap explain <word>",
+    ];
+    // The home, a worktree in it and an old home are one program.
+    for place in ["loom", "loom/wt/ahead", "loom-old"] {
+        assert_eq!(desk.open(&mut f, place), expected, "{place}");
     }
-    // Any other refusal of the function is the verb's.
-    f.fn_refusals
-        .insert("sql_front_door".into(), json!({"code": "not_granted"}));
+    // A plan that came back is no longer out.
+    f.files.insert(
+        state,
+        format!(
+            "{}\n{}",
+            ledger.join("\n"),
+            json!({"at": NOW, "event": "back"})
+        ),
+    );
+    let lines = desk.open(&mut f, "loom");
+    assert!(!starting(&lines, "half done:")[0].contains("plan "));
+    // No lock is taken in a worktree where another session may work.
+    assert!(f.git_seen.iter().all(|a| a[0] == "--no-optional-locks"));
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_open_urgent_findings_are_shown_and_every_list_is_asked_in_bulk() {
+    let mut f = F::empty();
+    let desk = Desk::new(&mut f);
+    for (key, severity, state, seen) in [
+        ("f-old", "urgent", "open", "2026-11-17T08:00:00Z"),
+        ("f-new", "urgent", "open", "2026-11-17T10:00:00Z"),
+        ("f-mid", "urgent", "open", "2026-11-17T09:00:00Z"),
+        ("f-info", "info", "open", "2026-11-17T11:00:00Z"),
+        ("f-shut", "urgent", "closed", "2026-11-17T11:00:00Z"),
+    ] {
+        let more = json!({"summary": format!("mend {key}")});
+        finding(&mut f, key, severity, state, seen, more);
+    }
+    for place in ["loom", ""] {
+        let lines = desk.open(&mut f, place);
+        assert_eq!(
+            starting(&lines, "urgent"),
+            [
+                "urgent f-new: mend f-new",
+                "urgent f-mid: mend f-mid",
+                "urgent: 1 more: member findings of ap status --all",
+            ],
+            "{place}"
+        );
+    }
+    for kind in ["hold", "intent", "unit", "question", "finding", "request"] {
+        let asked: Vec<&Value> = f.calls.iter().map(|(_, body)| body).collect();
+        let of_kind = asked.iter().filter(|b| b["object_type"] == kind);
+        for body in of_kind.clone() {
+            assert_eq!(body["limit"], 1000, "{kind}: {body}");
+            assert!(body["select"].is_array(), "{kind}: {body}");
+            let urgent = json!({"eq": ["severity", "urgent"]});
+            let all = body["where"]["all"].as_array().unwrap();
+            assert_eq!(all.contains(&urgent), kind == "finding", "{body}");
+        }
+        assert!(of_kind.count() > 0, "{kind} is not asked");
+    }
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_a_call_from_antigravity_gets_his_words_only_where_nobodys_data_lies() {
+    let mut f = F::empty();
+    let desk = Desk::new(&mut f);
+    for (key, topic) in [("w-1", "loom"), ("w-2", "class"), ("w-3", "work")] {
+        said(
+            &mut f,
+            key,
+            "2026-11-17T10:00:00Z",
+            topic,
+            "do it",
+            json!({}),
+        );
+    }
+    for (antigravity, place, shown) in [
+        (false, "loom", 1),
+        (false, "class", 1),
+        (false, "", 1),
+        (true, "loom", 1),
+        (true, "class", 0),
+        (true, "", 0),
+    ] {
+        f.antigravity = antigravity;
+        let lines = desk.open(&mut f, place);
+        let words = starting(&lines, "his words");
+        assert_eq!(words.len(), shown, "{antigravity} {place}: {lines:#?}");
+    }
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_the_work_root_and_the_desk_show_every_program_and_what_belongs_to_none() {
+    let mut f = F::empty();
+    let desk = Desk::new(&mut f);
+    std::fs::create_dir_all(desk.0.join("stray-idea")).unwrap();
+    std::fs::create_dir_all(desk.0.join("loom/wt/ahead")).unwrap();
+    f.trees.insert(desk.at("loom/wt/ahead"), ("", " M a\n"));
+    said(
+        &mut f,
+        "w-1",
+        "2026-11-17T10:00:00Z",
+        "work",
+        "do all of it",
+        json!({}),
+    );
+    said(
+        &mut f,
+        "w-2",
+        "2026-11-17T11:00:00Z",
+        "loom",
+        "only loom",
+        json!({}),
+    );
+    for place in ["", "lead", "lead/try"] {
+        let lines = desk.open(&mut f, place);
+        assert_eq!(
+            lines[0], "no program here; programs: loom, class, hub",
+            "{place}"
+        );
+        for line in [
+            "half done: 1 of 1 worktrees with work not in main (loom/ahead)",
+            "loom (confirmed) next: weave the second thread.",
+            "class (assumed) next: teach.",
+            "due: loom 11-20 the first cloth",
+            "must not: no hold is active",
+            "his words 11-17 10:00Z: \"do all of it\"",
+            "unfiled: 1 in work/ and lead/, 2 on the host; file each: ap request, op route",
+            "in work/ but of no program: 1, newest first: stray-idea",
+        ] {
+            assert!(
+                lines.contains(&line.to_owned()),
+                "{place} {line}: {lines:#?}"
+            );
+        }
+        assert_eq!(starting(&lines, "his words").len(), 1, "{lines:#?}");
+    }
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_without_a_table_an_open_intent_names_the_directory_and_a_broken_one_is_said() {
+    let mut f = F::empty();
+    let desk = Desk::new(&mut f);
+    f.programs = None;
+    let lines = desk.open(&mut f, "loom/wt");
+    assert_eq!(
+        lines[0],
+        "program: loom-goal | intent loom-goal (confirmed, lead 5e551011 not running here)"
+    );
+    assert_eq!(
+        starting(&lines, "next:"),
+        ["next: weave the second thread."]
+    );
+    // The deepest directory wins, then the newest; a name that only begins alike does not count.
+    // The newest is the one with the later of `amended_at` and `noted_at`.
+    let deep = json!({"directory": desk.at("loom/wt"), "notes": "next:\n\nBuild it.",
+        "amended_at": "2026-11-17T08:00:00Z", "noted_at": "2026-11-17T11:00:00Z"});
+    intent(&mut f, "deep", "draft", deep);
+    let twin = json!({"directory": desk.at("loom/wt"), "amended_at": "2026-11-17T10:00:00Z"});
+    intent(&mut f, "a-twin", "draft", twin);
+    assert_eq!(
+        starting(&desk.open(&mut f, "loom/wt"), "next:"),
+        ["next: Build it."]
+    );
+    let lines = desk.open(&mut f, "loom-old");
+    assert_eq!(
+        lines[0],
+        "no program here; newest open intents: deep, a-twin, class"
+    );
+    f.objects.remove(&("intent".into(), "a-twin".into()));
+    // Notes without a next step, and an intent without notes.
+    intent(
+        &mut f,
+        "deep",
+        "draft",
+        json!({"directory": desk.at("loom/wt"), "notes": "Next steps need care."}),
+    );
+    assert_eq!(
+        starting(&desk.open(&mut f, "loom/wt"), "next:"),
+        ["next: Next steps need care."]
+    );
+    intent(
+        &mut f,
+        "deep",
+        "draft",
+        json!({"directory": desk.at("loom/wt")}),
+    );
+    let none = "next: none recorded; write it with ap intent, op note";
+    assert_eq!(starting(&desk.open(&mut f, "loom/wt"), "next:"), [none]);
+    f.programs = Some(TABLE.into());
+    for table in ["{", "[]", "[{\"name\":\"loom\"}]"] {
+        f.files.insert(TABLE.into(), table.into());
+        let lines = desk.open(&mut f, "loom");
+        let said = "the table of programs cannot be read: nothing is filed by itself";
+        assert!(lines.contains(&said.to_owned()), "{table}: {lines:#?}");
+        assert_eq!(
+            starting(&lines, "next:"),
+            ["next: weave the second thread."]
+        );
+    }
+}
+
+// spec: specs/ap/status.md#R64
+#[test]
+fn r64_whatever_the_store_holds_the_brief_is_short_and_no_hold_is_silent() {
+    let mut f = F::empty();
+    let desk = Desk::new(&mut f);
+    let long = "가나다 ".repeat(400);
+    for key in ["loom-goal", "class", "hub"] {
+        let more = json!({"directory": desk.at("loom"), "lead_session": "s".repeat(120),
+            "notes": format!("next: {long}\ndue: {long}")});
+        intent(&mut f, key, "confirmed", more);
+    }
+    f.files
+        .insert(desk.at("loom/AGENTS.md"), format!("- Must not: {long}"));
+    for i in 0..30 {
+        let set = format!("2026-11-17T10:{i:02}:00Z");
+        let more =
+            json!({"effect": format!("eff-{i:02} {long}"), "until": format!("cond-{i:02} {long}")});
+        hold(&mut f, &format!("h-{i:02}"), "active", &set, more);
+        unit(
+            &mut f,
+            &format!("u-{i:02}"),
+            "stopped",
+            json!({"intent": oid("intent", "loom-goal")}),
+        );
+        let more = json!({"intent": oid("intent", "loom-goal"), "class": "contract", "head": "4be19c2deadbeef"});
+        unit(&mut f, &format!("a-{i:02}"), "accepted", more);
+        finding(
+            &mut f,
+            &format!("f-{i:02}"),
+            "urgent",
+            "open",
+            &set,
+            json!({"summary": long}),
+        );
+        question(
+            &mut f,
+            &format!("q-{i:02}"),
+            "open",
+            "user",
+            &set,
+            &long,
+            json!({}),
+        );
+        said(&mut f, &format!("w-{i:02}"), &set, "loom", &long, json!({}));
+        std::fs::create_dir_all(desk.0.join(format!("loom/wt/tree-{i:02}"))).unwrap();
+        std::fs::create_dir_all(desk.0.join(format!("stray-{i:02}"))).unwrap();
+    }
+    for place in ["", "loom", "class"] {
+        let lines = desk.open(&mut f, place);
+        // The newest six with effect and end, and the others counted with the way to them.
+        let held = starting(&lines, "must not (until: cond-");
+        assert_eq!(held.len(), 6, "{place}: {lines:#?}");
+        for (line, i) in held.iter().zip(24..) {
+            assert!(
+                line.contains(&format!("cond-{i:02}")) && line.contains(&format!("eff-{i:02}")),
+                "{line}"
+            );
+        }
+        let older = "must not: 24 older holds, read each before you act: member holds of ap status --all (long: into a file)";
+        assert!(lines.contains(&older.to_owned()), "{lines:#?}");
+        for kept in [
+            "waits for approval (30): a-00 of 4be19c2, ",
+            "half done:",
+            "rules:",
+            "more:",
+            "his words",
+        ] {
+            assert!(
+                place != "loom" || !starting(&lines, kept).is_empty(),
+                "{kept}: {lines:#?}"
+            );
+        }
+        assert!(lines.iter().any(|l| l.contains("next: 가나")), "{lines:#?}");
+    }
+    // The call that the brief names holds every one of them.
+    let all = run(&mut f, &Call::Overview);
+    assert_eq!(all["holds"].as_array().unwrap().len(), 30);
+    let urgent = column(&all["findings"], "severity");
+    assert_eq!(urgent, vec![json!("urgent"); 30]);
+}
+
+// spec: specs/ap/status.md#R43
+// spec: specs/ap/status.md#R63
+#[test]
+fn r43_r63_an_unreadable_directory_or_hold_is_a_refusal_and_the_words_are_not() {
+    let mut f = F::empty();
+    f.cwd = None;
     let e = refusal(&mut f, &Call::Open(None));
-    assert_eq!(ap::store::code(&e), "not_granted");
-    assert_eq!(f.calls.len(), 1);
+    assert_eq!((e.code, e.field.as_str()), ("io_error", "directory"));
+
+    let desk = Desk::new(&mut f);
+    f.cwd = Some(desk.at("loom"));
+    f.refuse_search = Some(("hold", json!({"code": "store_failure"})));
+    let e = refusal(&mut f, &Call::Open(None));
+    assert_eq!(
+        (e.code, e.field.as_str(), e.detail["code"].clone()),
+        ("store_refused", "holds", json!("store_failure"))
+    );
+    f.refuse_search = None;
+    f.unqualified = Some("hold");
+    let e = refusal(&mut f, &Call::Open(None));
+    assert_eq!(
+        (e.code, e.field.as_str()),
+        ("store_answer_unqualified", "holds")
+    );
+    f.unqualified = None;
+
+    f.refuse_search = Some(("request", json!({"code": "store_failure"})));
+    let lines = desk.open(&mut f, "loom");
+    for line in [
+        "his words: could not be read now",
+        "unfiled: could not be counted now",
+    ] {
+        assert!(lines.contains(&line.to_owned()), "{lines:#?}");
+    }
+    assert_eq!(
+        starting(&lines, "must not"),
+        ["must not: no hold is active"]
+    );
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_a_lead_is_alive_when_its_process_is_the_one_that_was_registered() {
+    let mut f = F::empty();
+    let desk = Desk::new(&mut f);
+    let sessions = desk.0.join("nobody/.claude/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    for (start, said) in [("77", "alive"), ("78", "not running here")] {
+        let file = sessions.join("41.json");
+        std::fs::write(&file, "").unwrap();
+        let at = json!({"pid": 41, "procStart": start, "sessionId": "5e551011-dead"});
+        f.files
+            .insert(file.to_str().unwrap().into(), at.to_string());
+        let lines = desk.open(&mut f, "loom");
+        assert!(
+            lines[0].contains(&format!("lead 5e551011 {said}")),
+            "{lines:#?}"
+        );
+    }
 }
 
 // spec: specs/ap/status.md#R66
@@ -6553,6 +5876,7 @@ fn r66_a_store_that_does_not_answer_says_what_may_still_be_done() {
             .arg("--store")
             .arg(&dir)
             .env("PATH", dir.join("bin"))
+            .env("AP_CALLS_LOG", "")
             .env_remove("AP_STORE_URL")
             .env("AP_POLICY_FILE", dir.join("no-policy.json"))
             .stdin(std::process::Stdio::piped())
@@ -6570,7 +5894,6 @@ fn r66_a_store_that_does_not_answer_says_what_may_still_be_done() {
         (&["status", "--brief", "k"], ""),
         (&["status", "--all"], ""),
         (&["status", "k"], ""),
-        (&["status", "--sql-brief"], ""),
         (&["status", "--indicators"], ""),
         (&["request"], "{\"op\":\"list\"}"),
     ] {
@@ -6746,247 +6069,6 @@ fn r68_open_criteria_of_ended_intents_are_not_counted_over_all_intents() {
     assert_eq!(one["criteria"].as_array().unwrap().len(), 2);
 }
 
-// spec: specs/ap/status.md#R69
-#[test]
-fn r69_brief_names_what_left_the_form_of_the_task_directory() {
-    let mut f = fixture();
-    let work = std::env::temp_dir().join(format!("ap-brief-form-{}", std::process::id()));
-    let one = work.join("one");
-    std::fs::create_dir_all(one.join("words")).unwrap();
-    std::fs::write(one.join("START.md"), "purpose\n").unwrap();
-    f.fns.insert("sql_front_door".into(), json!([]));
-    f.cwd = Some(one.join("wt/x").to_str().unwrap().into());
-    f.work = Some(work.clone());
-    let lines = brief_of(&mut f, &Call::Open(None));
-    let at = lines
-        .iter()
-        .position(|l| l.starts_with("form of this directory: outside it words; "))
-        .unwrap_or_else(|| panic!("{lines:#?}"));
-    let installed = lines.iter().position(|l| l.starts_with("installed: "));
-    assert!(installed.is_some_and(|i| i > at), "{lines:#?}");
-    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
-    std::fs::remove_dir(one.join("words")).unwrap();
-    let lines = brief_of(&mut f, &Call::Open(None));
-    assert!(
-        !lines.iter().any(|l| l.starts_with("form of")),
-        "{lines:#?}"
-    );
-    std::fs::remove_dir_all(&work).unwrap();
-}
-
-// spec: specs/ap/status.md#R67
-// spec: specs/ap/status.md#R64
-#[test]
-fn r67_brief_names_parked_findings_and_stays_under_two_kilobytes() {
-    let mut f = fixture();
-    f.objects.retain(|(t, _), _| t != "unit");
-    intent(&mut f, "old-retired", "retired", json!({}));
-    finding(
-        &mut f,
-        "fp-1",
-        "urgent",
-        "planned",
-        "2026-11-17T10:00:00Z",
-        json!({"intent": oid("intent", "old-retired")}),
-    );
-    finding(
-        &mut f,
-        "fp-2",
-        "act",
-        "planned",
-        "2026-11-17T09:00:00Z",
-        json!({"intent": oid("intent", "gamma-done")}),
-    );
-    finding(
-        &mut f,
-        "fp-3",
-        "info",
-        "planned",
-        "2026-11-17T08:00:00Z",
-        json!({"intent": oid("intent", "old-retired")}),
-    );
-    // An open finding on a closed intent and a planned finding on an open intent are not parked.
-    finding(
-        &mut f,
-        "fp-open",
-        "urgent",
-        "open",
-        "2026-11-17T11:00:00Z",
-        json!({"intent": oid("intent", "old-retired")}),
-    );
-    f.fns.insert("sql_front_door".into(), json!([]));
-    f.cwd = Some("/w/one".into());
-    let lines = brief_of(&mut f, &Call::Open(None));
-    let expected = "parked: 3 planned findings on closed intents (2 act or urgent)";
-    let pos = lines
-        .iter()
-        .position(|l| l == expected)
-        .unwrap_or_else(|| panic!("missing parked line in {lines:#?}"));
-    assert!(lines[pos + 1].starts_with("installed: "), "{lines:#?}");
-    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
-    // Also appears on the fallback path without `sql_front_door`.
-    f.fns.remove("sql_front_door");
-    let fallback = brief_of(&mut f, &Call::Open(None));
-    assert!(fallback.iter().any(|l| l == expected), "{fallback:#?}");
-    assert!(bytes_of(&fallback) <= 2048, "{}", bytes_of(&fallback));
-    // Under heavy load, the parked line is never cut or dropped and total stays <= 2048 bytes.
-    let step = "x".repeat(120);
-    let step = step.as_str();
-    let heavy: Vec<Value> = ["intent", "owner", "broken", "hold"]
-        .into_iter()
-        .flat_map(|s| {
-            (0..20).map(move |i| front_row(s, &format!("{s}-{i:02}"), step, "2026-11-17T10:00:00Z"))
-        })
-        .collect();
-    f.fns.insert("sql_front_door".into(), json!(heavy));
-    let packed = brief_of(&mut f, &Call::Open(None));
-    assert!(bytes_of(&packed) <= 2048, "{}", bytes_of(&packed));
-    assert!(packed.iter().any(|l| l == expected), "{packed:#?}");
-}
-
-// spec: specs/ap/status.md#R67
-#[test]
-fn r67_broken_pr_already_landed_or_ancestor_of_main_is_omitted() {
-    let mut f = fixture();
-    f.objects.retain(|(t, _), _| t != "unit");
-    f.cwd = Some("/w/one".into());
-    f.policy = Some("/etc/agent-platform/policy.json".into());
-    f.files.insert(
-        "/etc/agent-platform/policy.json".into(),
-        json!({
-            "repositories": {
-                "o/r": {"clone": "/repos/r"}
-            }
-        })
-        .to_string(),
-    );
-    // PR 958: merge recorded as conflict, but its head is an ancestor of main in the local clone.
-    f.put(
-        "merge",
-        "m-958",
-        json!({
-            "repository": "o/r",
-            "pull_request": 958,
-            "head": "075a29e255f3cff3d422d07425df797e1b162b14",
-            "outcome": "conflict",
-            "status": "closed",
-        }),
-    );
-    f.git_ancestors.insert((
-        "/repos/r".into(),
-        "075a29e255f3cff3d422d07425df797e1b162b14".into(),
-    ));
-    // PR 959: squash-merged (head is not an ancestor, but main's log records the PR merge).
-    f.put(
-        "merge",
-        "m-959",
-        json!({
-            "repository": "o/r",
-            "pull_request": 959,
-            "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "outcome": "failed",
-            "status": "closed",
-        }),
-    );
-    f.git_merged_prs.insert(("/repos/r".into(), 959));
-    // PR 960: another merge object for the same repo/PR landed, even without a mapped clone.
-    f.put(
-        "merge",
-        "m-960-old",
-        json!({
-            "repository": "o/other",
-            "pull_request": 960,
-            "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "outcome": "conflict",
-            "status": "closed",
-        }),
-    );
-    f.put(
-        "merge",
-        "m-960-landed",
-        json!({
-            "repository": "o/other",
-            "pull_request": 960,
-            "head": "cccccccccccccccccccccccccccccccccccccccc",
-            "outcome": "landed",
-            "status": "closed",
-        }),
-    );
-    // PR 961: its unit is already in state `merged`.
-    unit(&mut f, "u-961", "merged", json!({}));
-    f.put(
-        "merge",
-        "m-961",
-        json!({
-            "repository": "o/other",
-            "pull_request": 961,
-            "head": "dddddddddddddddddddddddddddddddddddddddd",
-            "unit": oid("unit", "u-961"),
-            "outcome": "failed",
-            "status": "closed",
-        }),
-    );
-    // PR 962: genuinely broken (not landed, not merged, head not in main).
-    f.put(
-        "merge",
-        "m-962",
-        json!({
-            "repository": "o/r",
-            "pull_request": 962,
-            "head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-            "outcome": "conflict",
-            "status": "closed",
-        }),
-    );
-    f.fns.insert(
-        "sql_front_door".into(),
-        json!([
-            front_row(
-                "broken",
-                "m-958",
-                "pull request 958 of o/r did not land: conflict",
-                "2026-11-17T05:32:36Z"
-            ),
-            front_row(
-                "broken",
-                "m-959",
-                "pull request 959 of o/r did not land: failed",
-                "2026-11-17T06:00:00Z"
-            ),
-            front_row(
-                "broken",
-                "m-960-old",
-                "pull request 960 of o/other did not land: conflict",
-                "2026-11-17T06:10:00Z"
-            ),
-            front_row(
-                "broken",
-                "m-961",
-                "pull request 961 of o/other did not land: failed",
-                "2026-11-17T06:20:00Z"
-            ),
-            front_row(
-                "broken",
-                "m-962",
-                "pull request 962 of o/r did not land: conflict",
-                "2026-11-17T06:30:00Z"
-            ),
-        ]),
-    );
-    let lines = brief_of(&mut f, &Call::Open(None));
-    let joined = lines.join("\n");
-    for gone in ["958", "959", "960", "961"] {
-        assert!(
-            !joined.contains(gone),
-            "PR {gone} should be omitted:\n{joined}"
-        );
-    }
-    assert!(
-        joined.contains("pull request 962 of o/r did not land: conflict"),
-        "genuinely broken PR 962 must remain:\n{joined}"
-    );
-}
-
 fn principle(f: &mut F, key: &str, order_key: &str, status: &str, statement: &str) {
     f.put(
         "principle",
@@ -7002,132 +6084,29 @@ fn principle(f: &mut F, key: &str, order_key: &str, status: &str, statement: &st
     );
 }
 
-// spec: specs/ap/status.md#R63
 // spec: specs/ap/status.md#R64
 #[test]
-fn r63_r64_first_rules_appear_first_in_order_and_whole() {
-    let mut f = fixture();
-    f.objects.retain(|(t, _), _| t != "unit");
-    let long_first = format!("Start at the corpus.\n{}", "word ".repeat(60).trim_end());
+fn r64_the_first_rules_are_asked_by_their_own_call_in_order_and_whole() {
+    let mut f = F::empty();
+    let long = format!("Start at the corpus.\n{}", "word ".repeat(900).trim_end());
     principle(&mut f, "p-second", "00.02", "current", "Propose unasked.");
-    principle(&mut f, "p-first", "00.01", "current", &long_first);
+    principle(&mut f, "p-first", "00.01", "current", &long);
     principle(&mut f, "p-retired", "00.03", "retired", "Old rule.");
     principle(&mut f, "p-later", "01.01", "current", "Later pillar rule.");
     principle(&mut f, "p-pillar", "00", "current", "Top pillar.");
-    f.fns.insert(
-        "sql_front_door".into(),
-        json!([front_row(
-            "intent",
-            "beta-index",
-            "install the reader",
-            "2026-11-17T10:00:00Z"
-        )]),
-    );
-    f.cwd = Some("/w/one".into());
-
-    let lines = brief_of(&mut f, &Call::Open(None));
-    let expected_first = format!("00.01 p-first: {}", long_first.replace('\n', " "));
-    assert_eq!(lines[0], "first rules:");
-    assert_eq!(lines[1], expected_first);
-    assert_eq!(lines[2], "00.02 p-second: Propose unasked.");
-    assert_eq!(lines[3], "next steps of the open intents:");
-    let joined = lines.join("\n");
-    for absent in ["p-retired", "p-later", "p-pillar"] {
-        assert!(
-            !joined.contains(absent),
-            "unexpected {absent} in:\n{joined}"
-        );
-    }
-    // Also appears first on the fallback path without `sql_front_door` (R65).
-    f.fns.remove("sql_front_door");
-    let fallback = brief_of(&mut f, &Call::Open(None));
-    assert_eq!(fallback[0], "first rules:");
-    assert_eq!(fallback[1], expected_first);
-    assert_eq!(fallback[2], "00.02 p-second: Propose unasked.");
-    assert_eq!(fallback[3], "next steps of the open intents:");
-}
-
-// spec: specs/ap/status.md#R64
-#[test]
-fn r64_oversize_first_rules_stay_under_three_kilobytes_and_name_missing_keys() {
-    let mut f = fixture();
-    f.objects.retain(|(t, _), _| t != "unit");
-    let body = "r".repeat(900);
-    for i in 1..=6 {
-        principle(
-            &mut f,
-            &format!("p-rule-{i:02}"),
-            &format!("00.{i:02}"),
-            "current",
-            &body,
-        );
-    }
-    let step = "x".repeat(120);
-    let step = step.as_str();
-    let heavy: Vec<Value> = ["intent", "owner", "broken", "hold"]
-        .into_iter()
-        .flat_map(|s| {
-            (0..20).map(move |i| front_row(s, &format!("{s}-{i:02}"), step, "2026-11-17T10:00:00Z"))
-        })
-        .collect();
-    f.fns.insert("sql_front_door".into(), json!(heavy));
-    f.cwd = Some("/w/one".into());
-
-    let lines = brief_of(&mut f, &Call::Open(None));
-    let split = lines
-        .iter()
-        .position(|l| l.starts_with("next steps of the open intents:"))
-        .unwrap();
-    let (rules_part, rest_part) = lines.split_at(split);
-    assert!(
-        bytes_of(rules_part) <= 3072,
-        "rules exceeded 3072: {}",
-        bytes_of(rules_part)
-    );
-    assert!(
-        bytes_of(rest_part) <= 2048,
-        "rest exceeded 2048: {}",
-        bytes_of(rest_part)
-    );
-    assert_eq!(rules_part[0], "first rules:");
-    let shown_rules = &rules_part[1..rules_part.len() - 1];
-    assert_eq!(shown_rules.len(), 3, "{rules_part:#?}");
-    for (idx, line) in shown_rules.iter().enumerate() {
-        let n = idx + 1;
-        assert_eq!(line, &format!("00.{n:02} p-rule-{n:02}: {body}"));
-    }
+    let call = args(&["--rules"]).unwrap().call;
+    let first = format!("00.01 p-first: {}", long.replace('\n', " "));
     assert_eq!(
-        rules_part.last().unwrap(),
-        "rules not shown: p-rule-04, p-rule-05, p-rule-06"
+        brief_of(&mut f, &call),
+        ["first rules:", &first, "00.02 p-second: Propose unasked."]
     );
-
-    // Even an extreme set whose key names alone exceed 3,072 bytes stays within 3,072 bytes.
-    let mut extreme = F::empty();
-    extreme.fns.insert("sql_front_door".into(), json!([]));
-    extreme.cwd = Some("/w/one".into());
-    for i in 1..=120 {
-        principle(
-            &mut extreme,
-            &format!("p-very-long-principle-key-name-number-{i:03}"),
-            &format!("00.{i:03}"),
-            "current",
-            &body,
-        );
+    for bad in [
+        &["--rules", "k"][..],
+        &["--rules", "--text"],
+        &["--brief", "--rules"],
+    ] {
+        assert!(args(bad).is_err(), "{bad:?}");
     }
-    let elines = brief_of(&mut extreme, &Call::Open(None));
-    let esplit = elines
-        .iter()
-        .position(|l| l.starts_with("next steps of the open intents:"))
-        .unwrap();
-    let erules = &elines[..esplit];
-    assert!(
-        bytes_of(erules) <= 3072,
-        "extreme rules exceeded 3072: {}",
-        bytes_of(erules)
-    );
-    let last = erules.last().unwrap();
-    assert!(last.starts_with("rules not shown: "), "{last}");
-    assert!(last.ends_with("more)"), "{last}");
 }
 
 // spec: specs/ap/status.md#R3
