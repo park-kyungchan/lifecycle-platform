@@ -134,11 +134,11 @@ only when the user orders it, by the user's procedure and by no timer:
 
 | File | What it is |
 | --- | --- |
-| `git/system.gitconfig` | The lines of `/etc/gitconfig`: the `includeIf "gitdir:…"` lines for the scopes below |
-| `git/clones.gitconfig` | For every repository in these scopes: `core.hooksPath` (the hook directory) and `agents.roster` (a glob of the pupil roster files, `roster*.json`), no `push.default` (a task branch tracks `origin/main`, and `upstream` would push it to `main`) |
+| `git/system.gitconfig` | The lines of `/etc/gitconfig`: the `includeIf "gitdir:…"` lines for the scopes below, and `includeIf "hasconfig:remote.*.url:…"` lines for a clone of a listed public repository anywhere |
+| `git/clones.gitconfig` | For every repository in these scopes: `core.hooksPath` (the hook directory) and `agents.roster` (a glob of the pupil roster files, `roster*.json`), `agents.publicRoot` (the root rule below), no `push.default` (a task branch tracks `origin/main`, and `upstream` would push it to `main`) |
 | `git/lessons.gitconfig` | For `work/edu-lessons` only, included last: Git's default hook directory again, because that repository holds the pupils' rows, has no remote, and the check would refuse its every commit |
 | `git/hooks/pre-commit` | The commit roster check |
-| `git/hooks/pre-push` | The push roster check |
+| `git/hooks/pre-push` | The root rule and the push roster check |
 
 **Scopes.** Every repository below `/root/workspace/work/`, `/root/workspace/archive/`
 and `/home/palantirkc/work/`, at any depth and whatever its name (but `edu-lessons`), and
@@ -168,8 +168,8 @@ an open home are in no copy, and neither are those of `academy-platform` and
 
 **The checks** (`git/hooks/pre-commit` and `git/hooks/pre-push`) read the roster
 files named by `agents.roster`
-(`/var/lib/agent-platform/private/pupil-terms/roster*.json`, holding `roster.json`
-and `roster-studio.json` when present), each a JSON array
+(`/var/lib/agent-platform/private/pupil-terms/roster*.json`, holding `roster.json`,
+and `roster-studio.json` and `roster-lms.json` when present), each a JSON array
 of objects. The terms are the values of `student_name` and `student_id` of at
 least 2 characters (a number counts as its decimal text). They refuse with
 `roster_unreadable` when the key is absent, the glob names no file, a file is
@@ -211,7 +211,30 @@ so empty and deletion-only commits are checked too). It refuses with
 read the commits or stdin is malformed. When `AP_DOOR` is set and not empty and
 the roster cannot be read, `pre-push` passes and prints one line on stderr that
 says the check did not run here; with a readable roster it checks there as
-everywhere.
+everywhere. For a repository under the root rule it refuses there too.
+
+**The root rule** (`pre-push`, before the roster check). The history of the old
+private academy repository holds pupils' files and must never reach a public one.
+`agents.publicRoot` in `git/clones.gitconfig` lists `<owner>/<repo> <root commit>`.
+A push to such a repository passes only when each pushed object has exactly one
+root commit, the recorded one. The refusals (exit 1):
+
+| Code | Why |
+| --- | --- |
+| `public_root_pending` | The recorded value is no full commit id yet; only a deletion passes |
+| `foreign_history` | Another root, or more than one (an old branch, a tag on it, a merge of it) |
+| `shallow_history` | The clone is shallow, so its roots cannot be seen |
+| `commits_unreadable` | An object cannot be read, or is no commit |
+| `address_unclear` | The address holds `github.com` and the repository in a form that the hook cannot read |
+
+Replaced and grafted parents do not count. The address is compared without letter
+case, login, token, port, `www.`, `.git` and last slash, in the https, `ssh://` and
+`git@host:` forms, and whatever the host is called (an SSH alias). A second
+`agents.publicRoot` value in a clone cannot loosen the rule: every value must match.
+A clone outside the scopes gets the hooks when a remote's `url` names the repository
+in the lower-case form; it gets none when it only pushes to a bare address, or names
+the repository only in `pushurl`. When the first commit of the new repository exists,
+put its full id in the place of `PENDING_ROOT`.
 
 **Install and undo** (the Lead, after a merge). Check that at least one roster
 file matching `/var/lib/agent-platform/private/pupil-terms/roster*.json` (for

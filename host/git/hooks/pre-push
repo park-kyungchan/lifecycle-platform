@@ -4,10 +4,14 @@
 # --no-verify. Installed as /usr/local/lib/agents-git/hooks/pre-push and run
 # by Git through core.hooksPath for the scopes in git/system.gitconfig.
 #
-# It prints no roster term, no line of a diff, no roster value and no path
-# that holds a term; it makes no network call. Terms are written only to a
-# 0600 file from mktemp, removed on every exit, and reach grep only through
-# `grep -f` of that file.
+# Before it, the root rule: a repository that agents.publicRoot lists takes only
+# objects whose one root commit is the recorded one, so that the history of an
+# older, private repository cannot reach it.
+#
+# It prints no roster term, no line of a diff, no roster value, no path that
+# holds a term and no address (it can hold a token); it makes no network call.
+# Terms are written only to a 0600 file from mktemp, removed on every exit, and
+# reach grep only through `grep -f` of that file.
 set +x
 set -uo pipefail
 
@@ -15,14 +19,11 @@ export LC_ALL=C
 
 terms=
 refs=
-trap 'rm -f -- "$terms" "$refs"' EXIT
+address=
+trap 'rm -f -- "$terms" "$refs" "$address"' EXIT
 trap 'exit 1' HUP INT TERM
 
 roster_unreadable() {
-  if [[ -n "${AP_DOOR:-}" ]]; then
-    echo 'pre-push: roster check did not run here (AP_DOOR is set and roster is unreadable)' >&2
-    exit 0
-  fi
   echo 'roster_unreadable: agents.roster names no readable roster that yields a name or an id' >&2
   exit 1
 }
@@ -34,30 +35,36 @@ commits_unreadable() {
 
 terms=$(mktemp) || commits_unreadable
 refs=$(mktemp) || commits_unreadable
+address=$(mktemp) || commits_unreadable
 
 # Read Git's ref lines first so deletions and empty pushes need no roster.
 cat >"$refs" 2>/dev/null || commits_unreadable
 if [[ ! -s "$refs" ]]; then
   exit 0
 fi
+# The address can hold a token: it goes by a 0600 file, not on a command line.
+printf '%s' "${2:-}" >"$address" || commits_unreadable
 
 # 1. Run pre-push logic in isolated Python (standard library only) with grep
 # for fixed-string matching over the term file. Exit codes returned by Python:
 #   0  pass
 #   1  refused (message already printed)
-#   2  roster unreadable
+#   2  roster unreadable: refused
 #   3  commits unreadable
-#   4  pass because AP_DOOR is set and roster is unreadable
+#   4  pass because AP_DOOR is set and roster is unreadable (never for a
+#      repository that agents.publicRoot lists)
 rc=0
-python3 -I - "$terms" "$refs" "${1:-}" <<'PY' || rc=$?
+python3 -I - "$terms" "$refs" "${1:-}" "$address" <<'PY' || rc=$?
 from collections import Counter
 import glob
 import json
 import os
+import posixpath
 import re
 import signal
 import subprocess
 import sys
+import urllib.parse
 
 HEX_RE = re.compile(rb"^[0-9a-fA-F]+$")
 ZERO_RE = re.compile(rb"^0+$")
@@ -94,6 +101,73 @@ def git_run(args, stdin=None, check=True):
     if check and proc.returncode != 0:
         raise CommitsError()
     return proc
+
+
+def address_path(address):
+    """The path on the server ("owner/repo", lower case) of an address with a host, else None."""
+    text = address
+    for _ in range(8):
+        text, before = urllib.parse.unquote(text), text
+        if text == before:
+            break
+    text = text.strip().lower()
+    url = re.match(r"[a-z][a-z0-9+.-]*://([^/?#]+)/([^?#]*)", text)
+    scp = None if "://" in text or "::" in text else re.match(r"([^/:\s]+):(.*)", text, re.S)
+    found = url or scp
+    if found is None:
+        return None, text
+    path = posixpath.normpath("/" + found.group(2)).strip("/")
+    while path.endswith((".git", "/")):
+        path = path[:-4] if path.endswith(".git") else path[:-1]
+    return path, text
+
+
+def public_roots(address):
+    """The recorded roots when agents.publicRoot lists the repository of this address, else None.
+
+    The host is not compared: an SSH alias of GitHub carries another name. Raises
+    ValueError when the address names github.com and a listed path in an unknown form.
+    """
+    proc = git_run(["config", "--get-all", "agents.publicRoot"], check=False)
+    if proc.returncode not in (0, 1):
+        raise CommitsError()
+    path, text = address_path(address)
+    squeezed = re.sub(r"/(?:\.?/)+", "/", text)
+    roots, unclear = set(), False
+    for line in proc.stdout.decode("utf-8", "surrogateescape").splitlines():
+        repo, _, root = line.strip().partition(" ")
+        repo = repo.lower()
+        if not repo:
+            continue
+        if path == repo:
+            roots.add(root.strip().lower())
+        elif "github.com" in text and re.search(
+            r"(?<![a-z0-9._-])" + re.escape(repo) + r"(?:\.git)*(?![a-z0-9._-])", squeezed
+        ):
+            unclear = True
+    if unclear:
+        raise ValueError
+    return roots or None
+
+
+def root_rule_refusal(updates, roots):
+    """The refusal of a push to a listed repository, or None. Replacements, grafts and the commit graph do not count."""
+    if not all(valid_sha(root.encode("utf-8", "replace")) for root in roots):
+        return b"public_root_pending: agents.publicRoot records no root commit for this repository yet"
+    if git_run(["rev-parse", "--is-shallow-repository"]).stdout.strip() != b"false":
+        return b"shallow_history: a shallow clone does not show where its history begins; push from a full clone"
+    os.environ["GIT_GRAFT_FILE"] = os.devnull
+    for local_sha, _remote_ref, _remote_sha in updates:
+        found = git_run(
+            ["--no-replace-objects", "-c", "core.commitGraph=false", "rev-list", "--max-parents=0",
+             local_sha.decode("ascii") + "^{commit}", "--"]
+        ).stdout.decode("ascii", "strict").split()
+        if len(found) != 1 or roots != set(found):
+            return (
+                b"foreign_history: a pushed ref does not come from the recorded root commit alone"
+                b" (%d root commits)" % len(found)
+            )
+    return None
 
 
 def load_roster(terms_path):
@@ -539,7 +613,7 @@ def check_range(terms_path, base_commit, local_commit, reported_paths, counted_t
 
 
 def main():
-    terms_path, refs_path, remote_name = sys.argv[1], sys.argv[2], sys.argv[3]
+    terms_path, refs_path, remote_name, address_file = sys.argv[1:5]
     with open(refs_path, "rb") as handle:
         raw_lines = handle.read().splitlines()
     updates = []
@@ -560,9 +634,21 @@ def main():
         return 0
 
     try:
+        with open(address_file, encoding="utf-8", errors="surrogateescape") as handle:
+            roots = public_roots(handle.read())
+    except ValueError:
+        emit_line(b"address_unclear: the address names a repository of agents.publicRoot in a form this check cannot read")
+        return 1
+    if roots is not None:
+        refusal = root_rule_refusal(updates, roots)
+        if refusal:
+            emit_line(refusal)
+            return 1
+
+    try:
         load_roster(terms_path)
     except Exception:
-        if os.environ.get("AP_DOOR"):
+        if os.environ.get("AP_DOOR") and roots is None:
             return 4
         raise RosterError()
 
