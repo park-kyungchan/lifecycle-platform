@@ -116,9 +116,10 @@ What a word, a rule or a refusal code means is answered by `ap explain` (`specs/
 - R70: The brief of R63 holds at most one line `census` of what the daily `ap-census` wrote to `/var/lib/agent-platform/place/census.json`.
   At the desk and in the program `host` it counts all rows by kind (`rise`, `new`, `over limit`) and the names of `first_day`, then names the two worst paths: the largest `rise` first, then the largest `mb`, each path cut to 70 bytes.
   In another program it counts and names only the rows whose `program` is that program, and without one there is no line.
-  An `at` more than 36 hours old, or none, and the number of entries in `unread` stand in the same line before the counts.
+  An `at` more than 36 hours old and the number of entries in `unread` stand in the same line before the counts.
   Without the file the desk and `host` say so when `/etc/systemd/system/ap-place.service` runs `ap-census`; on a machine where it does not, nothing is said.
-  A file that is there and cannot be read as a census is said at the desk and in `host`; it never refuses the brief.
+  A file that is there and is no whole census (a member `at`, `unread`, `first_day` or `rows`, or a member of a row, missing or not in the form that `ap-census` writes, or an `at` more than an hour ahead) is said at the desk and in `host` as one that cannot be read, never taken for a clean or a fresh one;
+  it never refuses the brief.
 
 ## Interface
 
