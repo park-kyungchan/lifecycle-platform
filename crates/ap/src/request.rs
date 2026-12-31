@@ -758,6 +758,9 @@ pub fn mask_secrets(text: &str) -> String {
         if let Some(span) = url_code_span(bytes, i) {
             found.push(span);
         }
+        if let Some(end) = crate::watch::record_scan::google_secret_end(bytes, i) {
+            found.push((i, end, 4, "google client secret"));
+        }
         if let Some(mut end) = crate::watch::record_scan::encoded_token_end(bytes, i) {
             for _ in 0..2 {
                 if bytes.get(end) == Some(&b'=') {
@@ -2743,6 +2746,24 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
 #[cfg(test)]
 mod agy_tests {
     use super::*;
+
+    // spec: specs/ap/request.md#R32
+    // spec: specs/ap/watch.md#R50
+    #[test]
+    fn mask_removes_a_google_client_secret_and_keeps_its_prefix_in_prose() {
+        let secret = ["GOC", "SPX-", &"Gs6Marker".repeat(3), "_"].concat();
+        let masked = mask_secrets(&format!("비밀 {secret}, then\n{secret}"));
+        assert_eq!(
+            masked,
+            "비밀 [removed: google client secret], then\n[removed: google client secret]"
+        );
+        assert_eq!(mask_secrets(&masked), masked);
+        // The prefix alone and a run one byte short are kept as they are.
+        let short = &secret[..secret.len() - 1];
+        for kept in ["it begins GOCSPX- and goes on", "GOCSPX", short] {
+            assert_eq!(mask_secrets(kept), kept);
+        }
+    }
 
     // spec: specs/ap/request.md#R7
     #[test]
