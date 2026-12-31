@@ -200,6 +200,26 @@ fn lead_message(text: &str) -> bool {
             .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
     })
 }
+/// What lies in the one pasted block that is the whole prompt (R27 (b)); with a word beside it, a
+/// second block or another closing tag, the prompt itself: then there are words of the user's.
+fn pasted_whole(text: &str) -> &str {
+    let inner = || {
+        let block = text.trim().strip_prefix("<pasted_content")?;
+        let (mark, rest) = block.split_once('>')?;
+        let (inner, end) = rest.rsplit_once("</pasted_content")?;
+        ((mark.is_empty() || mark.starts_with(' '))
+            && end.strip_suffix('>') == Some(mark)
+            && !inner.contains("pasted_content"))
+        .then(|| inner.trim())
+    };
+    inner().unwrap_or(text)
+}
+/// Whether an agent says of the prompt itself that it wrote it: another session's message (R34) or one
+/// that begins with `ORCH` (R27 (b)), typed or pasted whole.
+fn of_an_agent(prompt: &str) -> bool {
+    let said = pasted_whole(prompt);
+    peer(said) || lead_message(said)
+}
 /// Allowed skew when `history.jsonl` sits slightly after a line's `created_at` (R7 (d)), or when
 /// an Antigravity hook request's `said_at` trails `created_at` at `Stop` (R30).
 const AGY_HISTORY_CLOCK_SKEW_SECS: u64 = 60;
@@ -1548,7 +1568,7 @@ fn agy_prompt_recorded(
         return Ok(None);
     };
     let bare = slash_command(prompt).is_some_and(|(_, words)| words.is_empty());
-    if envelope(prompt) || lead_message(prompt) || bare {
+    if envelope(prompt) || of_an_agent(prompt) || bare {
         return Ok(None);
     }
     let session =
@@ -1816,7 +1836,7 @@ fn prompt_recorded(
         .ok_or_else(invalid)?;
     let not_found = || "words_not_found".to_owned();
     // The skip rules come before any file read or call to the store.
-    if envelope(prompt) || lead_message(prompt) {
+    if envelope(prompt) || of_an_agent(prompt) {
         return Ok(None);
     }
     let command = slash_command(prompt);
