@@ -779,7 +779,7 @@ def cmd_submit(args: argparse.Namespace) -> None:
 
     req_path = Path(args.requests)
     if not req_path.is_file():
-        fail("requests_not_found", str(req_path))
+        fail("requests_not_found")
 
     names = wall("Names", args.academy)
     raw_bytes = req_path.read_bytes()
@@ -819,7 +819,7 @@ def cmd_submit(args: argparse.Namespace) -> None:
         requests_list.append({"custom_id": cid, "params": params})
 
     if not requests_list:
-        fail("requests_empty", str(req_path))
+        fail("requests_empty")
     if len(requests_list) > max_req:
         fail("over_max_requests", f"{len(requests_list)} > {max_req}")
 

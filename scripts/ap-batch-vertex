@@ -727,7 +727,7 @@ def prepare_requests(
     """Single-read snapshot: validate JSONL, refuse fileData/inlineData, refuse maxOutputTokens
     over cap (defaulting an absent value), and compute conservative half-rate batch estimate in USD micros."""
     if not path.is_file():
-        fail("requests_not_found", str(path))
+        fail("requests_not_found")
     names = wall("Names", academy)
     raw_bytes = path.read_bytes()
     raw_text = raw_bytes.decode("utf-8")
@@ -792,7 +792,7 @@ def prepare_requests(
         out_lines.append(encoded + b"\n")
         count += 1
     if count == 0:
-        fail("requests_empty", str(path))
+        fail("requests_empty")
 
     in_rate = price_row["input"]
     out_rate = price_row.get("output", Decimal(0))
@@ -1360,6 +1360,8 @@ def cmd_submit(args: argparse.Namespace) -> None:
         fail("unpriced_model", f"no price row for {short_model}@{location}")
 
     req_path = Path(args.requests)
+    if args.display_name and wall("Names", args.academy).in_text(args.display_name):
+        fail("input_personal_data", {"field": "display_name", "form": "listed_name"})
     count, upload_bytes, sum_in, sum_out, worst_case_micros = prepare_requests(
         req_path, embedding, price_row, args.academy
     )

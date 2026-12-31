@@ -21,6 +21,7 @@ import ap_programs as table  # noqa: E402
 LISTS = "/var/lib/agent-platform/private/pupil-terms"
 FIRST_LIST = "roster.json"  # searched anywhere in a text; a term of any other list only where no Hangul syllable stands before it, as in ap-pupil-terms
 ACADEMY, ACADEMY_LISTS = "academy", frozenset({FIRST_LIST, "roster-lms.json"})
+NEEDED = ACADEMY_LISTS | {"roster-studio.json"}  # a list that is gone would let its names pass unasked
 ESCAPED_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
 
@@ -44,10 +45,10 @@ def check_paths(academy: bool, *raw_paths: str) -> None:
 def _terms(path: Path) -> set[str]:
     """The terms of one list, by the rules of the hooks in host/git/hooks."""
     data = json.loads(path.read_bytes().decode("utf-8"), parse_int=str, parse_float=str)
-    found = {part for row in data for key in ("student_name", "student_id") if isinstance(row.get(key), str)
-             for part in re.split(r"[\n\x00]", row[key]) if len(part) >= 2}
-    if not found: raise ValueError("no term")
-    return found
+    found = [{part for key in ("student_name", "student_id") if isinstance(row.get(key), str)
+              for part in re.split(r"[\n\x00]", row[key]) if len(part) >= 2} for row in data]
+    if not found or not all(found): raise ValueError("no term")
+    return set().union(*found)
 
 
 class Names:
@@ -56,7 +57,7 @@ class Names:
     def __init__(self, academy: bool) -> None:
         folder = Path(os.environ.get("AP_PUPIL_TERMS_DIR", "").strip() or LISTS)
         try:
-            if not (folder / FIRST_LIST).is_file(): raise ValueError("no first list")
+            if not all((folder / name).is_file() for name in NEEDED): raise ValueError("a list is missing")
             lists = {p.name: _terms(p) for p in sorted(folder.glob("roster*.json"))}
         except (OSError, ValueError, TypeError, AttributeError): raise WallError("roster_unreadable")
         opened = {t for name, terms in lists.items() if academy and name in ACADEMY_LISTS for t in terms}

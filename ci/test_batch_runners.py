@@ -4037,20 +4037,32 @@ class TestProgramWall(unittest.TestCase):
             self.passes(self.submit("scratch", text))
 
     # spec: specs/ap/batch-runners.md#R18
+    def test_a_listed_name_in_the_display_name_is_refused(self) -> None:
+        for name, extra, code in ((STUDIO_NAME, ["--academy"], "input_personal_data"), (MATH_NAME, [], "input_personal_data"),
+                                  (MATH_NAME, ["--academy"], "requests_not_found"), ("a job", [], "requests_not_found")):
+            rc, answer = run_cmd([str(VERTEX_BIN), "submit", "--model", "gemini-helium", "--requests", str(self.base / f"no-{MATH_NAME}"), "--dry-run",
+                                  "--display-name", f"x {name}", *extra], env=self.env)
+            with self.subTest(extra=extra, code=code):
+                self.assertEqual((rc, answer["code"]), (2, code))
+                self.assertNotIn(MATH_NAME, json.dumps(answer, ensure_ascii=False))  # nor the path of a file that is not there
+
+    # spec: specs/ap/batch-runners.md#R18
     def test_what_cannot_be_read_refuses(self) -> None:
         lists = self.base / "lists"
         lists.mkdir()
         env = {"AP_PUPIL_TERMS_DIR": str(lists)}
         first = lists / "roster.json"
         good = json.dumps([{"student_name": MATH_NAME}])
-        for rows in ({}, {"roster-studio.json": good}, {"roster.json": "["}, {"roster.json": "[]"}, {"roster.json": good, "roster-studio.json": "{}"},
-                     {"roster.json": good, "roster-other.json": "[1]"}):
+        whole = {"roster.json": good, "roster-lms.json": good, "roster-studio.json": good}
+        for rows in ({}, *({k: v for k, v in whole.items() if k != gone} for gone in whole), {**whole, "roster.json": "["}, {**whole, "roster.json": "[]"},
+                     {**whole, "roster-studio.json": "{}"}, {**whole, "roster-other.json": "[1]"},
+                     *({**whole, "roster-studio.json": json.dumps([{"student_name": STUDIO_NAME}, entry])} for entry in ({"student_name": None}, {"student_name": "가"}, {}))):
             for old in lists.iterdir(): old.unlink()
             for name, text in rows.items(): (lists / name).write_text(text, encoding="utf-8")
             with self.subTest(rows=sorted(rows)):
                 self.assertEqual([c for c, _ in self.submit("scratch", "Hi", "--academy", env=env)], ["roster_unreadable"] * 2)
         for old in lists.iterdir(): old.unlink()
-        first.write_text(good, encoding="utf-8")
+        for name, text in whole.items(): (lists / name).write_text(text, encoding="utf-8")
         (lists / "roster-third.json").write_text(json.dumps([{"student_name": STUDIO_NAME}]), encoding="utf-8")  # a list of nobody known stays closed
         self.assertEqual([c for c, _ in self.submit("scratch", STUDIO_NAME, "--academy", env=env)], ["input_personal_data"] * 2)
         first.write_text(json.dumps([{"student_name": STUDIO_NAME}]), encoding="utf-8")  # a name of both: the academy's own work passes, no other does
