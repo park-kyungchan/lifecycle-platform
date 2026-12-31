@@ -104,6 +104,9 @@ class _FakeMcpState:
     def __init__(self) -> None:
         self.calls: list[dict] = []
         self.fail_code: int = 0
+        self.refuse_text: tuple[str, ...] = ()
+        self.refuse_code: int = 403
+        self.refuse_inside: bool = False
         self.use_sse: bool = False
         self.sse_eol: str = "\n"
         self.sse_extra: str = ""
@@ -129,6 +132,12 @@ def _start_fake_mcp(state: _FakeMcpState):
                 self.send_header("Location", state.redirect_location)
                 self.end_headers()
                 return
+            text = body.get("params", {}).get("arguments", {}).get("text", "")
+            refused = any(p in text for p in state.refuse_text)
+            if refused and not state.refuse_inside:
+                self.send_response(state.refuse_code)
+                self.end_headers()
+                return
             if state.fail_code or any(p in json.dumps(body) for p in ("/etc/passwd", "/etc/shadow")):
                 # The web firewall of the real mail service answers 403 to a body with one of these paths (measured 2026-12-30).
                 self.send_response(state.fail_code or 403)
@@ -149,7 +158,7 @@ def _start_fake_mcp(state: _FakeMcpState):
                 if name == "account_current":
                     wrapped = {"status": 200, "body": {"data": {"mailboxes": [{"resourceId": "mb-1", "address": "owner-box-dest"}]}}}
                 elif name == "send_email":
-                    wrapped = state.send_email_wrapped if state.send_email_wrapped is not None else {"status": 200, "body": {"ok": True}}
+                    wrapped = {"status": state.refuse_code, "body": {}} if refused else state.send_email_wrapped if state.send_email_wrapped is not None else {"status": 200, "body": {"ok": True}}
                 else:
                     wrapped = {"status": 404, "body": {}}
                 result = {"content": [{"type": "text", "text": json.dumps(wrapped)}]}
@@ -929,6 +938,66 @@ class LoginAlarmTest(unittest.TestCase):
         link_cfg.symlink_to(self.cfg_path)
         with self.assertRaises(OSError):
             self.mod.read_config(str(link_cfg))
+
+    # spec: specs/ap/login-alarm.md#R3
+    def test_refused_text_goes_as_counts_and_holds_nothing_back(self) -> None:
+        t0 = 1798592400
+        self.assertEqual(self.run_alarm(now=t0)[0], 0)
+        now = t0
+        # The service refuses as the HTTP code (its web firewall) or as the status inside the tool's answer.
+        for inside, code, sure in ((False, 403, "mail:HTTP_403"), (True, 422, "mail:send_email_status_422")):
+            with self.subTest(inside=inside):
+                last, now, src = now, now + 300, f"192.0.2.{code % 100 + 60}"
+                login = {"__REALTIME_TIMESTAMP": str((last + 60) * 1_000_000), "_UID": "0", "SYSLOG_IDENTIFIER": "sshd"}
+                self.write_journal({"entries": [
+                    {**login, "__CURSOR": f"r-{code}", "MESSAGE": f"Accepted publickey for root from {src} port 50000 ssh2"},
+                    {**login, "__CURSOR": f"f-{code}", "MESSAGE": f"Failed password for root from {src} port 50001 ssh2"},
+                ]})
+                before = (self.state_dir / "state.json").read_text(encoding="utf-8")
+                self.mcp_state.refuse_inside, self.mcp_state.refuse_text = inside, (src,)
+
+                # A failure after which the mail may have gone: nothing is sent in its place, nothing advances.
+                for unsure in (500, 429, 401):
+                    self.mcp_state.calls.clear()
+                    self.mcp_state.refuse_code = unsure
+                    rc, out, _ = self.run_alarm(now=now)
+                    self.assertEqual((rc, json.loads(out)["errors"]), (1, [sure.replace(str(code), str(unsure))]))
+                    self.assertEqual(len(self.sent_mails()), 1)
+                # Everything is refused: nothing advances.
+                self.mcp_state.refuse_text, self.mcp_state.refuse_code = (src, "처음 보는 접속"), code
+                self.assertEqual(json.loads(self.run_alarm(now=now)[1])["mail"], "failed")
+                self.assertEqual((self.state_dir / "state.json").read_text(encoding="utf-8"), before)
+
+                # Only the text is refused: the counts go, the text stays here, and the next event goes out whole.
+                self.mcp_state.calls.clear()
+                self.mcp_state.refuse_text = (src,)
+                rc, out, err = self.run_alarm(now=now)
+                self.assertEqual((rc, json.loads(out)["mail"], json.loads(out)["errors"]), (1, "sent", [f"{sure}:counts_only"]))
+                refused, counts = [m["text"] for m in self.sent_mails()]
+                self.assertIn(src, refused)
+                self.assertNotIn(src, counts)
+                self.assertIn("처음 보는 접속 2건(그중 로그인 성공 1건), 평소 기기 0건", counts)
+                kept = self.state_dir / f"refused-{hashlib.sha256(refused.encode()).hexdigest()[:12]}.txt"
+                self.assertEqual(kept.read_text(encoding="utf-8"), refused)
+                self.assertEqual(stat.S_IMODE(kept.stat().st_mode), 0o600)
+                self.assert_no_secrets(out + err + refused + counts)
+
+                self.mcp_state.calls.clear()
+                last, now = now, now + 300
+                self.write_journal({"entries": [{**login, "__REALTIME_TIMESTAMP": str((last + 60) * 1_000_000), "__CURSOR": f"n-{code}", "MESSAGE": "Accepted publickey for root from 192.0.2.77 port 50000 ssh2"}]})
+                self.assertEqual(self.run_alarm(now=now)[0], 0)
+                self.assertEqual(len(self.sent_mails()), 1)
+                self.assertIn("192.0.2.77", self.sent_mails()[0]["text"])
+
+        # A journal that fails keeps `since` where it was: a second refused text does not replace the first.
+        kept_before = set(self.state_dir.glob("refused-*"))
+        self.mcp_state.refuse_text = ("파일 변경",)
+        self.write_journal({"exit": 1})
+        for i, name in enumerate(("/etc/sudoers", "/etc/pam.d/sshd")):
+            (self.files_root / name.lstrip("/")).write_text(f"changed-{i}\n", encoding="utf-8")
+            self.assertEqual(json.loads(self.run_alarm(now=now + 300 * (i + 1))[1])["mail"], "sent")
+        texts = [p.read_text(encoding="utf-8") for p in set(self.state_dir.glob("refused-*")) - kept_before]
+        self.assertEqual(sorted("sudoers" in t for t in texts), [False, True])
 
     def test_units_spec_and_line_budget(self) -> None:
         lines = SCRIPT.read_text(encoding="utf-8").splitlines()
