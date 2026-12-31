@@ -13,6 +13,7 @@ Nice=19
 IOSchedulingClass=idle
 CPUQuota=50%
 MemoryMax=512M
+OOMPolicy=continue
 TimeoutStartSec=3600
 UMask=0077
 Environment=TZ=UTC

@@ -62,10 +62,10 @@ def validate_places(places):
 
 
 def load_programs(path, copy_path):
-    table, copied = read_json(path), read_json(copy_path)["copy"].values()
+    table, private = read_json(path), read_json(copy_path)
     if not isinstance(table, list): raise ValueError("programs table must be a list")
     claims, places, priv, names = [], {}, [], []
-    for p in (os.path.normpath(p) for s in copied for p in s["trees"] + s["databases"] if p.startswith("/")):  # what only the encrypted copy may hold
+    for p in (os.path.normpath(p) for p in [*private["left_out"], *(p for s in private["copy"].values() for p in s["trees"] + s["databases"])] if p.startswith("/")):  # what only the encrypted copy may hold, or not even it
         priv.append("/".join(p.split("/")[:4]) if below(p, "/var/lib") else p)
     for p in table:
         name = p["name"]
