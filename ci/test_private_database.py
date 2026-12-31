@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 AP_PG = ROOT / "scripts" / "ap-pg"
 REHEARSE = ROOT / "scripts" / "ap-academy-rehearse"
 MOVE = ROOT / "scripts" / "ap-academy-move"
-ACADEMY = Path(os.environ.get("AP_ACADEMY_REPO") or "/root/workspace/platforms/academy-platform")
+ACADEMY = Path(os.environ.get("AP_ACADEMY_REPO") or "/root/workspace/platforms/academy-tools")
 BIN = os.environ.get("AP_PRIVATE_DB_BIN")
 RUNS = bool(BIN) and os.geteuid() == 0 and shutil.which("docker") is not None and ACADEMY.is_dir()
 if not RUNS:

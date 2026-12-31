@@ -219,8 +219,10 @@ Until step 6 the watch's `settings <repository> ruleset:...` (`specs/ap/watch.md
 each listed repository, and is not acted on before step 5. `park-kyungchan/academy-tools`, which
 `repositories.json` also lists, is not applied in step 6: only once the App is installed on it under the
 Academy's own task. Until then its finding stays, expected, and an apply there would block every pull
-request of it. `park-kyungchan/academy-platform` stays in `visibility` alone: its merge settings, its Actions policy
-and its Dependabot alerts are compared no more, because it takes no new work and is archived.
+request of it. `park-kyungchan/academy-platform` stays in `visibility` alone. Everything else
+of it is compared no more: the three rulesets, the Actions secrets, the Actions policy, the merge settings, the
+Dependabot alerts and security updates. A change of any of them there opens no finding. It takes no new work, and the
+Lead archives it once nothing is open there.
 
 (vi) What a stage token still reaches: every branch and pull request of its repository, another unit's
 too (a push, a close, a branch deleted, a tag created). None of that reaches `main`, which takes only a
