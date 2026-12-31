@@ -56,6 +56,16 @@ if sys.argv[1:5] == ["secrets", "versions", "access", "latest"]:
 sys.exit(2)
 """
 
+FAKE_DOCKER = """#!/usr/bin/env python3
+import os, sys
+fail, args = os.environ.get("FAKE_DOCKER_FAIL"), sys.argv[1:]
+if args == ["exec", "box", "pg_dump", "-w", "-U", "usr", "-Fc", "base"]:
+    sys.stdout.write("" if fail == "empty" else "dump of usr base"); sys.exit(fail == "pg_dump")
+if args == ["exec", "-i", "box", "pg_restore", "-f", "/dev/null"]:
+    sys.exit(fail == "pg_restore" or sys.stdin.read() not in ("dump of usr base", ""))
+sys.exit(2)
+"""
+
 FAKE_TAR_WRAPPER = """#!/usr/bin/env python3
 import os, sys
 state = os.environ["FAKE_TAR_STATE"]
@@ -594,11 +604,31 @@ class PrivateCopyTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("edu-lessons: missing_source", res.stderr)
 
-        for bad_path in ("/", "//", "/etc", "/var/lib", "/etc/line-gateway/env", "/var/lib/studio", "/var/lib/phoneagent/data"):
+        for bad_path in ("/", "//", "/etc", "/var/lib", "/etc/line-gateway/env", "/var/lib/phoneagent", "/var/lib/phoneagent/data"):
             self.write_cfg(copy_sets={"edu-lessons": {"trees": [bad_path], "databases": []}})
             res = self.run_copy(extra_args=("--set", "edu-lessons"))
             self.assertEqual(res.returncode, 2)
             self.assertIn("forbidden_path_configured", res.stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_a_database_of_a_container_goes_as_a_dump_that_was_read_once(self) -> None:
+        make_exe(self.bin_dir / "docker", FAKE_DOCKER)
+        store, folder = self.root / "store", self.remote / "fake" / "vps-private-copy-enc"
+        for d in ("files", "pg", "run"): (store / d).mkdir(parents=True)
+        (store / "files" / "a").write_text("a", encoding="utf-8"); (store / "pg" / "live").write_text("live", encoding="utf-8")
+        cfg = {"data": {"trees": [str(store)], "databases": ["postgres:box/usr/base"]}}
+        self.write_cfg(copy_sets=cfg, left_out={str(store / "pg"): "not copied: dumped", str(store / "run"): "made again by it"})
+        res = self.run_copy(extra_args=("--set", "data"))
+        self.assertIn("data: sent ", res.stdout, res.stderr)
+        self.assertEqual({k: v for k, v in self.decrypt_members(next(folder.iterdir())).items()}, {"db/base.pgdump": b"dump of usr base", str(store / "files" / "a")[1:]: b"a"})
+        for fail in ("pg_dump", "pg_restore", "empty"):
+            with self.subTest(fail=fail):
+                bad = self.run_copy(extra_args=("--set", "data"), extra_env={"FAKE_DOCKER_FAIL": fail})
+                self.assertEqual((bad.returncode, "data: db_backup_failed (0)" in bad.stderr, len(list(folder.iterdir()))), (3, True, 1), bad.stderr)
+        for wrong in ("postgres:box/usr", "postgres:Box/usr/base", "postgres:box/usr/base;x", "postgres:-v/usr/base"):
+            with self.subTest(wrong=wrong):
+                self.write_cfg(copy_sets={"data": {"trees": [], "databases": [wrong]}})
+                self.assertEqual(self.run_copy(extra_args=("--set", "data")).returncode, 2)
 
     # spec: specs/ap/archive.md#R66
     def test_credential_filter_in_git_dirs_symlinks_and_extensionless(self) -> None:
@@ -761,11 +791,13 @@ class PrivateCopyTest(unittest.TestCase):
         )
         self.assertEqual(cfg["copy"]["bundles-open"], {"trees": ["/root/workspace/archive/bundles/open"], "databases": []})
         self.assertEqual(cfg["copy"]["studio-commits"], {"trees": ["/root/workspace/platforms/studio/.git"], "databases": []})
-        self.assertEqual(set(cfg["copy"]), {"edu-lessons", "small", "bundles-open", "studio-commits", "academy-tasks", "academy-papers",
+        self.assertEqual(cfg["copy"]["bundles-asks"], {"trees": ["/root/workspace/archive/bundles/asks"], "databases": []})
+        self.assertEqual(cfg["copy"]["studio-data"], {"trees": ["/var/lib/studio"], "databases": ["postgres:studio-pg/studio/studio"]})
+        self.assertEqual(set(cfg["copy"]), {"edu-lessons", "small", "bundles-open", "bundles-asks", "studio-data", "studio-commits", "academy-tasks", "academy-papers",
                                             "lesson-marble", "lesson-marble-faces", "lesson-marble-looks",
                                             "lesson-real", "lesson-real-rehearsal", "lesson-real-install", "lesson-real-stores", "lesson-real-days"})
         # Every exemption word for word: one more, or one that no longer waits, is a change of this test
-        work, archive, tools, asked = "/root/workspace/work/", "/root/workspace/archive/", "/root/workspace/tools/", "; the owner has not been asked"
+        work, archive, tools = "/root/workspace/work/", "/root/workspace/archive/", "/root/workspace/tools/"
         marble, checkout = work + "edu-lesson-marble/", "made again by checking out commit {} of academy-platform, which is on GitHub"
         expected_left_out = {
             work + ".claude": "made again by Claude Code: only the lock of its scheduled jobs",
@@ -779,7 +811,9 @@ class PrivateCopyTest(unittest.TestCase):
             work + "edu-python-course": "waits for its move to learning/sources, which the set learning copies",
             **{archive + f"edu-lessons-backup-{at}.tgz": "not copied: its commits and files are in the set edu-lessons, but for one file of local settings"
                for at in ("20261128T215119Z", "20261128T220532Z")},
-            archive + "bundles": "not copied: open/ is the set bundles-open; asks/ holds commits of private repositories" + asked,
+            archive + "bundles": "not copied: a file directly in it; its folders open/ and asks/ are the sets bundles-open and bundles-asks",
+            "/var/lib/studio/pg": "not copied: the files of the running database, whose dump is in the set studio-data",
+            "/var/lib/studio/run": "made again by the container studio-pg: its socket",
             tools + "line-gateway": "made again by checking out its history (.git in the set small)",
             tools + "rea": "made again by downloading the tools",
             tools + "rea-android": "made again by downloading the tools",
