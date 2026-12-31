@@ -201,7 +201,8 @@ fn lead_message(text: &str) -> bool {
     })
 }
 /// What lies in the one pasted block that is the whole prompt (R27 (b)); with a word beside it, a
-/// second block or another closing tag, the prompt itself: then there are words of the user's.
+/// second block or another such tag, the prompt itself: then there may be words of the user's. The bare
+/// word `pasted_content` in the block is no tag.
 fn pasted_whole(text: &str) -> &str {
     let inner = || {
         let block = text.trim().strip_prefix("<pasted_content")?;
@@ -209,7 +210,9 @@ fn pasted_whole(text: &str) -> &str {
         let (inner, end) = rest.rsplit_once("</pasted_content")?;
         ((mark.is_empty() || mark.starts_with(' '))
             && end.strip_suffix('>') == Some(mark)
-            && !inner.contains("pasted_content"))
+            && !["<pasted_content", "</pasted_content"]
+                .iter()
+                .any(|tag| inner.contains(tag)))
         .then(|| inner.trim())
     };
     inner().unwrap_or(text)
@@ -1741,8 +1744,9 @@ fn hook_search(
         .map(|(rows, _)| rows)
 }
 /// `UserPromptSubmit` (R27, R36): the prompt recorded, verified or not, followed by the owner's
-/// standing rules when present and not already pasted (R36), nothing for an envelope prompt or a
-/// message of the general Lead (`ORCH`), or why it is not recorded.
+/// standing rules when present and not already pasted (R36), nothing for an envelope prompt, a
+/// message of the general Lead (`ORCH`) or one pasted block that holds such a message or one of R34
+/// (R27 (b)), or why it is not recorded.
 fn prompt_hook(
     s: &mut impl System,
     store: Option<&str>,

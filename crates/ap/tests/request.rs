@@ -2487,6 +2487,8 @@ fn r27_an_agents_message_that_is_pasted_whole_is_no_word_of_the_owner() {
         "<pasted_content>ORCH go</pasted_content>",
         "<pasted_content id=\"1\">\n<cross-session-message from=\"x\">hi</cross-session-message>\n</pasted_content id=\"1\">",
         "<pasted_content id=\"1\">[Cross-session delivery notice] sent</pasted_content id=\"1\">",
+        // The bare word is no tag.
+        "<pasted_content id=\"1\">\nORCH orch-a: the hook now unwraps pasted_content blocks\n</pasted_content id=\"1\">",
     ] {
         let mut f = holding(&[typed(T, prompt)]);
         assert_eq!(hook(&mut f, None, &submitted(prompt)), None, "{prompt:?}");
