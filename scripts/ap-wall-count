@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""ap-wall-count: do full names of one academy's pupils lie in the directories of the other? Counts only (specs/ap/wall-count.md).
+
+Usage:
+  ap-wall-count [--paths]   count, write last.json, judge; exit 0, 1 (a count rose above the accepted one) or 2 (no whole count)
+  ap-wall-count accept      take the last whole count as the accepted one
+
+Of Studio it reads work/studio and work/studio-music-art only, never /var/lib/studio, and no database.
+--paths, for a look by hand, also names the files on stderr, every listed term in them masked.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import stat
+import sys
+import time
+import unicodedata
+from collections.abc import Iterator
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import ap_programs as table  # noqa: E402
+
+LISTS = "/var/lib/agent-platform/private/pupil-terms"
+STATE = "/var/lib/agent-platform/private/wall-count"
+NAMES = {"academy": ("roster.json", "roster-lms.json"), "studio": ("roster-studio.json",)}
+FIRST_LIST = "roster.json"  # a name of it counts anywhere, one of another list only where no Hangul syllable stands before it, as in ap-pupil-terms
+SIDES = {"studio_in_academy": ("studio", "academy"), "academy_in_studio": ("academy", "studio")}  # whose names, in whose directories
+SKIP = frozenset({".git", "node_modules", ".venv", "target", "__pycache__"})  # packed by Git, or made again by a build
+FULL_NAME_RE = re.compile(r"(?:[^\uac00-\ud7a3]*[\uac00-\ud7a3]){3}")
+# Bytes read at once; carried over so that a name on the seam is found, more than any form of a name has; and the first of
+# those, which were judged with what stood before them.
+CHUNK, KEPT, SEEN = 4 << 20, 256, 6
+MEASURES = ("files", "names", "pairs")
+
+
+class Fault(Exception):
+    """There is no whole count; str() is a code."""
+
+
+def read_list(path: Path) -> set[str]:
+    try: rows = json.loads(path.read_bytes().decode("utf-8"), parse_int=str, parse_float=str)
+    except (OSError, ValueError): raise Fault("list_unreadable")
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows): raise Fault("list_unreadable")
+    return {unicodedata.normalize("NFC", part) for r in rows for key in ("student_name", "student_id") if isinstance(r.get(key), str)
+            for part in re.split(r"[\n\x00]", r[key]) if len(part) >= 2}
+
+
+def forms(name: str) -> set[bytes]:
+    """How a name stands in a file: composed, decomposed, or as the escapes of JSON."""
+    escaped = json.dumps(name)[1:-1]
+    return {name.encode(), unicodedata.normalize("NFD", name).encode(), escaped.encode(), re.sub(r"(?<=\\u)\w{4}", lambda m: m[0].upper(), escaped).encode()}
+
+
+def pattern(words: set[bytes]) -> re.Pattern[bytes]:
+    """One expression for all words, branching byte by byte, so that its cost does not grow with their number."""
+    root: dict = {}
+    for word in words:
+        node = root
+        for byte in word: node = node.setdefault(byte, {})
+        node[None] = {}
+
+    def spell(node: dict) -> bytes:
+        if None in node: return b""
+        ways = [re.escape(bytes([byte])) + spell(child) for byte, child in sorted(node.items())]
+        return ways[0] if len(ways) == 1 else b"(?:" + b"|".join(ways) + b")"
+    return re.compile(spell(root))
+
+
+def after_hangul(before: bytes) -> bool:
+    if escape := re.search(rb"\\u([0-9a-fA-F]{4})$", before): return 0xAC00 <= int(escape[1], 16) <= 0xD7A3
+    last = before.decode("utf-8", "ignore")[-1:]
+    return bool(re.fullmatch("[\uac00-\ud7a3\u1100-\u11ff]", last)) and before.endswith(last.encode())
+
+
+class Search:
+    """The names of one academy: `anywhere` of the first list, `bounded` of the others."""
+
+    def __init__(self, anywhere: set[str], bounded: set[str]) -> None:
+        self.free = anywhere
+        self.of = {form: name for name in sorted(anywhere | bounded) for form in forms(name)}
+        self.re = pattern(set(self.of))
+
+    def found(self, data: bytes, at: int = 0) -> set[str]:
+        out = set()
+        while hit := self.re.search(data, at):
+            name = self.of[hit[0]]
+            if name in self.free or not after_hangul(data[max(0, hit.start() - 6):hit.start()]): out.add(name)
+            at = hit.start() + 1
+        return out
+
+
+def file_names(path: str, search: Search, deadline: float) -> set[str]:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb", buffering=0) as fh:
+        if not stat.S_ISREG(os.fstat(fd).st_mode): return set()
+        out, tail = set(), b""
+        while data := fh.read(CHUNK):
+            if time.monotonic() > deadline: raise Fault("out_of_time")
+            out |= search.found(tail + data, SEEN if len(tail) == KEPT else 0)
+            tail = (tail + data)[-KEPT:]
+        return out
+
+
+def entries(top: str) -> Iterator[tuple[str, os.DirEntry]]:
+    """Every file and directory below `top`, no link followed; what vanishes on the way is no fault, what cannot be read is."""
+    todo = [top]
+    while todo:
+        try:
+            with os.scandir(todo.pop()) as it:
+                for entry in it:
+                    if entry.is_symlink(): continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name in SKIP: continue
+                        todo.append(entry.path)
+                    yield entry.path, entry
+        except FileNotFoundError: continue
+
+
+def count(search: Search, tops: list[str], deadline: float, show) -> dict:
+    files, names, pairs, by = 0, set(), 0, {}
+    for top in tops:
+        if not os.path.isdir(top) or os.path.islink(top): raise Fault("directory_missing")
+        by[top] = 0
+        try:
+            for path, entry in entries(top):
+                found = search.found(os.fsencode(entry.name))
+                if entry.is_file(follow_symlinks=False):
+                    try: found |= file_names(path, search, deadline)
+                    except FileNotFoundError: continue
+                if time.monotonic() > deadline: raise Fault("out_of_time")
+                if found: files += 1; names |= found; pairs += len(found); by[top] += 1; show(path)
+        except OSError: raise Fault("unread")
+    return {"files": files, "names": len(names), "pairs": pairs, "by": by}
+
+
+def directories(table_path: str) -> tuple[dict[str, list[str]], list[str]]:
+    """What is read of each academy, and what is not: of Studio its homes alone, because its places hold its real rows."""
+    try: rows = {p.name: p for p in table.load(table_path)}
+    except table.ProgramsError: raise Fault("programs_unreadable")
+    if not {"academy", "studio"} <= rows.keys(): raise Fault("programs_unreadable")
+    return {"academy": [*rows["academy"].homes, *rows["academy"].places], "studio": [*rows["studio"].homes]}, [*rows["studio"].places]
+
+
+def write(path: Path, found: dict) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    new = path.with_name(path.name + ".new")
+    with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w", encoding="utf-8") as fh:
+        json.dump(found, fh, indent=1); fh.write("\n"); fh.flush(); os.fsync(fh.fileno())
+    os.replace(new, path)
+
+
+def read_counts(path: Path) -> dict | None:
+    """The three numbers of each side; None when the file is not there."""
+    try: data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError: return None
+    except (OSError, ValueError): raise Fault("state_unreadable")
+    try: out = {side: {m: data[side][m] for m in MEASURES} for side in SIDES}
+    except (KeyError, TypeError): raise Fault("state_unreadable")
+    if not all(type(n) is int and n >= 0 for c in out.values() for n in c.values()): raise Fault("state_unreadable")
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="ap-wall-count")
+    ap.add_argument("act", nargs="?", choices=["accept"])
+    ap.add_argument("--paths", action="store_true", help="also name the files on stderr, listed terms masked")
+    for flag, default in (("--lists", LISTS), ("--state", STATE), ("--programs", str(table.TABLE))): ap.add_argument(flag, default=default)
+    ap.add_argument("--budget", type=float, default=3000, help="seconds after which there is no count")
+    args = ap.parse_args(argv)
+    last, accepted, now = Path(args.state, "last.json"), Path(args.state, "accepted.json"), dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        if args.act:
+            counts = read_counts(last)
+            if counts is None: raise Fault("no_count_yet")
+            write(accepted, {"at": now, **counts})
+            print(json.dumps({"ok": True, "accepted": counts}))
+            return 0
+        lists = {f: read_list(Path(args.lists, f)) for fs in NAMES.values() for f in fs}
+        full = {f: {t for t in terms if FULL_NAME_RE.match(t)} for f, terms in lists.items()}
+        if not all(full.values()): raise Fault("list_without_names")
+        of = {program: set().union(*(full[f] for f in fs)) for program, fs in NAMES.items()}
+        shared = of["academy"] & of["studio"]
+        mask = pattern({form for terms in lists.values() for t in terms for form in forms(t)})
+        def show(path: str) -> None:
+            if args.paths: print(mask.sub(b"<name>", os.fsencode(path)).decode("utf-8", "replace"), file=sys.stderr)
+        (tops, not_read), before, deadline, found = directories(args.programs), read_counts(accepted), time.monotonic() + args.budget, {}
+        for side, (whose, where) in SIDES.items():
+            free = full[FIRST_LIST] - shared if whose == "academy" else set()
+            found[side] = count(Search(free, of[whose] - shared - free), tops[where], deadline, show)
+        rose = [side for side in SIDES if any(found[side][m] > (before[side][m] if before else 0) for m in MEASURES)]
+        write(last, {"at": now, **found})
+        print(json.dumps({"ok": not rose, "rose": rose, **found, "accepted": before, "names_in_both_lists_not_counted": len(shared),
+                          "not_read": not_read}))
+        return 1 if rose else 0
+    except Fault as exc: code = str(exc)
+    except OSError: code = "state_unwritable"
+    print(json.dumps({"ok": False, "fault": code}))
+    return 2
+
+
+if __name__ == "__main__": sys.exit(main())

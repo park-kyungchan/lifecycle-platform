@@ -541,6 +541,7 @@ fn every_service_names_its_role() {
                 | "ap-private-copy"
                 | "ap-pupil-terms"
                 | "ap-pupil-texts"
+                | "ap-wall-count"
                 | "ap-load-series"
                 | "ap-pc-memory"
                 | "ap-pg"
