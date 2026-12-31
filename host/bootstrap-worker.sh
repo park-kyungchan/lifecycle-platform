@@ -19,8 +19,8 @@ programs="bash git tar flock timeout nice setsid find python3 bwrap gcc"
 # The pins. ci/test_bootstrap_worker.py holds them equal to rust-toolchain.toml and to the bun pin of
 # host/deployments/pc-stage-account/install-tools.sh.
 rust=1.100.0
-bun=1.4.3
-bun_sha256=7ce7d6b654eddeec20afddf2396317fba6dc19ab52788a27e894e1806bf8f24b
+bun=1.4.5
+bun_sha256=f05d28a3862f4b84395c7fa32480b835dd47482e80b7e7a49a115227f0c06083
 rustup_init=1.29.4
 rustup_init_sha256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
 # The sha256 of Tailscale's signing key, the same file for each Ubuntu release.
