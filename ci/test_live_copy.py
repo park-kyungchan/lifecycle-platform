@@ -249,6 +249,70 @@ class LiveCopyTest(unittest.TestCase):
         link_res = self.run_copy(academy_db=link_db)
         self.assertEqual(link_res.returncode, 3); self.assertIn("student_terms_failed", link_res.stderr)
 
+    # spec: specs/ap/archive.md#R67
+    def test_student_json_drops_only_type_words(self) -> None:
+        mod = load_script()
+        type_words = ("string", "number", "integer", "boolean", "object", "array", "null", "undefined", "any", "unknown")
+        # Separate JSON files: lowercase "string", titlecase "String", real Korean name, real romanised name, and both in one JSON.
+        self.write_work("edu-schema/lower.json", json.dumps({"studentName": "string"}) + "\n")
+        self.write_work("edu-schema/title.json", json.dumps({"studentName": "String"}) + "\n")
+        self.write_work("edu-schema/other-types.json", json.dumps({"items": [{"studentName": w} for w in type_words[1:]]}) + "\n")
+        self.write_work("edu-schema/mixed-types.json", json.dumps({"items": [{"student_name": w.title()} for w in type_words]}) + "\n")
+        self.write_work("edu-schema/korean.json", json.dumps({"studentName": "홍가명"}) + "\n")
+        self.write_work("edu-schema/roman.json", json.dumps({"studentName": "Stringer Example"}) + "\n")
+        self.write_work("edu-schema/both.json", json.dumps({"schema": {"studentName": "string"}, "row": {"studentName": "홍가명"}}) + "\n")
+        self.write_work("ws-task-a/has-string.txt", "type is string\n")
+        self.write_work("ws-task-a/has-other-types.txt", "number integer boolean object array null undefined any unknown\n")
+        self.write_work("ws-task-a/has-korean.txt", "note for 홍가명\n")
+        self.write_work("ws-task-a/has-roman.txt", "note for Stringer Example\n")
+
+        # Sub-case 1: only "string" in JSON -> file with "string" is copied.
+        only_lower = self.tmp / "only-lower"
+        (only_lower / "edu-s").mkdir(parents=True)
+        (only_lower / "edu-s" / "s.json").write_text(json.dumps({"studentName": "string"}), encoding="utf-8")
+        terms_lower = mod.load_student_terms(self.default_db, only_lower, self.tmp / "absent-roster")
+        self.assertFalse(mod.has_term(b"type is string\n", terms_lower))
+
+        # Sub-case 2: only "String" in JSON -> file with "string" is copied.
+        only_title = self.tmp / "only-title"
+        (only_title / "edu-s").mkdir(parents=True)
+        (only_title / "edu-s" / "s.json").write_text(json.dumps({"studentName": "String"}), encoding="utf-8")
+        terms_title = mod.load_student_terms(self.default_db, only_title, self.tmp / "absent-roster")
+        self.assertFalse(mod.has_term(b"type is string\n", terms_title))
+
+        # Sub-case 3: both "string" and a real name in one JSON -> only the real one counts.
+        both_dir = self.tmp / "both"
+        (both_dir / "edu-s").mkdir(parents=True)
+        (both_dir / "edu-s" / "both.json").write_text(json.dumps({"schema": {"studentName": "string"}, "row": {"studentName": "홍가명"}}), encoding="utf-8")
+        terms_both = mod.load_student_terms(self.default_db, both_dir, self.tmp / "absent-roster")
+        self.assertFalse(mod.has_term(b"type is string\n", terms_both))
+        self.assertTrue(mod.has_term("note for 홍가명\n".encode("utf-8"), terms_both))
+
+        # Sub-case 4: end-to-end archive over self.work checks all cases together.
+        # Note: a romanised name like "Kim Example" also stays a name.
+        self.write_work("edu-schema/kim.json", json.dumps({"studentName": "Kim Example"}) + "\n")
+        self.write_work("ws-task-a/has-kim.txt", "note for Kim Example\n")
+        terms = mod.load_student_terms(self.default_db, self.work, self.tmp / "absent-roster")
+        for w in type_words:
+            self.assertFalse(mod.has_term(f" {w} ".encode("utf-8"), terms), w)
+        tar_path = self.tmp / "type-words.tar.gz"
+        _, _, _, _, skipped, _, _ = mod.build_archive(self.work, self.repos, tar_path, self.tmp, terms=terms)
+        self.assertEqual(skipped, 3)
+        with tarfile.open(tar_path, "r:gz") as tf:
+            names = set(tf.getnames())
+        self.assertIn("work/ws-task-a/has-string.txt", names)
+        self.assertIn("work/ws-task-a/has-other-types.txt", names)
+        self.assertNotIn("work/ws-task-a/has-korean.txt", names)
+        self.assertNotIn("work/ws-task-a/has-roman.txt", names)
+        self.assertNotIn("work/ws-task-a/has-kim.txt", names)
+
+        # Sub-case 5: roster files stay unchanged (not filtered by type words).
+        rdir = self.tmp / "roster-dir"
+        rdir.mkdir()
+        (rdir / "roster-synth.json").write_text(json.dumps([{"student_name": "string"}]), encoding="utf-8")
+        terms_roster = mod.load_student_terms(self.default_db, self.tmp / "empty-work", rdir)
+        self.assertTrue(mod.has_term(b"type is string\n", terms_roster))
+
     def test_vanished_shrunk_and_changed_live_files_do_not_abort(self) -> None:
         keep = self.write_work("ws-task-a/keep.txt", "steady\n")
         shrunk = self.write_work("ws-task-a/shrunk.txt", "short\n")
