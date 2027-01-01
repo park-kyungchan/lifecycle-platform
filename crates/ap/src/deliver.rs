@@ -3918,6 +3918,11 @@ fn ap_pg_backup_and_verify_wait(
     pg_schema: &str,
     lock_wait_sec: Option<u64>,
 ) -> Step<(String, String)> {
+    let tip = c.rec["tip"]
+        .as_str()
+        .filter(|t| hex40(t))
+        .ok_or(No("fetch_failed", Value::Null))?;
+    judged(s, c, tip)?;
     let script = format!("{}/scripts/ap-pg", c.clone);
     let mut argv = vec![
         "-I".to_owned(),
@@ -7948,6 +7953,15 @@ mod pg_ddl_tests {
                     stdout: Vec::new(),
                 });
             }
+            if program == "git" && args.get(2).map(String::as_str) == Some("checkout") {
+                let ok = args.get(1).map(String::as_str) != Some("/fail");
+                return Ok(Reply {
+                    success: ok,
+                    exit: Some(i32::from(!ok)),
+                    bytes: vec![],
+                    stdout: vec![],
+                });
+            }
             self.responses.pop_front().unwrap_or_else(|| {
                 Ok(Reply {
                     success: false,
@@ -8056,6 +8070,7 @@ mod pg_ddl_tests {
     fn f4_3_pre_schema_finishes_backfilling_before_schema_step() {
         let r = json!({});
         let mut c = fake_call(&r);
+        c.rec["tip"] = json!("a".repeat(40));
         let mut s = FakePg {
             has_pg_backend: true,
             ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
@@ -8134,6 +8149,7 @@ mod pg_ddl_tests {
     fn w10c_f7_pre_schema_resolves_active_v1_mismatch_before_schema_step() {
         let r = json!({});
         let mut c = fake_call(&r);
+        c.rec["tip"] = json!("a".repeat(40));
         let mut s = FakePg {
             has_pg_backend: true,
             ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
@@ -8176,6 +8192,7 @@ mod pg_ddl_tests {
     fn w10c_f9_pack_upgrade_2_step_rollout_verifies_backup_and_expect_legacy() {
         let r = json!({});
         let mut c = fake_call(&r);
+        c.rec["tip"] = json!("a".repeat(40));
         let mut s = FakePg {
             has_pg_backend: true,
             ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
@@ -8219,6 +8236,7 @@ mod pg_ddl_tests {
     fn w10c_crash_point_2_rolled_back_pack_upgrade_resumes_refresh() {
         let r = json!({});
         let mut c = fake_call(&r);
+        c.rec["tip"] = json!("a".repeat(40));
         let mut s = FakePg {
             has_pg_backend: true,
             ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
@@ -8284,6 +8302,7 @@ mod pg_ddl_tests {
     fn w10c_f7_successive_ticks_schema_bump_then_activate() {
         let r = json!({});
         let mut c = fake_call(&r);
+        c.rec["tip"] = json!("a".repeat(40));
         let mut s = FakePg {
             has_pg_backend: true,
             ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
@@ -8460,6 +8479,7 @@ mod pg_ddl_tests {
     fn bootstrap_tick_3_activates_legacy_schema_with_verified_backup() {
         let r = json!({});
         let mut c = fake_call(&r);
+        c.rec["tip"] = json!("a".repeat(40));
         let mut s = FakePg {
             has_pg_backend: true,
             ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
@@ -8484,6 +8504,65 @@ mod pg_ddl_tests {
         assert_eq!(out, PgDdlOutcome::Activated);
         assert_eq!(c.rec["pg_ddl"]["status"], "activated");
         assert_eq!(c.rec["pg_ddl"]["domains"][0]["result"], "activated");
+    }
+
+    // spec: specs/ap/deliver.md#R47
+    #[test]
+    fn r47_legacy_store_checks_out_tip_before_ap_pg() {
+        let tip = "a".repeat(40);
+        let r = json!({});
+        let mut c = fake_call(&r);
+        c.rec["tip"] = json!(tip);
+        let mut s = FakePg {
+            has_pg_backend: true,
+            ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
+            responses: VecDeque::from([
+                ok_out(
+                    r#"{"status":"drift","ok":false,"phase":"legacy_v0","hot_pack_version":0,"expected_hot_pack_version":2,"hold_auto_reactivate":false,"pack_upgrade_required":false,"pack_version_newer":false}"#,
+                ),
+                ok_out(r#"{"ok":true,"file":"/b/w.dump"}"#),
+                ok_out(
+                    r#"{"ok":true,"manifest":"/b/w.verify.json","dump_sha256":"b","staging_restore_verified":true}"#,
+                ),
+                ok_out(r#"{"status":"ok","changed":true,"phase":"active","hot_pack_version":2}"#),
+                ok_out(r#"{"status":"ok","ok":true,"phase":"active","hot_pack_version":2}"#),
+            ]),
+            calls: vec![],
+        };
+        let out = pg_ddl_step(&mut s, &mut c, PgDdlStage::Activate).ok();
+        assert_eq!(out, Some(PgDdlOutcome::Activated));
+        let want = format!("-C /tmp/repo checkout --quiet --force --detach {tip}");
+        let co = s
+            .calls
+            .iter()
+            .position(|(p, a)| p == "git" && a.join(" ") == want);
+        let pg = s.calls.iter().position(|(p, a)| {
+            p == "/usr/bin/python3" && a.iter().any(|t| t == "/tmp/repo/scripts/ap-pg")
+        });
+        assert!(matches!((co, pg), (Some(i), Some(j)) if i < j));
+    }
+
+    // spec: specs/ap/deliver.md#R47
+    #[test]
+    fn r47_backup_checkout_failure_refuses_before_ap_pg() {
+        let r = json!({});
+        for (tip, expect_co) in [(json!("a".repeat(40)), true), (json!("bad"), false)] {
+            let mut c = fake_call(&r);
+            c.clone = "/fail".into();
+            c.rec["tip"] = tip;
+            let mut s = FakePg {
+                has_pg_backend: true,
+                ont_help: r#"{"commands":[{"command":"pg check-ddl"}]}"#.into(),
+                responses: VecDeque::from([ok_out(
+                    r#"{"status":"drift","ok":false,"phase":"legacy_v0","hot_pack_version":0,"expected_hot_pack_version":2,"hold_auto_reactivate":false,"pack_upgrade_required":false,"pack_version_newer":false}"#,
+                )]),
+                calls: vec![],
+            };
+            let err = pg_ddl_step(&mut s, &mut c, PgDdlStage::Activate).expect_err("refused");
+            assert_eq!((err.0, &err.1), ("fetch_failed", &Value::Null));
+            assert_eq!(s.calls.iter().any(|(p, _)| p == "git"), expect_co);
+            assert!(!s.calls.iter().any(|(p, _)| p == "/usr/bin/python3"));
+        }
     }
 
     #[test]
@@ -8675,7 +8754,7 @@ mod pg_ddl_tests {
     impl System for SchemaFake {
         fn call(&mut self, program: &str, args: &[String], _input: &Value, _ms: u64) -> Answer {
             self.calls.push((program.to_owned(), args.to_vec()));
-            if program == "git" && args.iter().any(|a| a == "ls-tree") {
+            if program == "git" && args.iter().any(|a| a == "ls-tree" || a == "checkout") {
                 return ok_out("");
             }
             self.responses.pop_front().unwrap_or_else(|| {
@@ -8736,6 +8815,7 @@ mod pg_ddl_tests {
     fn w16_schema_step_pg_backup_success() {
         let r = json!({});
         let mut c = fake_call(&r);
+        c.rec["tip"] = json!("a".repeat(40));
         let mut s = SchemaFake {
             backend: Some(Ok(br#"{"backend":"postgresql"}"#.to_vec())),
             store_exists: true,
@@ -8776,6 +8856,7 @@ mod pg_ddl_tests {
     fn w16_schema_step_pg_backup_failure_aborts_ddl() {
         let r = json!({});
         let mut c = fake_call(&r);
+        c.rec["tip"] = json!("a".repeat(40));
         let mut s = SchemaFake {
             backend: Some(Ok(br#"{"backend":"postgresql"}"#.to_vec())),
             store_exists: true,
