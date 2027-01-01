@@ -7,6 +7,7 @@
   ],
   "no_test_exclude": [
     "specs/ap/roles.md",
-    "specs/evals/questions.md"
+    "specs/evals/questions.md",
+    "content/skills/interview/**"
   ]
 }

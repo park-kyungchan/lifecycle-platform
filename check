@@ -190,7 +190,7 @@ tail_step() {
   return "$rc"
 }
 
-after_build="test_lesson_replay.py test_intake_suite.py test_question_set.py"
+after_build="test_lesson_replay.py test_intake_suite.py test_interview_settle.py test_question_set.py"
 # Single-place exclusion list for tests/test_*.py (every entry must exist and have a reason; checked by ci/test_check_jobs.py).
 TESTS_EXCLUDE=(
   "tests/test_kcpalantir_feed.py" # python-pg lane
@@ -950,13 +950,16 @@ for route_tests in $engine_tests; do
     tail_step engine_route_tests 300 -- env "ONT_BIN=$ont_bin" "$route_tests" --ignored --test-threads=1 --quiet
   fi
 done
-# The tests of evals/lesson/replay and of evals/intake/run build their stores with that engine (which also admits only uid 0).
+# The tests of evals/lesson/replay, of evals/intake/run and of the way of an interview round into the store (specs/ap/interview.md)
+# build their stores with that engine (which also admits only uid 0).
 if [ "${CI:-}" = true ] && [ "$(id -u)" != 0 ]; then
   tail_step test_lesson_replay 300 -- sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_lesson_replay.py'
   tail_step test_intake_suite 360 -- sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_intake_suite.py'
+  tail_step test_interview_settle 300 -- sudo env "ONT_BIN=$ont_bin" "CHECK_SKIPS=$CHECK_SKIPS" python3 -I -B -m unittest discover -s ci -p 'test_interview_settle.py'
 else
   tail_step test_lesson_replay 300 -- env "ONT_BIN=$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_lesson_replay.py'
   tail_step test_intake_suite 360 -- env "ONT_BIN=$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_intake_suite.py'
+  tail_step test_interview_settle 300 -- env "ONT_BIN=$ont_bin" python3 -I -B -m unittest discover -s ci -p 'test_interview_settle.py'
 fi
 # The question set (specs/evals/questions.md R7): its fixture store is built with that engine and the set is asked
 # of it through `ont scenario`; a change that answers fewer questions than evals/questions/baseline.json fails.

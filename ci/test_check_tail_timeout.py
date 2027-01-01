@@ -63,6 +63,7 @@ class CheckTailTimeoutStaticTest(unittest.TestCase):
             ("engine_route_tests", "--ignored --test-threads=1 --quiet", 2),
             ("test_lesson_replay", "test_lesson_replay.py", 2),
             ("test_intake_suite", "test_intake_suite.py", 2),
+            ("test_interview_settle", "test_interview_settle.py", 2),
             ("test_question_set", "test_question_set.py", 2),
             ("test_deliver", "bash scripts/test-deliver.sh", 1),
         ]
