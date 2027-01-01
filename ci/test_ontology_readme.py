@@ -1,5 +1,6 @@
 """Checks that ontology/README.md keeps only live rules and valid citations."""
 from pathlib import Path
+import json
 import re
 import unittest
 
@@ -35,6 +36,18 @@ class TestOntologyReadme(unittest.TestCase):
             if STALE_MIGRATE_BULLET_RE.search(line)
         ]
         self.assertEqual(stale, [], f"stale migrate/rehearsal bullets remain: {stale}")
+
+    def test_each_version_since_65_says_what_it_carries(self):
+        """ontology/migrate takes its highest version from the schema, so a forgotten step would pass unseen but for this."""
+        source = (ROOT / "ontology" / "migrate").read_text(encoding="utf-8")
+        steps = {int(v) for v in re.findall(r"(\d+): step_\d+", source.split("\nSTEPS = {", 1)[1].split("}", 1)[0])}
+        self.assertEqual(steps & {10, 45}, {10, 45})
+        present = json.loads((ROOT / "ontology" / "work.schema.json").read_text(encoding="utf-8"))["version"]
+        for version in range(65, present + 1):
+            section = re.search(rf"^## Version {version}:.*?(?=^## |\Z)", self.text, re.M | re.S)
+            self.assertIsNotNone(section, f"ontology/README.md has no section for version {version}")
+            nothing = f"`ontology/migrate` carries nothing for the pair `{version - 1} {version}`" in section.group(0)
+            self.assertNotEqual(nothing, version in steps, f"version {version}: either a step of ontology/migrate or the sentence that it carries nothing")
 
     def test_head_describes_only_live_source_and_standing_guard(self):
         head_end = next(

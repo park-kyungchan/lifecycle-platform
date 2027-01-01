@@ -4,9 +4,9 @@
 Usage: ontology/migrate <store path> <version before> <version after>
 
 Delivery calls it after it installed `after` over `before` (ontology/README.md, "The migration").
-The contract every later version keeps: the script names the highest version it knows and holds
-one step per version (a version without work is an empty step); for a pair it runs the steps of
-every version above `before` up to `after`; on a pair it does not know (`after` above the highest
+The contract every later version keeps: the highest version it knows is that of the schema file
+beside it, and it holds a step for each version that carries rows; for a pair it runs the steps of
+the versions above `before` up to `after`; on a pair it does not know (`after` above the highest
 version, or `before` not below `after`) it changes nothing, prints {"status":"unknown_pair"} and
 exits 2; it carries no row twice, so a second run with the same arguments changes nothing but for
 rows the old actions added in between.
@@ -21,8 +21,10 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
-HIGHEST = 65
+# The version of the schema beside this file: the number stands there and nowhere else.
+HIGHEST = json.loads(Path(__file__).resolve().with_name('work.schema.json').read_text(encoding='utf-8'))['version']
 ONT = os.environ.get('ONT_BIN', 'ont')
 ENV = {k: v for k, v in os.environ.items() if k not in ('ONT_AGENT', 'ONT_ROLE')}
 
@@ -195,18 +197,9 @@ def step_45(store):
     return carried, already, failed, without
 
 
-def empty_step(store):
-    return 0, 0, 0, 0
-
-
-# One step per version: the step of version v carries a store from v - 1 to v.
-STEPS = {1: empty_step, 2: empty_step, 3: empty_step, 4: empty_step, 5: empty_step, 6: empty_step, 7: empty_step,
-         8: empty_step, 9: empty_step, 10: step_10, 11: empty_step, 12: empty_step, 13: empty_step, 14: empty_step,
-         15: empty_step, 16: empty_step, 17: empty_step, 18: empty_step, 19: empty_step, 20: empty_step, 21: empty_step, 22: empty_step, 23: empty_step, 24: empty_step,
-         25: empty_step, 26: empty_step, 27: empty_step, 28: empty_step, 29: empty_step, 30: empty_step, 31: empty_step, 32: empty_step, 33: empty_step, 34: empty_step, 35: empty_step, 36: empty_step,
-         37: empty_step, 38: empty_step, 39: empty_step, 40: empty_step, 41: empty_step, 42: empty_step, 43: empty_step, 44: empty_step, 45: step_45,
-         46: empty_step, 47: empty_step, 48: empty_step, 49: empty_step, 50: empty_step, 51: empty_step, 52: empty_step, 53: empty_step, 54: empty_step, 55: empty_step, 56: empty_step, 57: empty_step, 58: empty_step, 59: empty_step, 60: empty_step, 61: empty_step, 62: empty_step, 63: empty_step, 64: empty_step, 65: empty_step}
-assert sorted(STEPS) == list(range(1, HIGHEST + 1))
+# The versions that carry rows: the step of version v carries a store from v - 1 to v. A version that carries none has no
+# entry, and its section in ontology/README.md says so (ci/test_ontology_readme.py).
+STEPS = {10: step_10, 45: step_45}
 
 
 def main(argv):
@@ -223,7 +216,7 @@ def main(argv):
         return 2
     carried = already = failed = without = 0
     try:
-        for version in range(max(before, 0) + 1, after + 1):
+        for version in sorted(v for v in STEPS if before < v <= after):
             c, a, f, w = STEPS[version](store)
             carried, already, failed, without = carried + c, already + a, failed + f, without + w
     except Stop as stop:
