@@ -706,7 +706,7 @@ class Settle(unittest.TestCase):
         """An invented record of a session: what the model said, and when."""
         place = self.dir / "config/projects/a-place"
         place.mkdir(parents=True, exist_ok=True)
-        lines = [{"type": "user", "timestamp": "2026-06-01T09:00:00.000Z", "message": {"content": [{"type": "text", "text": text}]}} for _, text in told]  # a tool that printed it told him nothing
+        lines = [{"type": "user", "after": "assistant", "timestamp": "2026-06-01T09:00:00.000Z", "message": {"content": [{"type": "text", "text": text}]}} for _, text in told]  # a tool that printed it told him nothing
         lines += [{"type": "assistant", "timestamp": at, "message": {"model": model, "content": [{"type": "thinking", "thinking": "..."}, {"type": "text", "text": text}]}} for at, text in told]
         (place / f"{session}.jsonl").write_text("\n".join(json.dumps(line) for line in lines), encoding="utf-8")
         return {"CLAUDE_CONFIG_DIR": str(self.dir / "config")}
@@ -733,7 +733,8 @@ class Settle(unittest.TestCase):
             self.assertEqual(row()[-1], retold)
         # A file that holds every text proves only that somebody wrote it; so does the record when he was told after he had answered.
         shown.write_text(message, encoding="utf-8")
-        for env in ({}, self.record((later, message)), self.record((said_at, message.replace("no", "never")))):
+        for told in ((), ((later, message),), ((said_at, message.replace("no", "never")),)):
+            env = self.record(*told) if told else {}
             self.assertIn(f"{retold}; {shown.resolve()} holds every text, but no message in the record of the session (0a1b2c3d, 1b2c3d4e) does", settled("--shown", shown, env=env))
             self.assertEqual(row()[-1], retold)
         for name in ("r.json", "again.json"):
