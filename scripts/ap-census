@@ -80,7 +80,7 @@ def load_programs(path, copy_path):
     if not isinstance(table, list): raise ValueError("programs table must be a list")
     claims, places, priv, names = [], {}, [], []
     for p in (os.path.normpath(p) for s in copied for p in s["trees"] + s["databases"] if p.startswith("/")):  # what only the encrypted copy may hold
-        priv.append("/".join(p.split("/")[:4]) if below(p, "/var/lib") and not below(p, "/var/lib/agent-platform") else p)
+        priv.append("/".join(p.split("/")[:4]) if below(p, "/var/lib") else p)
     for p in table:
         name = p["name"]
         homes = [os.path.normpath(p["directory"]), *(os.path.normpath(x) for x in p.get("also", ())), *("/root/workspace/platforms/" + r for r in p.get("repositories", ()))]

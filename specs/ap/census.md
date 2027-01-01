@@ -42,7 +42,7 @@ It reads only: it deletes, moves, sends and opens nothing, and it names no file 
   The file holds `at`, `unread`, `first_day` and `rows` (plus `peaks` to remember the highest count seen per rising path).
   Every written or printed path is cut at what is private: the `directory`, `also`, `at` and checkout of a program whose `data` is `pupils` or `owner`;
   its finished work `archive/<program>` and `archive/<program>-*`, written as `archive/<program>`;
-  a path that `host/private-copy.json` copies, below `/var/lib` the first directory of it except below `/var/lib/agent-platform`, where the entry stays whole;
+  a path that `host/private-copy.json` copies, below `/var/lib` the first directory of it;
   and a name that begins with `-`, as session records spell a working directory, with all below it.
   Directories that are so written as one path are counted together and once: `files`, `rise`, `mb` and the highest count of its row are the sums over all that lies in them, also when the directory of that path rises itself; here this goes before the `rise` of R4.
   A directory above them is named only for what lies beside that sum, and `program` and `ends` are found by the true path.

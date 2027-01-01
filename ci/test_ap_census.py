@@ -355,20 +355,6 @@ exit 1
         self.assertNotEqual(self.run_it("pass").returncode, 0)
         self.assertEqual((self.state / "census.json").read_bytes(), before)
 
-    # spec: specs/ap/census.md#R7
-    def test_private_copy_below_agent_platform_stays_whole(self):
-        self.write_private(["/var/lib/agent-platform/private/pupil-terms"])
-        make_files(self.root / "var/lib/agent-platform/private/pupil-terms/pupil_sub", 350, self.now - 5 * DAY)
-        make_files(self.root / "var/lib/agent-platform/other", 350, self.now - 5 * DAY)
-        self.assertEqual(self.run_it("pass").returncode, 0)
-        self.assertEqual({x["path"] for x in self.read_census()["rows"] if x["kind"] == "rises"},
-                         {"/var/lib/agent-platform/private/pupil-terms", "/var/lib/agent-platform/other"})
-        self.assertNotIn("pupil_sub", (self.state / "census.json").read_text(encoding="utf-8"))
-        (self.root / "var/lib/agent-platform/newthing").mkdir()
-        self.assertEqual(self.run_it("pass", now=self.now + DAY).returncode, 0)
-        self.assertEqual([x["path"] for x in self.read_census()["rows"] if x["kind"] == "new"],
-                         ["/var/lib/agent-platform/newthing"])
-
     # spec: specs/ap/census.md#R6
     # spec: specs/ap/census.md#R7
     def test_what_is_written_as_one_path_is_counted_together_and_stays_until_it_shrinks(self):
