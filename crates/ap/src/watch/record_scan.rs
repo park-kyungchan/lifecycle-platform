@@ -41,8 +41,10 @@ pub const OAUTH_CODE: &str = "oauth code";
 pub const ENCODED_TOKEN: &str = "encoded token";
 /// The form of a Google OAuth client secret.
 pub const GOOGLE_SECRET: &str = "google client secret";
+/// The form of a Google OAuth refresh token.
+pub const GOOGLE_REFRESH: &str = "google refresh token";
 /// Every form, in the order a line is judged and signals are yielded.
-pub const FORMS: [&str; 8] = [
+pub const FORMS: [&str; 9] = [
     "private_key",
     "github_token",
     "model_key",
@@ -51,8 +53,9 @@ pub const FORMS: [&str; 8] = [
     OAUTH_CODE,
     ENCODED_TOKEN,
     GOOGLE_SECRET,
+    GOOGLE_REFRESH,
 ];
-const FORMS_VERSION: u64 = 2;
+const FORMS_VERSION: u64 = 3;
 /// An assigned value with one of these endings is the name of a file.
 const FILE_ENDINGS: [&[u8]; 10] = [
     b".json", b".md", b".txt", b".log", b".lnk", b".py", b".rs", b".ts", b".sh", b".sql",
@@ -220,6 +223,18 @@ pub(crate) fn google_secret_end(line: &[u8], i: usize) -> Option<usize> {
 fn google_secret(line: &[u8]) -> bool {
     (0..line.len()).any(|i| google_secret_end(line, i).is_some())
 }
+/// Whether the byte before `i` is the letter of a JSON escape: a record holds pasted text as a JSON string.
+fn after_escape(line: &[u8], i: usize) -> bool {
+    i >= 2 && line[i - 2] == b'\\' && b"ntrbf".contains(&line[i - 1])
+}
+/// The exclusive end offset of a Google OAuth refresh token at `i`: `1//0` and the whole run of at
+/// least 30 name bytes after it, where `1` begins a word.
+pub(crate) fn google_refresh_end(line: &[u8], i: usize) -> Option<usize> {
+    let ok = i == 0 || (!name_byte(line[i - 1]) && line[i - 1] != b'/') || after_escape(line, i);
+    let body = ok.then(|| line[i..].strip_prefix(b"1//0"))??;
+    let n = body.iter().take_while(|b| name_byte(**b)).count();
+    (n >= 30).then_some(i + 4 + n)
+}
 /// Whether a line holds `f` by the forms as they were before `keep`: the triage compares a hit
 /// that stands from them too.
 fn wide(line: &[u8], f: &str) -> bool {
@@ -240,10 +255,12 @@ pub fn form(line: &[u8]) -> Option<&'static str> {
             }
         }
     }
+    let refresh = || (0..line.len()).any(|i| google_refresh_end(line, i).is_some());
     oauth_code(line)
         .then_some(OAUTH_CODE)
         .or_else(|| encoded_token(line).then_some(ENCODED_TOKEN))
         .or_else(|| google_secret(line).then_some(GOOGLE_SECRET))
+        .or_else(|| refresh().then_some(GOOGLE_REFRESH))
 }
 
 /// A record of the window: its path, modification time and size at the listing.
@@ -699,6 +716,7 @@ struct Credential {
 #[derive(Default)]
 struct Credentials {
     values: Vec<Credential>,
+    clients: Vec<(String, Secret)>,
     labels: BTreeSet<String>,
     paths: BTreeSet<PathBuf>,
     unread: BTreeSet<String>,
@@ -900,6 +918,11 @@ impl Credentials {
                 .map_or(&[][..], |(_, keys)| keys)
         };
         for (member, value) in found {
+            let sec = member.strip_suffix(".client_id");
+            if let Some(s) = sec.filter(|_| path.ends_with(RCLONE) && !value.0.is_empty()) {
+                self.clients.push((s.to_owned(), value));
+                continue;
+            }
             let key = member.rsplit('.').next().unwrap_or_default();
             // The values of a list go by the name of the list.
             let listed = |k: &&str| !k.bytes().all(|b| b.is_ascii_digit());
@@ -1258,7 +1281,7 @@ fn spans(line: &[u8]) -> Vec<Secret> {
         }
     }
     for i in 0..line.len() {
-        if let Some(end) = google_secret_end(line, i) {
+        if let Some(end) = google_secret_end(line, i).or_else(|| google_refresh_end(line, i)) {
             out.push(Secret(line[i..end].to_vec()));
             continue;
         }
@@ -1285,19 +1308,31 @@ fn contains(long: &[u8], short: &[u8]) -> bool {
         && short.len() <= long.len()
         && long.windows(short.len()).any(|w| w == short)
 }
+/// What one hit line matched: credential values by index, and the sections of rclone whose client it names.
+type LineHit = (BTreeSet<usize>, Vec<String>);
+/// Whether `id` stands on the line and is no part of a longer name.
+fn whole_id(line: &[u8], id: &[u8]) -> bool {
+    let ok = |c: u8| !name_byte(c) && c != b'.';
+    let at = |(i, w): (usize, &[u8])| {
+        let pre = i == 0 || ok(line[i - 1]) || after_escape(line, i);
+        w == id && pre && line.get(i + id.len()).is_none_or(|c| ok(*c))
+    };
+    !id.is_empty() && line.windows(id.len()).enumerate().any(at)
+}
 /// The indexes of the credential values a line's hit bytes match: equal digests, or one holding
 /// the other with the shorter at least `CONTAINED` bytes.
-fn matched(line: &[u8], values: &[Credential]) -> BTreeSet<usize> {
+fn matched(line: &[u8], creds: &Credentials) -> LineHit {
     let mut found = BTreeSet::new();
     for span in spans(line) {
         let d = Secret(digest(&span.0).into_bytes());
-        for (i, c) in values.iter().enumerate() {
+        for (i, c) in creds.values.iter().enumerate() {
             if d.0 == c.digest.0 || contains(&span.0, &c.value.0) || contains(&c.value.0, &span.0) {
                 found.insert(i);
             }
         }
     }
-    found
+    let cs = creds.clients.iter().filter(|(_, id)| whole_id(line, &id.0));
+    (found, cs.map(|(s, _)| s.clone()).collect())
 }
 
 /// The counts of one finding's hits (one form in one record).
@@ -1306,6 +1341,7 @@ struct Tally {
     hits: u64,
     lost: u64,
     matches: u64,
+    clients: BTreeSet<String>,
 }
 /// The hits one credential value matched: their count, their records and their count per R50 finding key.
 #[derive(Default)]
@@ -1362,11 +1398,10 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
             tally.entry((*f, path.clone())).or_default().hits += 1;
         }
         let wanted: BTreeMap<u64, &'static str> = e.hits.iter().copied().collect();
-        let judged: RefCell<BTreeMap<u64, Option<BTreeSet<usize>>>> = RefCell::default();
+        let judged: RefCell<BTreeMap<u64, Option<LineHit>>> = RefCell::default();
         let judge = |n: u64, line: &[u8]| {
             if let Some(f) = wanted.get(&n) {
-                let held =
-                    (form(line) == Some(*f) || wide(line, f)).then(|| matched(line, &creds.values));
+                let held = (form(line) == Some(*f) || wide(line, f)).then(|| matched(line, &creds));
                 judged.borrow_mut().insert(n, held);
             }
             None
@@ -1378,10 +1413,11 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
         for (line, f) in &e.hits {
             let t = tally.entry((*f, path.clone())).or_default();
             match judged.get(line) {
-                Some(Some(found)) => {
+                Some(Some((found, clients))) => {
                     if !found.is_empty() {
                         t.matches += 1;
                     }
+                    t.clients.extend(clients.iter().cloned());
                     let fk = key("transcripts", &signature(f, path));
                     for i in found {
                         let p = per.entry(*i).or_default();
@@ -1404,6 +1440,9 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
                 "finding": key("transcripts", &signature(f, path)), "form": f,
                 "hits": t.hits, "records": 1, "hits_lost": t.lost, "matches": t.matches,
             }));
+            if let Some(row) = findings.last_mut().filter(|_| !t.clients.is_empty()) {
+                row["clients"] = json!(t.clients);
+            }
         }
     }
     let unread: Vec<&String> = creds.unread.iter().collect();
@@ -1519,4 +1558,26 @@ fn apply(s: &mut impl System, matched: &[(String, String, String)]) -> Result<()
     store::batch(s, None, &body)
         .map(|_| ())
         .map_err(|f| store::code(&f))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // spec: specs/ap/watch.md#R50
+    #[test]
+    fn google_refresh_form_and_order() {
+        let t = ["1", "//", "0", &"Gr4Marker".repeat(4)].concat();
+        let (b30, b29) = (&t.as_bytes()[..34], &t.as_bytes()[..33]);
+        let bad = |p: &str| form(format!("{p}{}", &t[..34]).as_bytes()).is_none();
+        assert!(google_refresh_end(b30, 0) == Some(34) && form(b30) == Some(GOOGLE_REFRESH));
+        assert!(form(b29).is_none() && bad("x") && bad("/") && bad("https://h/"));
+        assert!(google_refresh_end(format!("a\\n{t}").as_bytes(), 3).is_some());
+        let s = format!("use \"{t}\"!");
+        assert_eq!(google_refresh_end(s.as_bytes(), 5), Some(45));
+        assert!(spans(s.as_bytes()).iter().any(|x| x.0 == t.as_bytes()));
+        let gs = ["GOC", "SPX-", &"Gs6Marker".repeat(3), "_"].concat();
+        assert_eq!(form(format!("{t} {gs}").as_bytes()), Some(GOOGLE_SECRET));
+        let av = format!("tok{} = {}01.json {t}", "en", "path_".repeat(6));
+        assert_eq!(form(av.as_bytes()), Some(GOOGLE_REFRESH));
+    }
 }
