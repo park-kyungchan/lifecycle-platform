@@ -126,7 +126,7 @@ def main(path):
             ready = [p for p in plan["pieces"] if p["id"] not in taken and p["id"] not in yours
                      and p["id"] not in out_pieces and p["id"] not in waiting_pieces and all(d in taken for d in p["after"])]
             makers = [h for h in hands if h["at_once"] > 0 and repo_name not in {n.lower() for n in h["never"]}
-                      and not ("gemini" in h["can"] and (repo_name is None or repo_name in words.PUPILS))]
+                      and not ("gemini" in h["can"] and repo_name is None)]
             assigned, missing = _assign(makers, ready, used, lost)
             found = sum(len(pieces) for pieces in assigned.values())
             if missing:

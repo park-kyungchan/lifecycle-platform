@@ -121,10 +121,10 @@ def main(path):
     try: hands = common.load_hands()
     except words.Refused as refused: faults.extend(refused.faults); hands = []
     gemini = [h for h in hands if "gemini" in h["can"]]
-    closed = repo_name in words.PUPILS or any(repo_name in {n.lower() for n in h["never"]} for h in gemini)
+    closed = any(repo_name in {n.lower() for n in h["never"]} for h in gemini)
     # Not what a piece says it needs, but who could take it: one that needs nothing special goes to any hand.
     if closed and any("gemini" in p["needs"] or any(set(p["needs"]) <= set(h["can"]) for h in gemini) for _, p in pieces if _strs(p.get("needs"))):
-        faults.append(("pupils_data", "repo"))
+        faults.append(("hand_never", "repo"))
     if faults: raise words.Refused(faults)
     test_faults = _run_tests(hands, plan, pieces)
     if test_faults: raise words.Refused(test_faults)
