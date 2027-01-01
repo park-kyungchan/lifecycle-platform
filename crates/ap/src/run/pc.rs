@@ -642,6 +642,10 @@ pub(super) fn place(s: &mut impl System, q: &Request) -> Outcome {
 fn place_lock_path(s: &impl System) -> PathBuf {
     Path::new(&proxy::log_path(s)).with_file_name("pc-place.lock")
 }
+/// The lock of the one author whose order moved from the PC to this host (R97).
+pub(super) fn moved_lock_path(s: &impl System) -> PathBuf {
+    Path::new(&proxy::log_path(s)).with_file_name("moved-author.lock")
+}
 /// File recording the UTC Unix timestamp of the newest author place given on the PC (R58).
 fn author_placed_path(s: &impl System) -> PathBuf {
     Path::new(&proxy::log_path(s)).with_file_name("pc-author-placed")

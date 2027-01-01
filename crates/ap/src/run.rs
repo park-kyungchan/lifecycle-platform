@@ -287,6 +287,7 @@ impl Runtime {
     }
 }
 
+#[derive(Clone)]
 struct Request {
     role: String,
     accounts: Vec<String>,
@@ -388,6 +389,7 @@ struct TreeSnap {
 /// What a request with `limits` holds: its scratch directory, the paths it writes, binds over or
 /// reads only (R1, R5), whether `~/.config/gh` is shown (R10), and the home of the passwd entry of
 /// the user `ap run` runs as, where the hidden list's `~` points (R10).
+#[derive(Clone)]
 struct Limits {
     scratch: String,
     home: String,
@@ -4895,6 +4897,38 @@ struct Launch<'a> {
     pc_windows_available_mb: Option<u64>,
     /// Reason Windows free memory was unknown (`absent`, `stale`, `null`), if configured and probed.
     pc_windows_unknown: Option<&'static str>,
+    /// An author's launch on the PC that may be followed by a second run (R97).
+    moves: Option<Moves<'a>>,
+    /// A launch of that second run.
+    second: bool,
+}
+/// What an author's launch on the PC needs to give its order on (R97).
+#[derive(Clone, Copy)]
+struct Moves<'a> {
+    /// Where it leaves what the second run needs, when it was lost.
+    found: &'a std::cell::RefCell<Option<Lost>>,
+    /// No second run starts with less left of the call's time.
+    floor: Duration,
+}
+/// An author's launch on the PC that was lost (R97).
+struct Lost {
+    /// `Gone` or `Silent`.
+    end: End,
+    life: Instant,
+    nonce: String,
+    /// The debt of its patch, still locked, when the PC has not settled it.
+    owed: Option<pc::Owed>,
+    /// The one place of a moved author here, taken before a silent launch is given up.
+    turn: Option<lost::Turn>,
+}
+impl Lost {
+    fn why(&self) -> &'static str {
+        if self.end == End::Gone {
+            "order_gone"
+        } else {
+            "machine_silent"
+        }
+    }
 }
 /// One launch on one account, after the launches `earlier` (their entries of `attempts`); with a
 /// `lead` its input holds that text first; it resumes the session `resume` when one is given, else
@@ -4926,6 +4960,8 @@ fn attempt(
         host_wait_seconds,
         pc_windows_available_mb,
         pc_windows_unknown,
+        moves,
+        second,
     } = *launch;
     // The continuation is the text of a fresh call; a resumed call's text is a move's; an ask is
     // neither.
@@ -4980,7 +5016,8 @@ fn attempt(
         if pc::author(&q.role) {
             record["patch"] = Value::Null;
             record["instruction_files"] = pc::instruction_files_member(&q.instruction_files);
-            let earlier_pc = earlier.iter().rev().find(|e| e["host"] == "pc");
+            // A second run has its own patch or none (R97).
+            let earlier_pc = (earlier.iter().rev().filter(|_| !second)).find(|e| e["host"] == "pc");
             record["patch_reason"] = earlier_pc.map_or(Value::Null, |e| e["patch_reason"].clone());
             record["patch_detail"] = earlier_pc.map_or(Value::Null, |e| e["patch_detail"].clone());
             if pc.is_some() {
@@ -5020,8 +5057,9 @@ fn attempt(
         let saved = persist(&q.out, &record);
         (record, false, saved)
     };
-    // The session `start_run` named is the first launch's.
-    let before = object.session.as_deref().filter(|_| earlier.is_empty());
+    // The session `start_run` named is the first launch's; a second run has its own start (R97).
+    let begun = earlier.len() == usize::from(second);
+    let before = object.session.as_deref().filter(|_| begun);
     let (Ok(session), Ok(unit)) = (
         resume
             .or(before)
@@ -5260,6 +5298,10 @@ fn attempt(
         "-p",
         "TimeoutStopSec=10s",
     ]);
+    // This server must not build (R94): the scope of a run that the PC lost has no room for it (R97).
+    if second && pc.is_none() {
+        argv.extend(args(&["-p", SECOND_MEMORY]));
+    }
     let mut env = q.base_env.clone();
     let cli = argv.len();
     match q.runtime {
@@ -5334,6 +5376,10 @@ fn attempt(
         // scratch directory and the paths the request names, no capability (R5); temporary files
         // and builds go to the scratch directory (R6).
         let mut bwrap = args(&[BWRAP, "--unshare-user", "--disable-userns", "--unshare-pid"]);
+        // An `ap run` that is killed leaves no writer of the worktree behind (R97).
+        if second {
+            bwrap.push("--die-with-parent".to_owned());
+        }
         bwrap.extend(view.words.iter().cloned());
         bwrap.extend(args(&["--dev", "/dev", "--proc", "/proc"]));
         bwrap.extend(args(&["--ro-bind", "/proc/sys", "/proc/sys"]));
@@ -5465,6 +5511,11 @@ fn attempt(
     let author = pc::author(&q.role);
     // Set when the link is ended here before the launch is judged (R96).
     let mut stopped_link: Option<bool> = None;
+    // Whether a second run could still start, the clock standing still since the last sign of life (R97).
+    let may_move = |w: &lost::Watch, now: Instant| {
+        moves.is_some_and(|m| started + bound + lost::credit(w.life(), now) >= now + m.floor)
+    };
+    let mut turn: Option<lost::Turn> = None;
     // The launch's CPU is read every 30 seconds from its start, for every launch (R64).
     let mut cpu_last = started;
     let end = loop {
@@ -5488,7 +5539,12 @@ fn attempt(
         if seen.done() {
             break End::Result;
         }
-        if s.now().duration_since(started) >= bound {
+        let now = s.now();
+        let stands = watch
+            .as_ref()
+            .filter(|w| w.silent(now) && may_move(w, now))
+            .map_or(Duration::ZERO, |w| lost::credit(w.life(), now));
+        if now.duration_since(started) >= bound + stands {
             break End::Timeout;
         }
         if exited {
@@ -5501,11 +5557,21 @@ fn attempt(
             }
         }
         if let Some(w) = watch.as_mut().filter(|w| w.due(s.now())) {
-            let mut heard = w.ask(s, stream_len(reader));
+            let from = |cut: bool| cut.then(|| stream_len(reader));
+            let mut heard = w.ask(s, from(w.cut));
+            // A silent order runs again here when no other moved one does, and only after one more
+            // question with the place in hand (R97).
+            if w.silent(s.now()) && may_move(w, s.now()) {
+                turn = lost::Turn::take(s);
+                if turn.is_some() {
+                    heard = w.ask(s, from(w.cut));
+                }
+            }
             if matches!(heard, lost::Heard::Gone) {
                 s.pause(lost::GONE_AGAIN);
-                heard = w.ask(s, stream_len(reader));
+                heard = w.ask(s, from(w.cut));
                 if matches!(heard, lost::Heard::Gone) {
+                    turn = None;
                     break End::Gone;
                 }
             }
@@ -5534,16 +5600,22 @@ fn attempt(
                 _ => {}
             }
             if w.silent(s.now()) {
-                if !author {
+                if !author || turn.is_some() {
                     break End::Silent;
                 }
                 if w.tell_silent() {
+                    let waits = if may_move(w, s.now()) {
+                        "another order that the PC lost runs on this server; this one waits for its place, or for the PC"
+                    } else {
+                        "the order waits to the end of its time, for the PC may come back with its result"
+                    };
                     eprintln!(
-                        "ap run: {}: the PC has not answered for 5 minutes; the order waits to the end of its time, for the PC may come back with its result",
+                        "ap run: {}: the PC has not answered for 5 minutes; {waits}",
                         record_path(&q.out)
                     );
                 }
             }
+            turn = None;
             if w.tell_neither() {
                 eprintln!(
                     "ap run: {}: whether the order lives on the PC cannot be asked now (no login, or no answer within 15 seconds); asking goes on",
@@ -5646,7 +5718,9 @@ fn attempt(
         Some(e) => {
             is_error_result = e["is_error"] == true;
             // A tool run in this launch or in an earlier one of the call counts (R17).
-            let worked = seen.worked || earlier.iter().any(|a| a["worked"] == true);
+            // but a second run starts anew (R97).
+            let before = &earlier[usize::from(second).min(earlier.len())..];
+            let worked = seen.worked || before.iter().any(|a| a["worked"] == true);
             let judged = judge(q, &mut record, &seen, e, &mut write_failed, worked);
             record["expect_met"] = json!(judged == "ok");
             // A session that never exits keeps its last answer, but its state is the bound's.
@@ -5899,10 +5973,174 @@ fn attempt(
             record_path(&q.out)
         );
     }
-    if may_settle && let Some(owed) = owed.filter(|_| settled) {
-        owed.settle();
+    let owed = match owed {
+        Some(owed) if may_settle && settled => {
+            owed.settle();
+            None
+        }
+        owed => owed,
+    };
+    if let (Some(m), Some(w), Some(made), End::Gone | End::Silent) = (moves, &watch, &staged, end)
+        && stopped
+    {
+        *m.found.borrow_mut() = Some(Lost {
+            end,
+            life: w.life(),
+            nonce: made.nonce.clone(),
+            owed,
+            turn,
+        });
     }
     (record, seen.worked, saved && kept && !write_failed)
+}
+/// The memory of the scope of a second run on this server (R97).
+const SECOND_MEMORY: &str = "MemoryMax=1536M";
+/// What the input of a second run on this server begins with (R97).
+const ON_THE_SERVER: &str = "You are on the server now, not on the PC: the PC was lost while it worked on this task, and nothing of that run is here. Start from the tree as it is. Builds and tests only through ap check; never run cargo or a test suite here directly.";
+/// Where the second run of a lost order goes (R97).
+enum Next {
+    /// To the PC again.
+    Pc(pc::Outcome),
+    /// To this server: the request as it runs here, the front-end files before it, and the one place.
+    Here(Box<Request>, Vec<TreeSnap>, lost::Turn),
+    /// Nowhere, with the reason.
+    Nowhere(&'static str),
+}
+/// Decides it, after an author's launch on the PC was lost (R97 (b) to (e)).
+fn next_run(
+    s: &mut impl System,
+    q: &Request,
+    stages: &crate::check::Stages,
+    found: &mut Lost,
+    deadline: &Deadline,
+) -> Next {
+    let (life, gone) = (found.life, found.end == End::Gone);
+    let may = |now: Instant| deadline.admits(lost::credit(life, now), now);
+    let moved_since = |s: &mut _| {
+        check_pc_author_worktree(s, &q.cwd, q.initial_head.as_deref())
+            .inspect_err(|f| {
+                eprintln!(
+                    "ap run: {}: {} is not as this order left it ({}): somebody has taken the order",
+                    record_path(&q.out),
+                    q.cwd,
+                    f.code
+                )
+            })
+            .is_err()
+    };
+    if gone && found.owed.is_some() {
+        return Next::Nowhere("pc_patch_waiting");
+    }
+    let turn = match found.turn.take() {
+        Some(turn) => turn,
+        None => loop {
+            if !may(s.now()) {
+                return Next::Nowhere("deadline");
+            }
+            let out = pc::place_or_wait(s, q);
+            let silence = match out.place {
+                pc::Place::Pc(_) if !may(s.now()) => return Next::Nowhere("deadline"),
+                pc::Place::Pc(_) if moved_since(s) => return Next::Nowhere("worktree_changed"),
+                pc::Place::Pc(_) => return Next::Pc(out),
+                pc::Place::Here("pc_unreachable") => true,
+                pc::Place::Here("pc_held") => false,
+                pc::Place::Here(reason) => return Next::Nowhere(reason),
+            };
+            match lost::wait_turn(s, stages, &found.nonce, silence, may) {
+                lost::Waited::Turn(turn) => break turn,
+                lost::Waited::Back => {}
+                lost::Waited::Late => return Next::Nowhere("deadline"),
+            }
+        },
+    };
+    if moved_since(s) {
+        return Next::Nowhere("worktree_changed");
+    }
+    let mut here = q.clone();
+    here.limits.write = vec![q.cwd.clone()];
+    if q.runtime.prompt_argument() {
+        here.argument = format!("{ON_THE_SERVER}\n\n{}", q.argument);
+        if here.argument.len() > ARGUMENT_MAX {
+            return Next::Nowhere("prompt_too_long");
+        }
+    }
+    here.front_end_note = Some(match &q.front_end_note {
+        Some(note) => format!("{ON_THE_SERVER}\n\n{note}"),
+        None => ON_THE_SERVER.to_owned(),
+    });
+    if let Some(list) = &q.front_end_list {
+        let clean = base_env(s, &[]);
+        let Ok(Some(top)) = git_toplevel(s, &clean, &q.cwd) else {
+            return Next::Nowhere("front_end_unread");
+        };
+        here.front_end_trees = vec![(top, list.clone())];
+    }
+    match front_end_snaps(s, &here) {
+        Ok(snaps) => Next::Here(Box::new(here), snaps, turn),
+        Err(_) => Next::Nowhere("front_end_unread"),
+    }
+}
+/// The front-end files of the request's writable trees as they are before its first launch here (R92).
+fn front_end_snaps(s: &mut impl System, q: &Request) -> Result<Vec<TreeSnap>, Failure> {
+    let clean_env = base_env(s, &[]);
+    let mut snaps = Vec::with_capacity(q.front_end_trees.len());
+    for (top, list) in &q.front_end_trees {
+        let over_objects = front_end_objects_source(s, &clean_env, top, &q.limits.over)?;
+        let tree_env = with_alternate_objects(&clean_env, over_objects.as_deref());
+        let mut snap = snapshot_tree(s, &tree_env, top, list)?;
+        snap.over_objects = over_objects;
+        snaps.push(snap);
+    }
+    Ok(snaps)
+}
+/// The first launch of an order that moved here while the PC was silent: once the second run has ended
+/// the PC is asked once. When it answers, the launch is ended there, and its patch is kept beside the
+/// answer and named in the first entry of `attempts`, never applied; else its debt stays (R97 (g)).
+fn leftover(s: &mut impl System, q: &Request, p: &pc::Placed, found: Lost, last: &mut Value) {
+    let Some(owed) = found.owed else { return };
+    if lost::ask(s, &p.stages, &found.nonce, None).none() {
+        return;
+    }
+    let fetched = pc::take_patch(s, &p.stages, &p.key, &found.nonce);
+    let lines = pc::fetch(s, q, p, &found.nonce);
+    let (patch, reason, detail) = match fetched {
+        pc::Fetched::Patch { bytes, .. } if bytes.is_empty() => (Value::Null, "launch", None),
+        pc::Fetched::Patch { bytes, .. } => {
+            let aside = pc::aside(s, &found.nonce);
+            let Some(held) = hold_patch(&q.out, &found.nonce, &aside, &bytes) else {
+                return;
+            };
+            let head = pc::head(s, &q.cwd);
+            let refused = pc::screened(s, &q.cwd, &bytes, &q.instruction_files).err();
+            let copy = format!("{}/egress/{}.patch", p.stages.work, found.nonce);
+            let patch = keep_patch(&q.out, held, &bytes, "failed", head.as_deref(), Some(&copy));
+            let (reason, detail) =
+                refused.map_or(("pc_patch_late", None), |err| (err.reason, err.detail));
+            (patch, reason, detail)
+        }
+        pc::Fetched::Silent | pc::Fetched::Busy | pc::Fetched::Slow => return,
+        pc::Fetched::Gone => (Value::Null, "pc_patch_lost", None),
+        pc::Fetched::Kept(path) => (
+            Value::Null,
+            "pc_patch_kept_on_pc",
+            Some(pc::sanitize_detail(&path)),
+        ),
+        pc::Fetched::Bad(reason) => (Value::Null, reason, None),
+    };
+    eprintln!(
+        "ap run: {}: the PC answers again: the first launch left {reason}{}; it is not applied",
+        record_path(&q.out),
+        patch["path"]
+            .as_str()
+            .map_or(String::new(), |f| format!(" ({f})")),
+    );
+    if let Some(entry) = last["attempts"].as_array_mut().and_then(|a| a.first_mut()) {
+        entry["patch"] = patch;
+        entry["patch_reason"] = json!(reason);
+        entry["patch_detail"] = json!(detail);
+        entry["egress_lines"] = json!(lines);
+    }
+    owed.settle();
 }
 /// Repositories whose author runs open a `run` object and carry branch lineage even without an
 /// `intent` (`specs/ap/run-object.md` R1, R7).
@@ -6245,6 +6483,8 @@ struct Object {
     unanswered: bool,
     /// The session known before the first launch.
     session: Option<String>,
+    /// The object of a second run of the call (R97, `specs/ap/run-object.md` R7).
+    second: bool,
 }
 impl Object {
     fn active(&self) -> bool {
@@ -6303,7 +6543,8 @@ impl Object {
     }
     /// One `start_run` with the kept id and parameters (the first call, or its repeat after the end).
     fn apply(&mut self, s: &mut impl System, q: &Request, first: bool) {
-        let call = (format!("{}-start", self.request), &self.parameters);
+        let which = if self.second { "-second" } else { "" };
+        let call = (format!("{}{which}-start", self.request), &self.parameters);
         let done = store::start_run(s, q.store.as_deref(), (&call.0, &q.role, call.1));
         match done {
             Ok(a) => {
@@ -6326,7 +6567,9 @@ impl Object {
         }
     }
     /// After the stage ended: the repeat of a start that gave no answer, then the close.
-    fn finish(&mut self, s: &mut impl System, q: &Request, last: &Value) {
+    /// `close` ends the id of the close: the call's last object keeps `-close`, which an orphan's close
+    /// uses too.
+    fn finish(&mut self, s: &mut impl System, q: &Request, last: &Value, close: &str) {
         if !self.active() {
             return;
         }
@@ -6353,7 +6596,7 @@ impl Object {
         p.as_object_mut()
             .into_iter()
             .for_each(|o| o.retain(|_, v| !v.is_null()));
-        let id = format!("{}-close", self.request);
+        let id = format!("{}-{close}", self.request);
         let done = store::close_run(s, q.store.as_deref(), (&id, &q.role, &p));
         self.close = Some(done.map_or_else(|f| store::code_of(&f), |a| a.outcome));
     }
@@ -6550,6 +6793,15 @@ impl Deadline {
             .map_or(self.timeout, |at| at.saturating_duration_since(s.now()));
         Duration::from_secs(left.as_secs())
     }
+    /// Whether the floor remains at `now` when the clock is set back by `credit` (R97).
+    fn admits(&self, credit: Duration, now: Instant) -> bool {
+        self.at
+            .is_none_or(|at| (at + credit).saturating_duration_since(now) >= self.floor)
+    }
+    /// The clock stood still for so long (R97).
+    fn stood_still(&mut self, credit: Duration) {
+        self.at = self.at.map(|at| at + credit);
+    }
     /// The bound of a launch after the first: what remains, `None` when less than the floor does.
     fn launch(&self, s: &impl System) -> Option<Duration> {
         Some(self.remaining(s)).filter(|left| *left >= self.floor)
@@ -6728,6 +6980,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         None => q.accounts.clone(),
     };
     let (mut last, mut clean, mut worked_before) = (Value::Null, true, false);
+    let mut ran_here = false;
     let mut object = Object {
         intent: q.intent.clone(),
         ..Object::default()
@@ -6737,28 +6990,16 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         // The placement of a look (R58): once per call, after the claim of `out` and before the
         // start of the run object and the first launch. Authors refused `pc_busy` or `pc_memory_low`
         // wait in FIFO order up to `place_wait_seconds`.
-        let before_fe_snaps: Vec<TreeSnap> = if !q.host && !q.front_end_trees.is_empty() {
-            let clean_env = base_env(s, &[]);
-            let mut snaps = Vec::with_capacity(q.front_end_trees.len());
-            for (top, list) in &q.front_end_trees {
-                match front_end_objects_source(s, &clean_env, top, &q.limits.over).and_then(
-                    |over_objects| {
-                        let tree_env = with_alternate_objects(&clean_env, over_objects.as_deref());
-                        let mut snap = snapshot_tree(s, &tree_env, top, list)?;
-                        snap.over_objects = over_objects;
-                        Ok(snap)
-                    },
-                ) {
-                    Ok(snap) => snaps.push(snap),
-                    Err(f) => {
-                        let _ = std::fs::remove_file(record_path(&q.out));
-                        let _ = std::fs::remove_file(format!("{}.stream.jsonl", q.out));
-                        let _ = std::fs::remove_file(&errors);
-                        return Err(f);
-                    }
+        let mut before_fe_snaps: Vec<TreeSnap> = if !q.host && !q.front_end_trees.is_empty() {
+            match front_end_snaps(s, &q) {
+                Ok(snaps) => snaps,
+                Err(f) => {
+                    let _ = std::fs::remove_file(record_path(&q.out));
+                    let _ = std::fs::remove_file(format!("{}.stream.jsonl", q.out));
+                    let _ = std::fs::remove_file(&errors);
+                    return Err(f);
                 }
             }
-            snaps
         } else {
             Vec::new()
         };
@@ -6833,6 +7074,8 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         // What a launch here needs (R4, R13, R17): made once, after the claim and before the first
         // launch here, which for a request placed on the PC is the way back's (R62).
         let hooks = host_hooks(s, &q);
+        // The request of a second run here (R97).
+        let moved_here = std::cell::OnceCell::<Box<Request>>::new();
         let mut here =
             (!author_pc_only && placed.is_none()).then(|| make_here(s, &q, hooks.as_deref()));
         // The deadline of the call: its first launch plus `timeout_seconds`; every later launch
@@ -6846,10 +7089,22 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         tally.call.set(q.token_before);
         // An ask spent on the PC is not given again (R62).
         let (mut ask_spent, mut lost) = (false, false);
-        if let Some(p) = placed.as_deref() {
+        // What a lost author's launch left, and the entries before a second run on the PC (R97).
+        let moved = std::cell::RefCell::new(None);
+        let (mut left_behind, mut before): (Option<Lost>, Vec<Value>) = (None, vec![]);
+        let mut seen_there = (
+            host_bound,
+            host_wait_seconds,
+            pc_windows_available_mb,
+            pc_windows_unknown,
+        );
+        while let Some(p) = placed.as_deref() {
+            let second = !before.is_empty();
+            let (host_bound, host_wait_seconds, pc_windows_available_mb, pc_windows_unknown) =
+                seen_there;
             // The launch on the PC, and its ask (R59, R62); it is no move to a next account.
             let launch = Launch {
-                earlier: &[],
+                earlier: &before,
                 lead: None,
                 resume: None,
                 ask: false,
@@ -6857,7 +7112,11 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 proxy: None,
                 hooks: None,
                 tally: &tally,
-                bound: deadline.start(s),
+                bound: if second {
+                    deadline.remaining(s)
+                } else {
+                    deadline.start(s)
+                },
                 pc: Some(p),
                 reason: None,
                 agy_resume: None,
@@ -6865,6 +7124,11 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 host_wait_seconds,
                 pc_windows_available_mb,
                 pc_windows_unknown,
+                moves: (author_pc_only && !second).then_some(Moves {
+                    found: &moved,
+                    floor: deadline.floor,
+                }),
+                second,
             };
             let (record, _, saved) =
                 attempt(s, &q, &p.account, &files, &launch, &object, &mut renewed);
@@ -6899,6 +7163,8 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     host_wait_seconds,
                     pc_windows_available_mb,
                     pc_windows_unknown,
+                    moves: None,
+                    second: false,
                 };
                 let (mut record, _, saved) =
                     attempt(s, &q, &p.account, &files, &launch, &object, &mut renewed);
@@ -6927,7 +7193,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 }
                 clean &= persist(&q.out, &last);
             }
-            // Authors on the PC never fall back to this host (R84); other roles keep evidence
+            // Authors on the PC have no way back but the second run below (R84); other roles keep evidence
             // before the local launch overwrites the stream and error file (R83).
             if lost && author_pc_only {
                 last["host_reason"] = json!("pc_lost");
@@ -6939,7 +7205,87 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             } else if lost {
                 keep_pc_evidence(&q.out, &files, &mut last);
             }
+            // An author's order that the PC lost runs once more: there, or on this server (R97).
+            let Some(mut found) = moved.take().filter(|_| lost) else {
+                break;
+            };
+            // The call goes on: who reads the record meanwhile sees no order that ended.
+            let mut open = last.clone();
+            (open["state"], open["end"]) = (json!("running"), Value::Null);
+            clean &= persist(&q.out, &open);
+            let next = next_run(s, &q, &p.stages, &mut found, &deadline);
+            let credit = lost::credit(found.life, s.now());
+            let (to, why, added) = match &next {
+                Next::Pc(_) => (Some("pc"), found.why(), credit.as_secs()),
+                Next::Here(..) => (Some("local"), found.why(), credit.as_secs()),
+                Next::Nowhere(why) => (None, *why, 0),
+            };
+            let at = stamp(SystemTime::now());
+            let record = record_path(&q.out);
+            match to {
+                None => eprintln!(
+                    "ap run: {record}: no second run after {}: {why}",
+                    found.why()
+                ),
+                Some(to) => {
+                    let place = if to == "pc" {
+                        "on the PC again"
+                    } else {
+                        "on this server"
+                    };
+                    eprintln!("ap run: {record}: the order runs {place} from {at}: {why}");
+                    deadline.stood_still(credit);
+                    keep_pc_evidence(&q.out, &files, &mut last);
+                    // The first launch has a `run` object of its own, closed before the second starts.
+                    if object.start.is_some() {
+                        object.finish(s, &q, &last, "first-close");
+                    }
+                }
+            }
+            let (patch, run_object) = (last["patch"].clone(), object.member());
+            if let Some(entry) = last["attempts"].as_array_mut().and_then(|a| a.last_mut()) {
+                entry["moved"] = json!({"to": to, "why": why, "added_seconds": added});
+                entry["patch"] = patch;
+                entry["run_object"] = run_object;
+            }
+            clean &= persist(&q.out, &last);
+            if to.is_some() {
+                object = Object {
+                    intent: object.intent.take(),
+                    lineage: object.lineage.take(),
+                    second: true,
+                    ..Object::default()
+                };
+            }
+            match next {
+                Next::Pc(out) => {
+                    let pc::Place::Pc(again) = out.place else {
+                        break;
+                    };
+                    if object.active() {
+                        object.begin(s, &q, &again.account, "pc");
+                    }
+                    before = last["attempts"].as_array().cloned().unwrap_or_default();
+                    let counted = (out.counted, out.waited_seconds, out.windows_mb);
+                    seen_there = (counted.0, counted.1, counted.2, out.windows_unknown);
+                    placed = Some(again);
+                }
+                Next::Here(request, snaps, turn) => {
+                    if object.active() {
+                        object.begin(s, &q, &accounts[0], "local");
+                    }
+                    before_fe_snaps = snaps;
+                    let _ = moved_here.set(request);
+                    found.turn = Some(turn);
+                    left_behind = Some(found);
+                    break;
+                }
+                Next::Nowhere(_) => break,
+            }
         }
+        // The request as it runs here: a second run may write `cwd` and is told where it is (R97).
+        let second_here = moved_here.get().is_some();
+        let qh: &Request = moved_here.get().map_or(&q, |r| r);
         if author_pc_only && placed.is_none() {
             if reason == Some("pc_unreachable") {
                 eprintln!("{PC_AWAY}");
@@ -6970,10 +7316,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 "attempts": [], "cpu_seconds": null,
             });
             clean &= persist(&q.out, &last);
-        } else if placed.is_none() || (lost && !author_pc_only) {
+        } else if placed.is_none() || (lost && !author_pc_only) || second_here {
             // A launch here: the first of the call, or the one launch that follows a launch on
             // the PC that did not end `ok` (R62), with a new session and the request's prompt.
-            let here = here.get_or_insert_with(|| make_here(s, &q, hooks.as_deref()));
+            let here = here.get_or_insert_with(|| make_here(s, qh, hooks.as_deref()));
             let reason = if lost { Some("pc_lost") } else { reason };
             let ready = here.ready;
             for (i, account) in accounts.iter().enumerate() {
@@ -7016,9 +7362,11 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     host_wait_seconds,
                     pc_windows_available_mb,
                     pc_windows_unknown,
+                    moves: None,
+                    second: second_here,
                 };
                 let (record, worked, saved) =
-                    attempt(s, &q, account, &files, &launch, &object, &mut renewed);
+                    attempt(s, qh, account, &files, &launch, &object, &mut renewed);
                 clean &= saved;
                 worked_before |= worked;
                 // A run cut at any point goes on at the next account: before any tool ran, and
@@ -7038,7 +7386,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             let remaining = deadline.remaining(s);
             if clean
                 && !out_of_time
-                && let Some(target) = agy_auto_resume(s, &q, &last, &files.1, remaining)
+                && let Some(target) = agy_auto_resume(s, qh, &last, &files.1, remaining)
                 && (target.left >= deadline.floor || {
                     out_of_time = true;
                     false
@@ -7066,10 +7414,12 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     host_wait_seconds,
                     pc_windows_available_mb,
                     pc_windows_unknown,
+                    moves: None,
+                    second: second_here,
                 };
                 let (mut record, _, saved) = attempt(
                     s,
-                    &q,
+                    qh,
                     &target.account,
                     &files,
                     &launch,
@@ -7112,9 +7462,11 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     host_wait_seconds,
                     pc_windows_available_mb,
                     pc_windows_unknown,
+                    moves: None,
+                    second: second_here,
                 };
                 let (mut record, _, saved) =
-                    attempt(s, &q, account, &files, &launch, &object, &mut renewed);
+                    attempt(s, qh, account, &files, &launch, &object, &mut renewed);
                 asked_after(&mut record, &last);
                 clean &= saved && persist(&q.out, &record);
                 last = record;
@@ -7195,6 +7547,13 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             }
             drop(removal);
         }
+        if let (Some(mut found), Some(p)) = (left_behind, placed.as_deref()) {
+            // The next moved order may start; then what the first launch left is asked for (R97).
+            drop(found.turn.take());
+            leftover(s, &q, p, found, &mut last);
+            clean &= persist(&q.out, &last);
+        }
+        ran_here = second_here;
     } else {
         last = json!({"state": "failed", "unmet": "launch", "account": accounts[0]});
         let _ = persist(&q.out, &last);
@@ -7203,7 +7562,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
     let mut touched = false;
     if let Some(lin) = object.lineage.as_mut() {
         let pc_patch_applied = last["patch"].is_object() && last["patch"]["applied"] != false;
-        if !q.host || pc_patch_applied {
+        if !q.host || ran_here || pc_patch_applied {
             lin.tree = lineage_tree(s, &q.cwd, lin.base.is_some(), &q.limits.over);
             lin.branch_end = lineage_branch_end(s, &q.cwd, lin.branch.as_deref());
         }
@@ -7212,7 +7571,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
     }
     if object.start.is_some() {
         // Whatever the store answers, the stage's state, exit code and answer stand: only the record's member changes.
-        object.finish(s, &q, &last);
+        object.finish(s, &q, &last, "close");
         last["run_object"] = object.member();
         touched = true;
     }
@@ -8726,6 +9085,8 @@ mod tests {
                 host_wait_seconds: 0,
                 pc_windows_available_mb: None,
                 pc_windows_unknown: None,
+                moves: None,
+                second: false,
             };
             let open_rw = |p: &Path| {
                 std::fs::OpenOptions::new()
@@ -9166,6 +9527,8 @@ mod tests {
                 host_wait_seconds: 0,
                 pc_windows_available_mb: None,
                 pc_windows_unknown: None,
+                moves: None,
+                second: false,
             };
             let open_rw = |p: &Path| {
                 std::fs::OpenOptions::new()

@@ -21,6 +21,9 @@ const AGAIN: Duration = Duration::from_secs(45);
 pub(super) const GONE_AGAIN: Duration = Duration::from_secs(30);
 /// Silence: nothing but vain questions for this long.
 const SILENT: Duration = Duration::from_secs(300);
+/// The clock of a call stands still from the last sign of life to the start of the second run, at most so
+/// long (R97).
+const CREDIT_MAX: Duration = Duration::from_secs(900);
 /// The bound of a question. How one without an answer ended says nothing: a refused login and a PC that is
 /// away may both end it early. The ping after it tells them apart: it is answered, it fails at once where
 /// `tailscale` is down here, or it waits its 10 seconds in vain.
@@ -39,6 +42,12 @@ pub(super) enum Heard {
     Vain,
     /// Anything else: a refused login, `tailscale` down here, a PC that answers the ping alone.
     Neither,
+}
+impl Heard {
+    /// No valid answer.
+    pub(super) fn none(&self) -> bool {
+        matches!(self, Heard::Vain | Heard::Neither)
+    }
 }
 /// The answer of `ask.sh`; none when it cannot be read.
 fn answer(out: &[u8]) -> Option<Heard> {
@@ -141,6 +150,89 @@ impl Said {
     }
 }
 
+/// What the clock of the call is set back by when the second run starts at `now` (R97).
+pub(super) fn credit(life: Instant, now: Instant) -> Duration {
+    now.saturating_duration_since(life).min(CREDIT_MAX)
+}
+/// The one place of a moved author on this host (R97), an exclusive lock held until this is dropped and
+/// released by the kernel when `ap run` dies.
+pub(super) struct Turn(File);
+impl Drop for Turn {
+    fn drop(&mut self) {
+        // Explicit, so that a child another thread forked just now cannot keep it.
+        let _ = self.0.unlock();
+    }
+}
+impl Turn {
+    /// The place when it is free; none while another moved author has it.
+    pub(super) fn take(s: &impl System) -> Option<Turn> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = pc::moved_lock_path(s);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path);
+        match file {
+            Ok(f) => f.try_lock().ok().map(|()| Turn(f)),
+            Err(e) => {
+                eprintln!(
+                    "ap run: {}: {e}; no order moves to this host",
+                    path.display()
+                );
+                None
+            }
+        }
+    }
+}
+/// What waiting for a run on this host ended in, when the PC does not take the order back.
+pub(super) enum Waited {
+    Turn(Turn),
+    /// The PC answers again.
+    Back,
+    /// Too little of the call's time is left.
+    Late,
+}
+/// Waits for the place of a moved author; with `silence` only once the PC has been silent for 5 minutes
+/// and once more with the place in hand (R97). `may` says whether a second run could still start.
+pub(super) fn wait_turn(
+    s: &mut impl System,
+    stages: &Stages,
+    nonce: &str,
+    silence: bool,
+    may: impl Fn(Instant) -> bool,
+) -> Waited {
+    let mut watch = Watch::new(stages, nonce, s.now());
+    watch.link_over();
+    loop {
+        let now = s.now();
+        if !may(now) {
+            return Waited::Late;
+        }
+        if !silence {
+            if let Some(turn) = Turn::take(s) {
+                return Waited::Turn(turn);
+            }
+        } else if watch.due(now) {
+            if !watch.ask(s, None).none() {
+                return Waited::Back;
+            }
+            if watch.silent(s.now())
+                && let Some(turn) = Turn::take(s)
+            {
+                match watch.ask(s, None) {
+                    Heard::Vain => return Waited::Turn(turn),
+                    Heard::Neither => {}
+                    _ => return Waited::Back,
+                }
+            }
+        }
+        s.pause(Duration::from_millis(100));
+    }
+}
+
 /// One launch on the PC, watched (R96).
 pub(super) struct Watch<'a> {
     stages: &'a Stages,
@@ -149,6 +241,8 @@ pub(super) struct Watch<'a> {
     /// The last byte that came by the link, and the last valid answer.
     byte: Instant,
     answer: Instant,
+    /// The last sign that the launch itself lived: a byte, `lives` or `done`.
+    life: Instant,
     /// The last question that was neither answered nor in vain.
     neither: Option<Instant>,
     /// The start of the last question; none asks at once.
@@ -169,6 +263,7 @@ impl<'a> Watch<'a> {
             said: Said::default(),
             byte: now,
             answer: now,
+            life: now,
             neither: None,
             asked: None,
             unanswered: false,
@@ -188,6 +283,7 @@ impl<'a> Watch<'a> {
     /// A byte came by the link.
     pub(super) fn byte(&mut self, now: Instant) {
         self.byte = now;
+        self.life = now;
         self.told_silent = false;
         self.vain = false;
     }
@@ -210,13 +306,17 @@ impl<'a> Watch<'a> {
                 .asked
                 .is_none_or(|at| now.saturating_duration_since(at) >= AGAIN)
     }
-    /// One question; what it brought is noted. `from` is where the stream held here ends.
-    pub(super) fn ask(&mut self, s: &mut impl System, from: u64) -> Heard {
+    /// One question; what it brought is noted. `from` is where the stream held here ends, once the link
+    /// no longer brings it.
+    pub(super) fn ask(&mut self, s: &mut impl System, from: Option<u64>) -> Heard {
         self.asked = Some(s.now());
-        let heard = ask(s, self.stages, self.nonce, self.cut.then_some(from));
+        let heard = ask(s, self.stages, self.nonce, from);
         let now = s.now();
         self.vain = matches!(heard, Heard::Vain);
-        self.unanswered = matches!(heard, Heard::Vain | Heard::Neither);
+        self.unanswered = heard.none();
+        if matches!(heard, Heard::Lives { .. } | Heard::Done { .. }) {
+            self.life = now;
+        }
         match heard {
             Heard::Neither => self.neither = Some(now),
             Heard::Vain => {}
@@ -227,13 +327,13 @@ impl<'a> Watch<'a> {
         }
         heard
     }
-    /// The last sign of life: a byte or a valid answer.
-    pub(super) fn sign(&self) -> Instant {
-        self.byte.max(self.answer)
+    pub(super) fn life(&self) -> Instant {
+        self.life
     }
     /// The PC is silent: the last question was in vain, and for 5 minutes nothing else was heard.
     pub(super) fn silent(&self, now: Instant) -> bool {
-        let since = self.neither.map_or(self.sign(), |n| n.max(self.sign()));
+        let sign = self.byte.max(self.answer);
+        let since = self.neither.map_or(sign, |n| n.max(sign));
         self.vain && now.saturating_duration_since(since) >= SILENT
     }
     /// A link that is over, and a last question without a valid answer.

@@ -63,7 +63,7 @@ fn fake_claude() -> String {
     // `shifthang`: the same move, then a session that ends with no result after 20 s;
     // `scriptcut`: runs `script-<account>.sh`, then ends cut;
     // `scripthang`: runs `script-<account>.sh`, then sleeps 20 s so timeout stops it.
-    let shift = "  shiftcut) init; _ct=\"$here/../clock.tmp.$$\"; cat \"$here/shift-$(basename \"$CLAUDE_CONFIG_DIR\")\" > \"$_ct\" && mv -f \"$_ct\" \"$here/../clock\"; rejected; result true 'You have hit your 5-hour limit · resets 6:30pm (UTC)' 1 ;;\n  shifthang) init; _ct=\"$here/../clock.tmp.$$\"; cat \"$here/shift-$(basename \"$CLAUDE_CONFIG_DIR\")\" > \"$_ct\" && mv -f \"$_ct\" \"$here/../clock\"; sleep 20 ;;\n  scriptcut) init; tool; bash \"$here/script-$(basename \"$CLAUDE_CONFIG_DIR\").sh\" > /dev/null; rejected; result true 'You have hit your 5-hour limit · resets 6:30pm (UTC)' 1 ;;\n  scripthang) init; tool; bash \"$here/script-$(basename \"$CLAUDE_CONFIG_DIR\").sh\" > /dev/null; sleep 20 ;;\n  *)       init; said";
+    let shift = "  shiftcut) init; _ct=\"$here/../clock.tmp.$$\"; cat \"$here/shift-$(basename \"$CLAUDE_CONFIG_DIR\")\" > \"$_ct\" && mv -f \"$_ct\" \"$here/../clock\"; rejected; result true 'You have hit your 5-hour limit · resets 6:30pm (UTC)' 1 ;;\n  shifthang) init; _ct=\"$here/../clock.tmp.$$\"; cat \"$here/shift-$(basename \"$CLAUDE_CONFIG_DIR\")\" > \"$_ct\" && mv -f \"$_ct\" \"$here/../clock\"; sleep 20 ;;\n  scriptcut) init; tool; bash \"$here/script-$(basename \"$CLAUDE_CONFIG_DIR\").sh\" > /dev/null; rejected; result true 'You have hit your 5-hour limit · resets 6:30pm (UTC)' 1 ;;\n  writes) init; tool; while :; do date +%s%N > \"$PWD/writes\"; sleep 0.1; done ;;\n  scripthang) init; tool; bash \"$here/script-$(basename \"$CLAUDE_CONFIG_DIR\").sh\" > /dev/null; sleep 20 ;;\n  *)       init; said";
     let quiet = quiet.replacen("  *)       init; said", shift, 1);
     FAKE.replacen(init, reads, 1).replacen(default, &quiet, 1)
 }
@@ -1072,8 +1072,19 @@ impl System for Fake {
             .to_owned();
         // Every file a test wrote into `bin` is closed before this execution.
         forks::settled();
+        // What `--die-with-parent` does in `bwrap` (`specs/ap/run.md` R97): the CLI dies with this thread.
+        let bound = argv[unit_at..at].contains(&"--die-with-parent".to_owned());
+        let program = self.t.join("bin").join(&argv[at + 1]);
         let child = forks::forking(|| {
-            Command::new(self.t.join("bin").join(&argv[at + 1]))
+            let mut command = Command::new(if bound {
+                Path::new("setpriv")
+            } else {
+                &program
+            });
+            if bound {
+                command.args(["--pdeathsig", "KILL"]).arg(&program);
+            }
+            command
                 .args(&argv[at + 2..])
                 .env_clear()
                 .envs(env.iter().map(|(k, v)| (k, v)))
@@ -11344,7 +11355,7 @@ case $(cat "$here/mode" 2>/dev/null) in
       author-fail) exit 1 ;;
       # Waits for the file `go`, then says more than a pipe holds.
       author-wait)
-        for _ in $(seq 1 600); do [ ! -e "$here/go" ] || break; sleep 0.1; done
+        for _ in $(seq 1 6000); do [ ! -e "$here/go" ] || break; sleep 0.1; done
         printf '{"type":"pad","pad":"%0200000d"}\n' 0 ;;
       author-cut) result 'You have hit your 5-hour limit · resets 6:30pm (UTC)' true error_during_execution; exit 1 ;;
       author-tokens)
@@ -18825,6 +18836,8 @@ fn pc_r88_a_patch_whose_tree_is_gone_is_said_to_be_lost() {
     let mut f = Fake::new();
     f.pc();
     f.ts_flag("launch-lost");
+    // No place is free for it there, so no second run follows (R97).
+    f.on_ask(&format!("echo 1000 > {}; echo gone; exit 0", f.p("ts/mem")));
     author_no_fallback(&mut f, "pc_patch_lost", None);
 }
 
@@ -24937,7 +24950,8 @@ fn pc_r96_an_order_that_lives_after_its_link_broke_is_waited_for_and_not_ended()
 fn pc_r96_an_order_gone_twice_ends_at_once_and_its_tree_is_kept() {
     let mut f = Fake::cut_author("hang");
     f.pace = 15;
-    f.on_ask("echo gone; exit 0");
+    // No place is free for it there, so nothing follows (R97).
+    f.on_ask(&format!("echo 1000 > {}; echo gone; exit 0", f.p("ts/mem")));
     let before = f.cwd_state();
     let mut r = f.pc_author("implementer", "x.md");
     r["timeout_seconds"] = json!(3000);
@@ -25055,4 +25069,500 @@ fn pc_r96_a_pc_that_is_away_before_the_start_is_said_in_one_line() {
     let (v, status) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
     assert_eq!((status, &v["unmet"]), (3, &json!("pc_unreachable")));
     assert_eq!((f.ts_launches().len(), f.here_launches()), (0, 0));
+}
+
+// ---- The second run of an author's order that the PC lost (specs/ap/run.md R97) ------------------
+
+impl Fake {
+    /// The PC goes away for good once the link of the author's launch is dead; each short pause is
+    /// `pace` seconds. A second run here runs `script` in `cwd`.
+    fn losing(script: &str) -> Self {
+        let mut f = Self::cut_author("hang");
+        f.pace = 10;
+        f.ts_flag("away");
+        f.mode("a1", "script");
+        std::fs::write(f.p("bin/script-a1.sh"), script).unwrap();
+        f
+    }
+    fn lost_author(&self) -> Value {
+        let mut r = self.pc_author("implementer", "x.md");
+        r["timeout_seconds"] = json!(5000);
+        r
+    }
+    /// The words of the one launch here.
+    fn here_words(&self) -> &Vec<String> {
+        let mut here = (self.launches.iter()).filter(|l| !l.contains(&"tailscale".to_owned()));
+        let one = here.next().unwrap();
+        assert!(here.next().is_none(), "one launch here");
+        one
+    }
+    /// Whether nobody holds the one place of a moved author.
+    fn place_free(&self) -> bool {
+        let lock = self.t.join("moved-author.lock");
+        !lock.exists() || {
+            let f = std::fs::File::open(lock).unwrap();
+            f.try_lock().is_ok()
+        }
+    }
+}
+/// A question asked with the one place in hand, as shell text for `on_ask`.
+fn in_hand(f: &Fake, text: &str) -> String {
+    let lock = f.p("moved-author.lock");
+    format!("[ ! -e {lock} ] || flock -n {lock} true || {{ {text}; }}")
+}
+
+// spec: specs/ap/run.md#R97
+// spec: specs/ap/run-object.md#R7
+// spec: specs/ap/run-limits.md#R5
+#[test]
+fn pc_r97_a_silent_pc_gives_the_order_one_second_run_here_with_its_change_in_cwd() {
+    let mut f = Fake::losing("echo here > here.txt; echo done");
+    f.ts_flag("patch-fail");
+    let cwd = f.p("cwd");
+    let origin = "https://github.com/park-kyungchan/lifecycle-platform.git";
+    git_in(&cwd, &["remote", "set-url", "origin", origin]);
+    let store = f.store_with(&["intent:i-1"]);
+    let mut r = f.lost_author();
+    (r["intent"], r["store"]) = (json!("i-1"), json!(store));
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, &v["state"]), (0, &json!("ok")), "{v}");
+    assert_eq!(
+        (
+            &v["host"],
+            &v["host_reason"],
+            &v["patch"],
+            &v["patch_reason"]
+        ),
+        (
+            &json!("local"),
+            &json!("pc_lost"),
+            &Value::Null,
+            &Value::Null
+        ),
+        "{v}"
+    );
+    assert_eq!(std::fs::read(f.p("cwd/here.txt")).unwrap(), b"here\n");
+    assert_eq!(std::fs::read(f.p("cwd/a.txt")).unwrap(), b"one\n");
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(
+        (attempts.len(), &attempts[0]["host"], &attempts[1]["host"]),
+        (2, &json!("pc"), &json!("local")),
+        "{v}"
+    );
+    let first = &attempts[0];
+    assert_eq!(
+        (&first["state"], &first["patch_reason"], &first["continued"]),
+        (&json!("failed"), &json!("pc_patch_waiting"), &json!(false))
+    );
+    assert_eq!(
+        (&first["moved"]["to"], &first["moved"]["why"]),
+        (&json!("local"), &json!("machine_silent")),
+        "{v}"
+    );
+    let added = first["moved"]["added_seconds"].as_u64().unwrap();
+    assert!((300..500).contains(&added), "{added}");
+    assert_eq!(attempts[1]["continued"], false);
+    assert!(Path::new(first["evidence"]["stream"].as_str().unwrap()).exists());
+    // Nothing was fetched from a silent PC, and its debt stays.
+    assert!(f.ts_call("ap-stage-patch").is_empty() && f.owed().len() == 1);
+    // The launch here: bounded memory, no writer without its caller, `cwd` writable, and told so.
+    let words = f.here_words().clone();
+    let split = words.iter().position(|w| w == BWRAP).unwrap();
+    assert!(
+        words[..split]
+            .windows(2)
+            .any(|w| w == ["-p", "MemoryMax=1536M"])
+    );
+    let bwrap = &words[split..split + words[split..].iter().position(|w| w == "--").unwrap()];
+    assert!(bwrap.contains(&"--die-with-parent".to_owned()));
+    assert!(
+        bwrap.windows(3).any(|w| w == ["--bind", &cwd, &cwd]),
+        "{bwrap:?}"
+    );
+    let prompt = std::fs::read_to_string(f.p("bin/prompt.1")).unwrap();
+    assert!(
+        prompt.starts_with("You are on the server now, not on the PC"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("only through ap check") && prompt.ends_with("review this\n"));
+    // Two `run` objects, each with its host, and the branch and the tree noted for the second.
+    let (starts, closes) = (f.store().bodies("start_run"), f.store().bodies("close_run"));
+    assert_eq!((starts.len(), closes.len()), (2, 2));
+    assert_eq!(starts[0]["request_id"], f.rid("x.md", "start"));
+    assert_eq!(starts[1]["request_id"], f.rid("x.md", "second-start"));
+    assert_eq!(starts[0]["parameters"]["host"], object_id("host", "pc"));
+    assert_eq!(starts[1]["parameters"]["host"], object_id("host", "local"));
+    assert_eq!(closes[0]["request_id"], f.rid("x.md", "first-close"));
+    assert_eq!(closes[1]["request_id"], f.rid("x.md", "close"));
+    assert_eq!(closes[0]["parameters"]["state"], "failed");
+    assert_eq!(closes[1]["parameters"]["state"], "ok");
+    assert_eq!(v["session"], starts[1]["parameters"]["session"]);
+    assert_ne!(first["run_object"]["key"], v["run_object"]["key"]);
+    assert_eq!(v["lineage"]["branch"], "main", "{v}");
+    // The tree holds the second run's change.
+    assert_eq!(
+        v["lineage"]["tree"],
+        independent_worktree_tree(Path::new(&cwd)),
+        "{v}"
+    );
+    assert_eq!(f.record("x.md"), v);
+    assert!(f.place_free());
+}
+
+// spec: specs/ap/run.md#R97
+#[test]
+fn pc_r97_an_order_that_lives_or_is_done_at_the_moment_of_giving_again_has_no_second_run() {
+    for done in [false, true] {
+        let mut f = Fake::losing("echo here > here.txt");
+        let (go, away) = (f.p("pcbin/go"), f.p("ts/away"));
+        let finished = format!(
+            "for _ in $(seq 1 200); do ls {} 2>/dev/null | grep -q exit && break; sleep 0.1; done",
+            f.p("pcwork/egress")
+        );
+        let back = if done {
+            format!(": > {go}; {finished}")
+        } else {
+            ":".to_owned()
+        };
+        // A living one is asked again later, and ends then.
+        f.on_ask(&format!(
+            "[ -e {away} ] || : > {go}; {}",
+            in_hand(&f, &format!("{back}; rm -f {away}"))
+        ));
+        let (v, status) = f.run(&f.lost_author()).unwrap();
+        f.taken(&v, status);
+        assert!(v["attempts"][0].get("moved").is_none(), "{v}");
+        assert!(
+            !f.t.join("cwd/here.txt").exists() && f.place_free(),
+            "{done}"
+        );
+        assert!(f.shift().as_secs() > 300, "the PC was silent first");
+    }
+}
+
+// spec: specs/ap/run.md#R97
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r97_an_order_gone_after_a_restart_runs_on_the_pc_again_through_the_queue() {
+    let mut f = Fake::cut_author("hang");
+    f.pace = 10;
+    f.on_ask(&format!(
+        "echo author > {}; echo gone; exit 0",
+        f.p("pcbin/mode")
+    ));
+    let (v, status) = f.run(&f.lost_author()).unwrap();
+    assert_eq!((status, &v["state"]), (0, &json!("ok")), "{v}");
+    assert_eq!(
+        (&v["host"], &v["host_reason"]),
+        (&json!("pc"), &Value::Null)
+    );
+    assert_eq!(
+        (f.ts_launches().len(), f.here_launches(), f.asks()),
+        (2, 0, 2)
+    );
+    assert_eq!(std::fs::read(f.p("cwd/a.txt")).unwrap(), b"changed\n");
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{v}");
+    assert_eq!(
+        (&attempts[0]["moved"]["to"], &attempts[0]["moved"]["why"]),
+        (&json!("pc"), &json!("order_gone"))
+    );
+    // What the first had made is kept and never applied; the second's patch is the one applied.
+    assert_eq!(attempts[0]["patch"]["applied"], false, "{v}");
+    assert_eq!(attempts[0]["patch_reason"], "not_ok");
+    assert!(Path::new(&f.p("x.md.patch")).exists());
+    assert_ne!(v["patch"]["applied"], false);
+    assert_eq!(v["patch_reason"], Value::Null);
+    assert!(f.owed().is_empty());
+
+    // A PC that refuses the order then ends the call with the first run's state.
+    let mut f = Fake::cut_author("hang");
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (states, record) = (seen.clone(), f.p("x.md.run.json"));
+    f.at_pause = Some(Box::new(move |_| {
+        let v: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        let state = v["state"].as_str().unwrap().to_owned();
+        states.lock().unwrap().push(state);
+    }));
+    f.pace = 10;
+    f.on_ask(&format!("echo 1000 > {}; echo gone; exit 0", f.p("ts/mem")));
+    let (v, status) = f.run(&f.lost_author()).unwrap();
+    assert_eq!((status, &v["state"]), (3, &json!("failed")), "{v}");
+    // While it waited for a place the record said that the order runs.
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.len() > 5 && seen.iter().all(|s| s == "running"),
+        "{seen:?}"
+    );
+    assert_eq!(v["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        v["attempts"][0]["moved"],
+        json!({"to": null, "why": "pc_memory_low", "added_seconds": 0})
+    );
+    assert_eq!((f.ts_launches().len(), f.here_launches()), (1, 0));
+}
+
+/// Three authors whose files of this host's side lie in one directory, each run in a thread of its own.
+fn three(make: impl Fn(usize) -> Fake) -> Vec<(Fake, Value, u8)> {
+    let mut all: Vec<Fake> = (0..3).map(make).collect();
+    let log = all[0].p("egress.jsonl");
+    for f in &mut all {
+        f.env.push(("AP_EGRESS_LOG".into(), log.clone()));
+    }
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = (all.iter_mut())
+            .map(|f| {
+                scope.spawn(move || {
+                    let mut r = f.lost_author();
+                    r["timeout_seconds"] = json!(14_000);
+                    f.run(&r).unwrap()
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .map(|r| r.join().unwrap())
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
+    .zip(all)
+    .map(|((v, status), f)| (f, v, status))
+    .collect()
+}
+
+// spec: specs/ap/run.md#R97
+#[test]
+fn pc_r97_of_three_orders_lost_at_once_one_runs_here_and_the_others_wait_their_turn() {
+    let shared = tempfile_dir("moved");
+    std::fs::create_dir_all(&shared).unwrap();
+    let log = shared.join("runs").to_str().unwrap().to_owned();
+    let all = three(|_| {
+        Fake::losing(&format!(
+            "echo start >> {log}; sleep 1; echo end >> {log}; echo here > here.txt; echo done"
+        ))
+    });
+    for (f, v, status) in &all {
+        assert_eq!((*status, &v["host"]), (0, &json!("local")), "{v}");
+        assert!(f.t.join("cwd/here.txt").exists());
+    }
+    let runs = std::fs::read_to_string(shared.join("runs")).unwrap();
+    assert_eq!(runs, "start\nend\n".repeat(3), "never two at once");
+
+    // All three gone after one restart: each goes back to the PC, none runs here.
+    let all = three(|_| {
+        let mut f = Fake::cut_author("hang");
+        f.pace = 10;
+        f.on_ask(&format!(
+            "echo author > {}; echo gone; exit 0",
+            f.p("pcbin/mode")
+        ));
+        f
+    });
+    for (f, v, status) in &all {
+        assert_eq!((*status, &v["host"]), (0, &json!("pc")), "{v}");
+        assert_eq!((f.ts_launches().len(), f.here_launches()), (2, 0));
+    }
+    let _ = std::fs::remove_dir_all(&shared);
+}
+
+// spec: specs/ap/run.md#R97
+#[test]
+fn pc_r97_a_killed_caller_leaves_no_second_writer() {
+    let name = "pc_r97_a_killed_caller_leaves_no_second_writer";
+    if let Ok(at) = std::env::var("AP_TEST_SAID") {
+        let mut f = Fake::losing("");
+        f.mode("a1", "writes");
+        std::fs::write(at, f.t.to_str().unwrap()).unwrap();
+        let _ = f.run(&f.lost_author());
+        return;
+    }
+    let dir = tempfile_dir("killed");
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = dir.join("at");
+    let mut child = forks::forking(|| {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env("AP_TEST_SAID", &at)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    })
+    .unwrap();
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+    let tick = || std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut t = PathBuf::new();
+    for _ in 0..900 {
+        tick();
+        t = PathBuf::from(read(&at));
+        if !read(&t.join("cwd/writes")).is_empty() {
+            break;
+        }
+    }
+    let writes = t.join("cwd/writes");
+    let one = read(&writes);
+    (0..5).for_each(|_| tick());
+    assert!(
+        !one.is_empty() && one != read(&writes),
+        "it writes while its caller lives"
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    (0..5).for_each(|_| tick());
+    let after = read(&writes);
+    (0..10).for_each(|_| tick());
+    assert_eq!(after, read(&writes), "a writer outlived its caller");
+    let lock = std::fs::File::open(t.join("moved-author.lock")).unwrap();
+    assert!(lock.try_lock().is_ok(), "the place is free again");
+    for line in read(&t.join("ts/silent.pids")).lines() {
+        kill_group(line.split(' ').next().unwrap().parse().unwrap());
+    }
+    let _ = std::fs::remove_dir_all(&t);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: specs/ap/run.md#R97
+// spec: specs/ap/run.md#R92
+#[test]
+fn pc_r97_a_second_run_here_may_not_change_a_front_end_file() {
+    for (model, status) in [("sonnet", 3), ("opus", 0)] {
+        let mut f = Fake::losing("echo 'b{}' > page.css; echo done");
+        let mut policy = fe_policy(&f);
+        policy["hosts"] = f.hosts(true);
+        f.policy_is(&policy);
+        let mut r = f.lost_author();
+        r["model"] = json!(model);
+        let (v, got) = f.run(&r).unwrap();
+        assert_eq!((got, &v["host"]), (status, &json!("local")), "{v}");
+        if model == "sonnet" {
+            assert_eq!(v["unmet"], "front_end_not_yours", "{v}");
+            assert_eq!(v["front_end_not_yours"]["paths"], json!(["page.css"]));
+            let prompt = std::fs::read_to_string(f.p("bin/prompt.1")).unwrap();
+            let (on, not) = (
+                prompt.find("You are on the server"),
+                prompt.find("Not yours: "),
+            );
+            assert!(on == Some(0) && not > on, "{prompt}");
+        }
+    }
+}
+
+// spec: specs/ap/run.md#R97
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r97_a_late_patch_of_the_first_launch_is_kept_named_and_never_applied() {
+    let mut f = Fake::losing("");
+    // While the second run works the PC comes back and the first launch finishes. Its debt is locked, so
+    // no other order on the PC takes it meanwhile.
+    std::fs::write(
+        f.p("bin/script-a1.sh"),
+        format!(
+            "rm -f {}; : > {}\n\
+             for d in {}/*.json; do flock -n \"$d\" true && echo free > free.txt; done\n\
+             for _ in $(seq 1 200); do ls {} | grep -q exit && break; sleep 0.1; done\n\
+             echo here > here.txt; cp {} {}; echo done\n",
+            f.p("ts/away"),
+            f.p("pcbin/go"),
+            f.p("pc-patches"),
+            f.p("pcwork/egress"),
+            f.p("x.md.run.json"),
+            f.p("seen.json"),
+        ),
+    )
+    .unwrap();
+    let (v, status) = f.run(&f.lost_author()).unwrap();
+    assert_eq!((status, &v["host"]), (0, &json!("local")), "{v}");
+    assert_eq!(
+        git_in(&f.p("cwd"), &["status", "--porcelain"]),
+        "?? here.txt",
+        "only the second run's change"
+    );
+    let first = &v["attempts"][0];
+    assert_eq!(first["patch_reason"], "pc_patch_late", "{v}");
+    assert_eq!(
+        (&first["patch"]["applied"], &first["patch"]["path"]),
+        (&json!(false), &json!(f.p("x.md.patch")))
+    );
+    let kept = std::fs::read(f.p("x.md.patch")).unwrap();
+    assert!(kept.starts_with(b"diff --git "));
+    assert_eq!(
+        (&v["patch"], &v["patch_reason"]),
+        (&Value::Null, &Value::Null)
+    );
+    assert!(f.owed().is_empty());
+    let seen: Value = serde_json::from_slice(&std::fs::read(f.p("seen.json")).unwrap()).unwrap();
+    assert_eq!(seen["attempts"][0]["patch"], Value::Null);
+}
+
+// spec: specs/ap/run.md#R97
+// spec: specs/ap/run.md#R20
+#[test]
+fn pc_r97_forty_silent_minutes_add_fifteen_and_a_changed_worktree_has_no_second_run() {
+    // Another moved order has the one place for 40 minutes.
+    let mut f = Fake::losing("echo here > here.txt; echo done");
+    let lock = std::fs::File::create(f.t.join("moved-author.lock")).unwrap();
+    lock.lock().unwrap();
+    let clock = f.t.join("clock");
+    let other = std::thread::spawn(move || {
+        for _ in 0..3000 {
+            let at = std::fs::read_to_string(&clock).unwrap_or_default();
+            if at.trim().parse().unwrap_or(0) > 2400 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        lock.unlock().unwrap();
+    });
+    let (v, status) = f.run(&f.lost_author()).unwrap();
+    other.join().unwrap();
+    assert_eq!((status, &v["host"]), (0, &json!("local")), "{v}");
+    assert_eq!(v["attempts"][0]["moved"]["added_seconds"], 900, "{v}");
+
+    // The place never comes free: the call ends when its time and the 900 seconds leave no floor.
+    let mut f = Fake::losing("echo here > here.txt");
+    let lock = std::fs::File::create(f.t.join("moved-author.lock")).unwrap();
+    lock.lock().unwrap();
+    let mut r = f.lost_author();
+    r["timeout_seconds"] = json!(1000);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, &v["state"]), (3, &json!("timeout")), "{v}");
+    assert_eq!(v["patch_reason"], "pc_patch_waiting");
+    assert_eq!((f.here_launches(), f.owed().len()), (0, 1));
+    assert!(f.ts_call("ap-stage-patch").is_empty());
+    let at = f.shift().as_secs();
+    assert!((1550..1800).contains(&at), "{at}");
+
+    // Somebody has taken the order while the PC was silent.
+    let mut f = Fake::losing("echo here > here.txt");
+    f.on_ask(&in_hand(
+        &f,
+        &format!("echo theirs > {}", f.p("cwd/theirs.txt")),
+    ));
+    let (v, status) = f.run(&f.lost_author()).unwrap();
+    assert_eq!((status, f.here_launches()), (3, 0), "{v}");
+    assert_eq!(v["attempts"][0]["moved"]["why"], "worktree_changed", "{v}");
+    assert_eq!(
+        git_in(&f.p("cwd"), &["status", "--porcelain"]),
+        "?? theirs.txt"
+    );
+    assert!(f.place_free() && f.owed().len() == 1);
+}
+
+// spec: specs/ap/run.md#R97
+// spec: specs/ap/run.md#R96
+#[test]
+fn pc_r97_a_slow_order_that_says_nothing_for_hours_is_never_ended_early() {
+    let mut f = Fake::cut_author("break");
+    f.pace = 390;
+    let (clock, go) = (f.p("clock"), f.p("pcbin/go"));
+    // The first question comes before any pause has written the clock.
+    std::fs::write(&clock, "0\n").unwrap();
+    f.on_ask(&format!("[ $(cat {clock}) -lt 12000 ] || : > {go}"));
+    let mut r = f.lost_author();
+    r["timeout_seconds"] = json!(14_000);
+    let (v, status) = f.run(&r).unwrap();
+    f.taken(&v, status);
+    assert!(
+        f.shift().as_secs() >= 12_000 && f.asks() > 20,
+        "{}",
+        f.asks()
+    );
 }

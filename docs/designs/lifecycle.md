@@ -24,8 +24,8 @@ Each fact has one decider and one place. A copy elsewhere is made from that plac
 | An answer in an interview | the one who was asked | `question.answer` | the design of that program | options, what was shown, reason and goal; where tick and words differ, nothing is decided (2) |
 | A lasting wish | the owner | `principle.statement` | every session at its start | a correction rewrites the sentence it corrects, in the same act (3) |
 | When a work is done | the decider of the program | `criterion.state` | the Lead; the morning message | |
-| Who holds an order, and where | `ap run`, which admits a hand or refuses it | `run.host` | the Lead; the next hand | the program also chooses the hand, which today the caller names, and says why; a silent hand ends the run, and the first result that passes counts (4) |
-| Which hands exist, what they may do | the owner admits them | `host/etc/agent-platform/policy.json#hosts` | placement, delivery, watch | a list of any length with the kinds machine and batch, where today only `pc` and `cloud` fit; its last contact in the same record (4) |
+| Who holds an order, and where | `ap run`, which admits a hand or refuses it | `run.host` | the Lead; the next hand | the program also chooses the hand, which today the caller names, and says why (4) |
+| Which hands exist, what they may do | the owner admits them | `host/etc/agent-platform/policy.json#hosts` | placement, delivery, watch | a list of any length with the kinds machine and batch, where today only `pc` and `cloud` fit; its last contact, shown by `ap status <hand>` (4) |
 | Which changes are open | GitHub | `github:pull_requests` | whoever leads the program | shown by `ap status <program>` with why each stands still (3) |
 | Whether a change is good | a fresh Opus that did not make it | `review.verdict` | the merge train | |
 | Whether a loosened guard may pass | the owner, for each head | `owner_word.status`, `ci/gate-files.json` | `ap review close` | the Lead, in one sentence, for all that is not kept (1) |
