@@ -1198,6 +1198,30 @@ mod.main()
         self.assertEqual(by_name["repo-kept"]["files"], 1)
         self.assertEqual(by_name["repo-kept"]["lines"], 1)
 
+    def test_second_names_absent_with_existing_roster_is_a_fault(self) -> None:
+        self.default_store()
+        second_src = self.tmp / "names.json"
+        second_roster = self.target.parent / "roster-studio.json"
+
+        # Neither source nor list exists: no fault.
+        r_neither = self.run_script(second_names=second_src)
+        self.assertEqual((r_neither.returncode, r_neither.stderr), (0, ""))
+        self.assertEqual(json.loads(r_neither.stdout)["faults"], [])
+        self.assertFalse(second_roster.exists())
+
+        # Build the list, then remove the source with no repo hit: fault, exit 1, list unchanged.
+        second_src.write_text(json.dumps(["Qexel Vorn"], ensure_ascii=False), encoding="utf-8")
+        self.assertEqual(self.run_script(second_names=second_src).returncode, 0)
+        kept = second_roster.read_bytes()
+        second_src.unlink()
+        r_fault = self.run_script(second_names=second_src)
+        self.assertEqual(r_fault.returncode, 1)
+        self.assertEqual(r_fault.stderr, "pupil-terms: second_names_absent\n")
+        summary = json.loads(r_fault.stdout)
+        self.assertEqual(summary["faults"], ["second_names_absent"])
+        self.assertEqual(summary["second_terms"], 1)
+        self.assertEqual(second_roster.read_bytes(), kept)
+
     def test_second_names_refusals_keep_existing_roster_studio(self) -> None:
         self.default_store()
         second_src = self.tmp / "names.json"
