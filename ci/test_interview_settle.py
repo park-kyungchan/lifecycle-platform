@@ -712,7 +712,7 @@ class Settle(unittest.TestCase):
             return self.rows("r1-Q1")[0]["given"]
         out = self.settle(round_, "1-b", given, word, page=False)
         self.assertEqual((retold in out.splitlines(), row()[-1]), (True, retold))
-        for gone, place in (("the door stays bare", "Q1 (shows)"), ("it saves\n a call", "Q1 (because)"), ("Who pours?", "Q2 (ask)"), ("the guest", "Q2 (options)")):
+        for gone, place in (("the door stays bare", "Q1 (shows)"), ("it saves\n a call", "Q1 (because)"), ("Who pours?", "Q2 (ask)"), ("the guest", "Q2 (options, default)")):
             shown.write_text(message.replace(gone, "something else"), encoding="utf-8")
             out = self.settle(round_, "1-b", given, word, "--shown", shown, page=False)
             self.assertIn(f"{retold}; not in {shown.resolve()} word for word: {place}", out.splitlines())

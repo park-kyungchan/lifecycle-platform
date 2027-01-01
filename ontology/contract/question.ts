@@ -117,7 +117,7 @@ export const FIELDS: Row[] = [
   { on: ALL, name: null, property: "read_by", type: "string", max: 200, restricted: true, label: null, fill: "reading",
     description: "Who read his words that way, and who confirmed it.", since: 66 },
   { on: ALL, name: null, property: "given", type: list, max: 2000, restricted: true, label: null, fill: "program",
-    description: "The page and the round file as he was given them, one entry '<path> sha256:<digest>' each, that of the file with ' wording:<digest>', by which another round under the same number is refused; a round asked by message has the file alone.", since: 66 },
+    description: "The page, or the message he was sent, and the round file, an entry '<path> sha256:<digest>' each, the file's with ' wording:<digest>', by which another round under its number is refused; then 'shown: copied', or 'shown: retold ...' where a text does not stand in it word for word.", since: 66 },
   { on: ALL, name: null, property: "differs", type: "string", max: 1200, restricted: true, label: null, fill: "reading",
     description: "How his tick and his words differ, how two people answered unlike, or which decision of his stood before an answer that he took back. Not empty: nothing is decided, and it is asked again.", since: 66 },
   { on: ALL, name: null, property: "adds", type: { array: { ref: "request" } }, restricted: "references", label: null, fill: "reading",

@@ -6,10 +6,13 @@
                                           check and page write into it who proposes each item ("by"): the model and the session that asks
   interview page r<N>.json [design.html]  prints the design (or the plain page) with the questions and assets/answers.js at its marker
   interview read r<N>.json answer.txt     prints every decision of the round as Markdown, from the text he pasted
-  interview settle r<N>.json answer.txt --request KEY [--readings f.json --read-by WHO] [--page FILE] [--said-by PERSON] [--beside b.json] [--dry-run]
+  interview settle r<N>.json answer.txt --request KEY [--readings f.json --read-by WHO] [--page FILE] [--said-by PERSON] [--beside b.json] [--shown MESSAGE] [--dry-run]
                                           stores what came back, each item as a question, and the criteria he agreed to; KEY is the request
                                           that holds his message, WHO read his words and who confirmed it, FILE the page as he was given it
-                                          (default: r<N>.html beside the round). f.json gives for each item with words or a free answer, and
+                                          (default: r<N>.html beside the round). A round asked by message has no page: --shown MESSAGE is the message as
+                                          he was sent it, copied by a program from the record of the session, never written down again; where
+                                          every text of the round stands in it word for word the rows say "shown: copied", else "retold". What
+                                          the message did not show (because, against, now) is null in r<N>.json. f.json gives for each item with words or a free answer, and
                                           for "all", his words on the whole, a reading or a list of readings:
                                             "same: <how you understood him, one sentence>"   he agrees with what was chosen
                                             "own: <how you understood him>"   he took none of the options: his words are the answer
@@ -267,7 +270,7 @@ def size_faults(made):
 
 def length_faults(round_, place):
     """The same for a round that nobody has answered yet, for each of its people."""
-    rows_ = [rows_of(round_, Untouched(round_), {}, "", who, None, [f"{Path(place).resolve()} sha256:{'0' * 64} wording:{'0' * 8}"] * 2) for who in round_.get("people") or [None]]
+    rows_ = [rows_of(round_, Untouched(round_), {}, "", who, None, [f"{Path(place).resolve()} sha256:{'0' * 64} wording:{'0' * 8}"] * 2 + [RETOLD]) for who in round_.get("people") or [None]]
     return bound_faults(round_) + list(dict.fromkeys(fault for made in rows_ for fault in size_faults(made)))
 
 
@@ -762,17 +765,40 @@ def state_of(kind, answer, reading):
     return "answered" if answer["note"] and not reading["adds"] else "assumed"
 
 
-def given_of(round_, path, page_path, typed):
-    """The page and the round file as he was given them: where they lie and what they are. The page has to hold the wording he answered."""
+COPIED, RETOLD = "shown: copied", "shown: retold by the one who wrote the round"  # the last entry of `given`
+
+
+def not_in(round_, message):
+    """The texts that the rows say he saw and that do not stand word for word in the message he was sent, as item (fields)."""
+    def bare(text):
+        return one(re.sub(r"[*`]", "", text))
+    whole, out = bare(message), []
+    for key, (kind, item) in items_of(round_).items():
+        fields = [row["name"] for row in rows(KIND[kind], fill="round") if (row["label"] or row["property"] == "text") and row["name"] != "by" and item.get(row["name"]) is not None
+                  and any(bare(text) not in whole for text in texts_of(row, item))]
+        out += [f"{key} ({', '.join(fields)})"] if fields else []
+    return out
+
+
+def given_of(round_, path, page_path, typed, shown_path=None):
+    """The page, or the message he was sent, and the round file: where they lie and what they are, and whether what he saw was copied.
+    The page has to hold the wording he answered. Beside it the texts that the message lacks."""
     page_file = Path(page_path) if page_path else Path(path).with_suffix(".html")
     files = [Path(path)]
     if page_file.is_file():
         if digest_of(round_).encode() not in page_file.read_bytes():
             raise Refused(f"page_of_another_wording@{page_file}: it does not hold {digest_of(round_)}, the wording of the round file")
+        if shown_path:
+            raise Refused(f"shown_beside_a_page@--shown: he was shown {page_file}")
         files.insert(0, page_file)
     elif page_path or not typed:
         raise Refused(f"page_missing@{page_file}: name the page as he was given it with --page")
-    return [f"{file.resolve()} sha256:{hashlib.sha256(file.read_bytes()).hexdigest()}" + (f" wording:{digest_of(round_)}" if file == Path(path) else "") for file in files]
+    lacking = []
+    if shown_path:
+        lacking = not_in(round_, Path(shown_path).read_text(encoding="utf-8"))
+        files.insert(0, Path(shown_path))
+    return [f"{file.resolve()} sha256:{hashlib.sha256(file.read_bytes()).hexdigest()}" + (f" wording:{digest_of(round_)}" if file == Path(path) else "") for file in files] \
+        + [COPIED if len(files) > 1 and not lacking else RETOLD], lacking
 
 
 def beside_of(round_, given):
@@ -887,10 +913,10 @@ def unlike(made, stored, want):
                 want[key].update(state="open", answer="", differs=cut(f"{UNLIKE}{theirs['asked']}: {' / '.join(said(theirs))}; {want[key]['asked']}: {' / '.join(said(want[key]))}", BOUND["differs"]))
 
 
-def settle(round_, text, given, request, store, place, said_by=None, dry=False, read_by=None, page_path=None, beside=None):
+def settle(round_, text, given, request, store, place, said_by=None, dry=False, read_by=None, page_path=None, beside=None, shown_path=None):
     (paste, given), people = answer_of(round_, text, given, page_text(place, page_path)), round_.get("people") or {}
-    lies, beside = given_of(round_, place, page_path, isinstance(paste, Typed)), beside_of(round_, beside or {})
-    faults = bound_faults(round_) + (unshown_faults(round_) if len(lies) > 1 else [])  # a page lies beside it
+    (lies, lacking), beside = given_of(round_, place, page_path, isinstance(paste, Typed), shown_path), beside_of(round_, beside or {})
+    faults = bound_faults(round_) + (unshown_faults(round_) if len(lies) > 2 and not shown_path else [])  # a page lies beside it
     if faults:
         raise Refused("\n".join(faults))
     who = paste.who or (said_by if len(people) > 1 else None)
@@ -988,6 +1014,8 @@ def settle(round_, text, given, request, store, place, said_by=None, dry=False, 
     strange = sorted({name for _, item in paste.items.values() for name in item} - known)
     itself = sorted(set(round_) - {"id", "round", "people", *KINDS, *(["title"] if "all" in paste.changed else [])})
     out = [f"{len(made)} items of round {round_['round']}; {len(touched)} {'would be written' if dry else 'written'}, {len(want) - len(touched) - len(skipped)} stood already."]
+    told = sorted({row["given"][-1] for row in want.values()} & {COPIED, RETOLD})  # of a row that stood, what was proved then
+    out += [line + (f"; not in {Path(shown_path).resolve()} word for word: {', '.join(lacking)}" if line == RETOLD and lacking else "") for line in told]
     for title, lines in (("Written", report["written"]), ("Open, to be asked again", sorted(key for key, row in want.items() if row["state"] == "open" and key not in skipped)),
                          ("Never on his screen, ask again what the design rests on", sorted(key for key, row in want.items() if row["pressed"] == "not_seen")),
                          ("Not named, left as they stand", [", ".join(key for key in paste.items if key not in paste.covers)] if len(paste.covers) < len(paste.items) and isinstance(paste, Typed) else []),
@@ -1181,10 +1209,11 @@ def thread(store, question, stores):
         name = row["property"]
         if name and row.get("list") is not None and name not in ("text", "answer", "round", "item_kind", "asked", "said_by", "answered_by_request") and fields.get(name) not in (None, [], ""):
             value = fields.pop(name)
-            hidden = [line for line in value if line.startswith(UNSHOWN)] if name == "seen" else []
+            apart = {"seen": (UNSHOWN,), "given": (COPIED, RETOLD)}.get(name)  # what is no part of a list stands on a line of its own
+            hidden = [line for line in value if line.startswith(apart)] if apart else []
             value = [line for line in value if line not in hidden] if hidden else value
             out.append(f"{name}: {' / '.join(map(str, value)) if isinstance(value, list) else value}")
-            out += [f"not shown to him: {line.removeprefix(UNSHOWN)}" for line in hidden]
+            out += [line.replace(UNSHOWN, "not shown to him: ") for line in hidden]
     if not fields.get("round") and fields.get("answer"):
         out.append(f"answer: {fields['answer']}")
     elif own:
@@ -1257,7 +1286,7 @@ def arguments(argv):
     verb("check", "round")
     verb("page", "round", "design")
     verb("read", "round", "answer")
-    verb("settle", "round", "answer", request={"required": True}, readings={}, read_by={}, page={}, said_by={}, beside={}, dry_run={"action": "store_true"}, **at)
+    verb("settle", "round", "answer", request={"required": True}, readings={}, read_by={}, page={}, said_by={}, beside={}, shown={}, dry_run={"action": "store_true"}, **at)
     verb("criterion", "questions", statement={}, check={}, use={}, add_to={}, **at)
     verb("expect", "question", counted={}, until_now={}, **{"from": {}}, until={}, least={}, right_if={}, **at)
     verb("thread", "question", use_store={"action": "append", "default": []}, **at)
@@ -1286,7 +1315,7 @@ def main(argv):
                     given[name] = json.loads(text(getattr(args, name))) if getattr(args, name) else {}
                 except ValueError as error:
                     raise Refused(f"{name}_unreadable@{getattr(args, name)}: {error}")
-            print(settle(load(args.round), text(args.answer), given["readings"], args.request, Store(args.store), args.round, args.said_by, args.dry_run, args.read_by, args.page, given["beside"]))
+            print(settle(load(args.round), text(args.answer), given["readings"], args.request, Store(args.store), args.round, args.said_by, args.dry_run, args.read_by, args.page, given["beside"], args.shown))
         elif args.verb == "expect":
             print(expect(Store(args.store), args.question, {name: getattr(args, name) for name in ("counted", "until_now", "from", "until", "least", "right_if")}))
         elif args.verb == "criterion":
