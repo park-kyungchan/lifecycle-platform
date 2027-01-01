@@ -1,7 +1,7 @@
 {
  "about": "Written by ontology/contract/build.ts from ontology/contract/question.ts; change that file, never this one.",
  "sha256": {
-  "ontology/contract/question.ts": "663b9cdf58d40d31ab7ad35c5872c436ec0366497dc846361f2c07dfbc5a6b6b",
+  "ontology/contract/question.ts": "c4fb8533a42f674089cfb2311193f4f09e4598baba2fd11bc41bd7e7e9361886",
   "ontology/contract/build.ts": "5723fec16adac0c483736da1a13b0a5b44fa9959547ff8b83893dda2f05b8979",
   "content/skills/interview/assets/fields.json": "de7dadd3bf5a29d091cd40e1f2223c698465eaaf78fb7a72b915820ff869096b",
   "ontology/README.md#built": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",

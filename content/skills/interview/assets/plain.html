@@ -26,7 +26,8 @@ details { margin: 1rem 0; } summary { cursor: pointer; font-weight: 600; } detai
 .item.his { border-color: var(--his); box-shadow: inset .25rem 0 0 var(--his); }
 .item h3 { font-size: 1.125rem; line-height: 1.45; margin: 0 0 .5rem; }
 .number { color: var(--soft); font-weight: 400; font-size: var(--small); margin-right: .375rem; }
-dl { margin: 0 0 .75rem; } dt { color: var(--soft); font-size: var(--small); margin-top: .5rem; } dd { margin: 0; }
+dl { margin: 0 0 .75rem; display: grid; grid-template-columns: 7rem 1fr; gap: .25rem .75rem; align-items: baseline; } dt { color: var(--soft); font-size: var(--small); } dd { margin: 0; }
+@media (max-width: 32rem) { dl { display: block; } dt { margin-top: .5rem; } }
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; } legend { padding: 0; font-weight: 600; font-size: var(--small); margin-bottom: .375rem; }
 .choice { display: flex; gap: .625rem; align-items: flex-start; padding: .625rem .75rem; margin: 0 0 .375rem; border: 1px solid var(--line); border-radius: var(--round); cursor: pointer; }
 .choice:has(input:checked) { background: var(--his-bg); border-color: var(--his); }
@@ -36,7 +37,7 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; } legend { padding: 0
 .state { font-size: var(--small); margin: .5rem 0 0; display: flex; flex-wrap: wrap; gap: .25rem .75rem; align-items: center; color: var(--soft); }
 .his .state b { color: var(--his); } .must { color: var(--must); font-weight: 600; }
 label.words { display: block; margin-top: .75rem; font-size: var(--small); font-weight: 600; }
-textarea, input[type=number] { width: 100%; font: inherit; color: inherit; background: var(--paper); border: 1px solid var(--line); border-radius: var(--round); padding: .5rem .75rem; margin-top: .25rem; }
+textarea, input[type=number] { width: 100%; font-family: inherit; font-size: var(--text); font-weight: 400; line-height: 1.5; color: inherit; background: var(--paper); border: 1px solid var(--line); border-radius: var(--round); padding: .5rem .75rem; margin-top: .25rem; }
 textarea { min-height: 3.25rem; resize: vertical; } input[type=number] { max-width: 12rem; }
 button { font: inherit; font-weight: 600; border-radius: var(--round); border: 1px solid var(--ink); background: var(--card); color: var(--ink); padding: .5rem 1rem; min-height: 2.75rem; cursor: pointer; }
 button.back { border: 0; background: none; text-decoration: underline; padding: 0 .25rem; min-height: 2rem; font-weight: 400; }
@@ -65,7 +66,7 @@ button.main { background: var(--ink); color: var(--paper); }
   function people() {
     const all = Interview.people();
     if (!all) return null;
-    const box = el('fieldset', { className: 'item' }, el('legend', {}, '지금 답하는 분은 누구인가요?'));
+    const box = el('div', { className: 'item', role: 'radiogroup', 'aria-labelledby': 'who' }, el('h3', { id: 'who' }, '지금 답하는 분은 누구인가요?'));
     for (const [key, words] of Object.entries(all)) {
       const input = el('input', { type: 'radio', name: 'who', onchange: () => Interview.who(key) });
       redraw.push(() => { input.checked = Interview.who() === key; });
@@ -74,8 +75,8 @@ button.main { background: var(--ink); color: var(--paper); }
     return box;
   }
 
-  function choices(id, texts, recommended, many) {
-    const box = el('fieldset', {}, el('legend', {}, many ? '고르기 (여러 개 가능, 고른 것만 남습니다)' : '고르기'));
+  function choices(id, texts, recommended, many, ask = many ? '고르기 (여러 개 가능, 고른 것만 남습니다)' : '고르기') {
+    const box = el('fieldset', {}, el('legend', {}, ask));
     texts.forEach((text, i) => {
       const value = many ? i : recommended.values ? recommended.values[i] : i;
       const input = el('input', { type: many ? 'checkbox' : 'radio', name: 'c-' + id });
@@ -109,8 +110,8 @@ button.main { background: var(--ink); color: var(--paper); }
   }
 
   function control(kind, item) {
-    if (kind === 'proposals') return choices(item.id, ['넣기', '빼기'], { values: [true, false], is: i => i === 0 });
-    if (kind === 'criteria') return choices(item.id, ['맞음', '이상함'], { values: [false, true], is: i => i === 0 });
+    if (kind === 'proposals') return choices(item.id, ['넣기', '빼기'], { values: [true, false], is: i => i === 0 }, false, '넣을까요?');
+    if (kind === 'criteria') return choices(item.id, ['맞음', '이상함'], { values: [false, true], is: i => i === 0 }, false, '이 기준이 맞나요?');
     if (!item.options) return free(item.id, item.default);
     return choices(item.id, item.options, { is: i => list(item.default).includes(i) }, item.many);
   }
@@ -130,7 +131,7 @@ button.main { background: var(--ink); color: var(--paper); }
       const pressed = Interview.pressed(id), open = Interview.get(id) === null, note = Interview.note(id);
       box.hidden = !Interview.asks(id);
       box.classList.toggle('his', pressed || !!note);
-      parts.replaceChildren(...Interview.parts(id).filter(p => p.name !== 'options').flatMap(p => [el('dt', {}, p.label), el('dd', {}, p.text)]));
+      parts.replaceChildren(...Interview.parts(id).filter(p => !(item.options && ['options', 'default'].includes(p.name))).flatMap(p => [el('dt', {}, p.label), el('dd', {}, p.text)]));
       state.replaceChildren(pressed ? el('b', {}, '✔ 직접 고르셨습니다.') : open ? el('span', { className: 'must' }, '꼭 답해 주세요. 답하시면 저희 추천을 보여 드립니다.')
         : note ? '고르지는 않고 말만 덧붙이셨습니다.' : '그대로 두면 추천대로 합니다.');
       back.hidden = !pressed;

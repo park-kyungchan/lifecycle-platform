@@ -26,6 +26,7 @@ LEFT_OUT_ON_PURPOSE = {
     "content/skills/agy-print/scripts/agy-pick": "skill script under test by ci/test_agy_pick.py and ci/test_ap_adhoc_run.py (parse_args), not a check",
     "content/skills/claude-print/scripts/claude-pick": "skill script under test by ci/test_claude_pick.py and ci/test_ap_adhoc_run.py (parse_args), not a check",
     "content/skills/interview/assets/answers.js": "skill asset under test by ci/test_interview.py, not a check",
+    "content/skills/interview/assets/fields.json": "table built from ontology/contract/question.ts, held to it and to the texts that must stay restricted by ci/test_interview_definition.py, not a check",
     "content/skills/interview/scripts/interview": "skill script under test by ci/test_interview.py, not a check",
     "content/skills/lead/SKILL.md": "skill doc used as a synthetic fixture path in ci/test_batch_evals.py and ci/test_check_schema_use.py and listed as a doc path in ci/test_ci_lists.py, not a check",
     "content/skills/ontology-engineering/SKILL.md": "skill doc loaded into prompt in ci/test_batch_design.py and checked by ci/test_skill_ontology.py, not a check",

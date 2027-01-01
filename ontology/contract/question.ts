@@ -10,7 +10,8 @@
  *        content/skills/interview/assets/fields.json   the table that scripts/interview and the page read
  *        ontology/README.md                            the section of the new version, when no hand wrote one
  *        ontology/contract/built.json                  the digests by which ci/test_interview_definition.py sees a lone change
- *   3. `./check quick`, then `ontology/try ontology/work.schema.json`; its table goes into the pull request.
+ *   3. `./check quick`, then `ontology/try ontology/work.schema.json`; its table goes into the pull request, with the line of
+ *      `palantir/docs/` that the field rests on (ci/check-ontology-pr.py asks for it).
  *   Nothing else names a field: `interview form`, `check`, `settle` and `thread` and the plain page go through the table.
  *   Take it out the same way: remove the row, build. Once a version is merged, its property stays (a removal is breaking).
  *
