@@ -87,7 +87,9 @@ Each rule is one behaviour. The words of the skill are in `content/skills/interv
   Said once, it stays; what the round file says itself cannot be said otherwise (`beside_known`).
 - R37 [draft]: A question says who proposes, the way until now and what speaks against the recommendation, and all three are shown to him and kept in `seen`.
   `interview check` and `interview page` write who proposes into each item that does not say it, from the record of the session that asks: its last model and its id; a key of `people` names a person instead. Said once, it stays.
-  `interview check` refuses a round without a session's record (`proposer_unknown`), a question that names neither an option as today's way nor `none` (`now_missing`, `now_malformed`), and one that says nothing against its recommendation (`against_missing`). Rounds from before stay readable.
+  `interview check` refuses a round without a session's record (`proposer_unknown`), a question that names neither an option as today's way nor `none` (`now_missing`, `now_malformed`), and one that leaves out what speaks against its recommendation (`against_missing`).
+  Rounds from before stay readable.
+  A maker who found nothing leaves `against` empty or writes nothing, none or 없음. The page, what is kept and `thread` then say in words that nobody found anything against it, never the bare word; no other wording is judged or changed.
 - R38 [draft]: What is expected of an answer is made from its parts.
   `interview expect <question>` keeps a `decision` that names the question, with `expected` and `due_at` made from what is counted, its value until now, the first and the last day, the least number of cases, and which result would show it right;
   a missing part, an end before the start and a least number below 1 are refused.
