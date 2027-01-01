@@ -22,6 +22,7 @@
     "crates/ap/src/**",
     "deploy/**",
     "docs/designs/lifecycle.md",
+    "docs/runbooks/recover-services.md",
     "engine/**",
     "evals/**",
     "github/**",
