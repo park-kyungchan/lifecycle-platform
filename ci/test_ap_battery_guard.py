@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -1772,6 +1773,176 @@ class BatteryGuardTests(unittest.TestCase):
         hold_mock.assert_not_called()
         win_mock.assert_not_called()
         self.assertTrue(st_file.exists())
+
+
+class ContactTests(unittest.TestCase):
+    """contact.json: when the PC was last asked, when it last answered, and its last absence."""
+
+    BOOT = "0c1f0000-0000-4000-8000-00000000000a"
+    OTHER = "0c1f0000-0000-4000-8000-00000000000b"
+    START = 1798718850  # 2026-12-31T12:07:30Z
+
+    def setUp(self):
+        self.mod = load_module()
+        self.tmp = Path(tempfile.mkdtemp(prefix="battery-guard-contact."))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.state_dir = self.tmp / "state"
+        env = mock.patch.dict(
+            os.environ,
+            {
+                "AP_BATTERY_STATE_DIR": str(self.state_dir),
+                "AP_BATTERY_LOG": str(self.state_dir / "battery.log"),
+                "AP_BATTERY_LOCK": str(self.state_dir / "guard.lock"),
+            },
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        self.out = io.StringIO()
+        out = redirect_stdout(self.out)
+        out.__enter__()
+        self.addCleanup(out.__exit__, None, None, None)
+
+    def watch(self, answers, start=None, step=60):
+        """Run the guard over `answers` (the PC's text, None for silence), one each `step` seconds; its file after."""
+        now = [self.START if start is None else start]
+        replies = list(answers)
+
+        def ssh(*_args, **_kwargs):
+            if not replies:
+                raise _ReturnedToMonitor
+            text = replies.pop(0)
+            return subprocess.CompletedProcess([], 255 if text is None else 0, text or "", "")
+
+        def sleep(_seconds):
+            now[0] += step
+
+        with mock.patch.object(self.mod.subprocess, "run", side_effect=ssh), \
+                mock.patch.object(self.mod.time, "time", side_effect=lambda: now[0]), \
+                mock.patch.object(self.mod.time, "sleep", side_effect=sleep):
+            with self.assertRaises(_ReturnedToMonitor):
+                self.mod.main([])
+        return self.contact()
+
+    def contact(self):
+        return json.loads((self.state_dir / "contact.json").read_text(encoding="utf-8"))
+
+    def answer(self, boot=BOOT, mains=1, percent=61):
+        return f"{mains}\n{percent}\n30\n50\n0\n" + (f"{boot}\n" if boot else "")
+
+    def test_an_absence_of_44_minutes_is_written_down_with_the_restart(self):
+        for boot, restarted in ((self.OTHER, True), (self.BOOT, False), (None, None)):
+            with self.subTest(restarted=restarted):
+                shutil.rmtree(self.state_dir, True)
+                self.mod = load_module()
+                contact = self.watch([self.answer()] + [None] * 43 + [self.answer(boot, 0, 58)])
+                self.assertEqual(
+                    contact,
+                    {
+                        "asked_at": "2026-12-31T12:51:30Z",
+                        "watching_since": "2026-12-31T12:07:30Z",
+                        "answered_at": "2026-12-31T12:51:30Z",
+                        "boot_id": boot,
+                        "battery": 58,
+                        "mains": False,
+                        "last_gap": {
+                            "from": "2026-12-31T12:07:30Z",
+                            "to": "2026-12-31T12:51:30Z",
+                            "restarted": restarted,
+                        },
+                    },
+                )
+                self.assertEqual(stat.S_IMODE((self.state_dir / "contact.json").stat().st_mode), 0o600)
+
+    def test_a_silence_changes_only_when_it_was_asked_and_a_short_one_is_no_gap(self):
+        contact = self.watch([self.answer(), None, None])
+        self.assertEqual(contact["asked_at"], "2026-12-31T12:09:30Z")
+        self.assertEqual(contact["answered_at"], "2026-12-31T12:07:30Z")
+        self.assertEqual((contact["boot_id"], contact["battery"], contact["mains"]), (self.BOOT, 61, True))
+        self.mod = load_module()
+        contact = self.watch([self.answer(self.OTHER)], start=self.START + 180)
+        self.assertIsNone(contact["last_gap"])
+
+    def test_the_file_is_gone_on_from_and_a_stopped_guard_is_no_absence(self):
+        self.watch([self.answer()] + [None] * 9 + [self.answer()])
+        gap = self.contact()["last_gap"]
+        self.assertEqual(gap["to"], "2026-12-31T12:17:30Z")
+        # Started again within the bound: the same watch goes on.
+        self.mod = load_module()
+        contact = self.watch([self.answer()], start=self.START + 660)
+        self.assertEqual((contact["watching_since"], contact["last_gap"]), ("2026-12-31T12:07:30Z", gap))
+        # Stopped for an hour: nobody asked, so the PC is not called away, and the watch begins anew.
+        self.mod = load_module()
+        contact = self.watch([self.answer()], start=self.START + 4260)
+        self.assertEqual((contact["watching_since"], contact["last_gap"]), ("2026-12-31T13:18:30Z", gap))
+        # A silence that began unwatched is counted from the first question.
+        self.mod = load_module()
+        contact = self.watch([None] * 10 + [self.answer()], start=self.START + 8000)
+        self.assertEqual(contact["last_gap"]["from"], contact["watching_since"])
+
+    def test_a_missing_or_broken_file_is_a_fresh_start(self):
+        for text in ("{", "[]", "[" * 16000, '{"asked_at": 5, "answered_at": [], "last_gap": "x"}'):
+            with self.subTest(text=text[:60]):
+                self.state_dir.mkdir(parents=True, exist_ok=True)
+                (self.state_dir / "contact.json").write_text(text, encoding="utf-8")
+                self.mod = load_module()
+                contact = self.watch([self.answer()])
+                self.assertEqual(contact["watching_since"], "2026-12-31T12:07:30Z")
+                self.assertIsNone(contact["last_gap"])
+
+    def test_a_file_too_deep_for_the_reader_is_replaced(self):
+        # Python 3.12, which runs the guard, answers such a file with RecursionError; 3.14 reads it or refuses it.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "contact.json").write_text("[" * 16000, encoding="utf-8")
+        with mock.patch.object(self.mod.json, "loads", side_effect=RecursionError):
+            self.assertEqual(self.mod.heard((1, 61, 30, 50, 0)), (1, 61, 30, 50, 0))
+        self.assertEqual(self.contact()["battery"], 61)
+        self.assertEqual(self.out.getvalue(), "")
+
+    def test_a_failure_to_write_is_said_once_and_changes_no_reading(self):
+        with mock.patch.object(self.mod, "write_whole", side_effect=OSError("disk")):
+            for reading in ((1, 61, 30, 50, 0), None, (0, 9, 1, 10, 1)):
+                self.assertEqual(self.mod.heard(reading), reading)
+        self.assertEqual(self.out.getvalue().count("contact not written: OSError"), 1)
+        with mock.patch.object(self.mod, "write_whole", side_effect=OSError("disk")), \
+                mock.patch.object(self.mod, "say", side_effect=OSError("disk")):
+            self.mod._contact_failed = False
+            self.assertEqual(self.mod.heard((1, 61, 30, 50, 0)), (1, 61, 30, 50, 0))
+
+    def test_the_sixth_line_is_a_boot_id_or_nothing(self):
+        def read(text):
+            done = subprocess.CompletedProcess([], 0, text, "")
+            with mock.patch.object(self.mod.subprocess, "run", return_value=done):
+                return self.mod.read_battery(), self.mod._boot_id
+
+        five = (1, 61, 30, 50, 0)
+        self.assertEqual(read(self.answer()), (five, self.BOOT))
+        self.assertEqual(read(self.answer(None)), (five, None))
+        # As before, an answer with more than the five numbers is none.
+        self.assertEqual(read(self.answer("7")), (None, None))
+        # The command succeeds without a boot id and fails without a number.
+        command = self.mod.READ_CMD
+        for battery, boot, lines in ((True, True, 6), (True, False, 5), (False, True, None)):
+            with self.subTest(battery=battery, boot=boot):
+                files = self.tmp / f"{battery}-{boot}"
+                files.mkdir()
+                text = command
+                for name in re.findall(r"/(?:sys|proc)/\S+", command):
+                    there = boot if name.startswith("/proc/") else battery
+                    copy = files / name.replace("/", "_")
+                    if there:
+                        copy.write_text(f"{self.BOOT}\n" if name.startswith("/proc/") else "1\n", encoding="utf-8")
+                    text = text.replace(name, str(copy))
+                done = subprocess.run(["sh", "-c", text], capture_output=True, text=True, timeout=20)
+                self.assertEqual(done.returncode == 0, lines is not None)
+                if lines is not None:
+                    self.assertEqual(len(done.stdout.split()), lines)
+
+    def test_the_verb_check_writes_no_file(self):
+        done = subprocess.CompletedProcess([], 0, self.answer(), "")
+        with mock.patch.object(self.mod.subprocess, "run", return_value=done), \
+                mock.patch.object(self.mod, "hold", return_value=(0, "ok")):
+            self.assertEqual(self.mod.main(["check"]), 0)
+        self.assertFalse(self.state_dir.exists())
 
 
 if __name__ == "__main__":

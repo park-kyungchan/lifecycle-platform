@@ -6,7 +6,11 @@
 //! read an object by its type (`get_of`, `head_of`, `search_of`).
 use crate::host::{Failure, LIMIT, System, error, fail, id, ont_within, unread};
 use serde_json::{Map, Value, json};
-use std::{ffi::OsString, io::Read, time::Duration};
+use std::{
+    ffi::OsString,
+    io::Read,
+    time::{Duration, Instant},
+};
 
 // The module generated from `ontology/work.schema.json` by `crates/ap/build.rs` is written for edition 2024 and
 // names outside items only under `::std` and `::serde_json`: the crate takes `edition.workspace = true` (the root
@@ -972,6 +976,38 @@ pub(crate) fn one_page(
         r["basis"]["qualified"] == true,
         !r["continuation"].is_null(),
     ))
+}
+/// Every head of `kind` the filters `all` match, with the properties `select`, each page asked once and all of them
+/// before `end`: for a reading whose whole time is bounded. None when a page fails, is late or is not qualified.
+pub(crate) fn pages_until(
+    s: &mut impl System,
+    store: Option<&str>,
+    kind: &str,
+    all: Vec<Value>,
+    select: &[&str],
+    end: Instant,
+) -> Option<Vec<Found>> {
+    let mut q =
+        json!({"object_type": kind, "where": {"all": all}, "select": select, "limit": BULK_PAGE});
+    let mut found = vec![];
+    loop {
+        let left = end.saturating_duration_since(s.now()).as_millis();
+        let ms = u64::try_from(left).ok().filter(|ms| *ms > 0)?;
+        let v = call_in(s, store, &["search"], &q, (0, ms)).ok()?;
+        let r = &v["result"];
+        if r["basis"]["qualified"] != true {
+            return None;
+        }
+        for o in r["objects"].as_array()? {
+            let key = o["id"]["native_key"].as_str()?.to_owned();
+            found.push((key, values(o["head"]["fields"].as_object()?)));
+        }
+        match &r["continuation"] {
+            Value::Null => return Some(found),
+            c if c == &q["continuation"] => return None,
+            c => q["continuation"] = c.clone(),
+        }
+    }
 }
 /// Every head of `kind` the filter `filter` matches, page by page (`page` objects a page, each page one call bound
 /// to `ms` and a `store_busy` answer one more), read whether or not the page is qualified (a head past its

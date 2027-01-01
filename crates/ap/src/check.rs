@@ -1360,6 +1360,13 @@ impl Probe {
     fn load_value(&self) -> f64 {
         self.load.parse().unwrap_or(f64::MAX)
     }
+    /// Puts Windows' reading beside the probe's own, as `placement` judges them together.
+    pub(crate) fn note_windows(&mut self, read: WindowsMemoryRead) {
+        (self.windows_mb, self.windows_unknown) = match read {
+            WindowsMemoryRead::Fresh(w) => (Some(w.free_mb), None),
+            WindowsMemoryRead::Unknown(why) => (None, Some(why)),
+        };
+    }
 }
 /// A fresh reading from `windows.json` (`scripts/ap-pc-memory`, R4).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1762,6 +1769,11 @@ fn ping_sys(
     )
     .is_some_and(|(ok, _, _)| ok)
 }
+/// The words that `tailscale ssh` runs on a checks host for the probe of R4, for the repository of the key `key`.
+pub(crate) fn probe_words(pc: &Pc, key: &str) -> String {
+    let repo = format!("{}/repos/{key}", pc.work);
+    format!("bash -c {} ap-check-probe {}", quote(PROBE), quote(&repo))
+}
 fn probe_sys(
     s: &mut impl System,
     env: &[(String, String)],
@@ -1770,8 +1782,7 @@ fn probe_sys(
     ms: u64,
     scratch: &Path,
 ) -> Option<Answer> {
-    let repo = format!("{}/repos/{key}", pc.work);
-    let probe = format!("bash -c {} ap-check-probe {}", quote(PROBE), quote(&repo));
+    let probe = probe_words(pc, key);
     let cwd = scratch.to_str().unwrap_or("/");
     let (ok, out, _) = crate::deliver::tailscale_ssh(
         s,
@@ -2003,16 +2014,7 @@ fn place_pc(
         return unreachable;
     };
     if hosts.pc.windows.is_some() {
-        match read_windows_memory_status(&env, s.wall()) {
-            WindowsMemoryRead::Fresh(w) => {
-                answer.probe.windows_mb = Some(w.free_mb);
-                answer.probe.windows_unknown = None;
-            }
-            WindowsMemoryRead::Unknown(why) => {
-                answer.probe.windows_mb = None;
-                answer.probe.windows_unknown = Some(why);
-            }
-        }
+        (answer.probe).note_windows(read_windows_memory_status(&env, s.wall()));
     }
     // The engine before the load and the memory (R19).
     if engine_differs(p.pin, answer.engine.as_deref()) {
@@ -2028,16 +2030,7 @@ fn place_pc(
             Ok(renewed) => {
                 answer = renewed;
                 if hosts.pc.windows.is_some() {
-                    match read_windows_memory_status(&env, s.wall()) {
-                        WindowsMemoryRead::Fresh(w) => {
-                            answer.probe.windows_mb = Some(w.free_mb);
-                            answer.probe.windows_unknown = None;
-                        }
-                        WindowsMemoryRead::Unknown(why) => {
-                            answer.probe.windows_mb = None;
-                            answer.probe.windows_unknown = Some(why);
-                        }
-                    }
+                    (answer.probe).note_windows(read_windows_memory_status(&env, s.wall()));
                 }
             }
             Err(Unsynced::Busy) => return (differs, true),
