@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Nightly encrypted copy of data that exists once, to gdrive-lifecycle:vps-private-copy-enc.
 
-Reads sets from host/private-copy.json (copy, left_out), adds one for each program with copy "private"
-(host/programs.json) and "open-refused" for what the open copy refuses by name inside open homes, leaves out every directory named real but those that `real` names with the owner's word, verifies each upload by fetching,
+Reads sets from host/private-copy.json (copy, left_out) and adds one for each program with copy "private"
+(host/programs.json), leaves out every directory named real but those that `real` names with the owner's word, verifies each upload by fetching,
 decrypting and comparing every file hash inside a mode-0700 /dev/shm directory, deletes nothing on
 the remote (every archive of every set stays there for good, by the owner's word), holds an exclusive lock file
 (exiting 4 when another run holds it), and exits 1 after copying if a directory directly below
@@ -23,7 +23,6 @@ DEFAULT_LOCK = "/run/lock/ap-private-copy.lock"
 DEFAULT_SECRET, DEFAULT_PROJECT = "vps-store-backup-key-2026-12", "project-7a7ef156-6ea9-43dd-a46"
 DEFAULT_WORK_ROOT, DEFAULT_ARCHIVE_ROOT, DEFAULT_TOOLS_ROOT = "/root/workspace/work", "/root/workspace/archive", "/root/workspace/tools"
 MAX_SET_BYTES = 500 * 1024 * 1024
-OPEN_REFUSED_SET = "open-refused"
 GAP_LIVE_SECONDS = 14 * 86400
 GAP_SKIP_DIRS = frozenset({".git", "node_modules", "target", ".venv", "wt"})
 FORBIDDEN = ("/etc/line-gateway/env", "/var/lib/phoneagent")
@@ -266,9 +265,8 @@ def _fetch_key(secret: str, project: str) -> bytes:
     return res.stdout
 
 
-def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespace, skip: frozenset[str] = frozenset(), real: frozenset[str] = frozenset(),
-             *, list_fn=None, size_fn=None, copied_out: set[str] | None = None) -> str:
-    if list_fn is None and any(os.path.islink(r) or not os.path.isdir(r) for r in trees): raise CopyError(f"{name}: missing_source (tree)")
+def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespace, skip: frozenset[str] = frozenset(), real: frozenset[str] = frozenset()) -> str:
+    if any(os.path.islink(r) or not os.path.isdir(r) for r in trees): raise CopyError(f"{name}: missing_source (tree)")
     files = [p for p in dbs if not PG_RE.fullmatch(p)]
     if any(os.path.islink(p) or not os.path.isfile(p) for p in files): raise CopyError(f"{name}: missing_source (database)")
     if not os.path.isfile(opts.recipient) or os.path.getsize(opts.recipient) == 0: raise CopyError(f"{name}: recipient_missing")
@@ -277,20 +275,12 @@ def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespa
     for p in files:
         try: total_bytes += os.path.getsize(p)
         except OSError: raise CopyError(f"{name}: missing_source (database)")
-    if size_fn is not None:
-        part_bytes, part_bad, largest_note = size_fn()
+    for r in trees:
+        part_bytes, part_bad = _tree_bytes(r, skip, real)
         if part_bad: raise CopyError(f"{name}: nothing sent: tar ended -1, the sources unreadable")
         total_bytes += part_bytes
-        if total_bytes > MAX_SET_BYTES:
-            detail = f"{total_bytes}; largest: {largest_note}" if largest_note else str(total_bytes)
-            raise CopyError(f"{name}: set_too_large ({detail})")
-    else:
-        for r in trees:
-            part_bytes, part_bad = _tree_bytes(r, skip, real)
-            if part_bad: raise CopyError(f"{name}: nothing sent: tar ended -1, the sources unreadable")
-            total_bytes += part_bytes
-        if total_bytes > MAX_SET_BYTES:
-            raise CopyError(f"{name}: set_too_large ({total_bytes})")
+    if total_bytes > MAX_SET_BYTES:
+        raise CopyError(f"{name}: set_too_large ({total_bytes})")
 
     os.umask(0o077)
     tmp = tempfile.mkdtemp(prefix="pcopy.", dir="/dev/shm"); os.chmod(tmp, 0o700)
@@ -307,22 +297,16 @@ def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespa
         tar_path, names_path = os.path.join(tmp, "a.tar"), os.path.join(tmp, "names")
         before, after, left, rc, bad = {}, {}, 0, -1, False
         for attempt in range(4):
-            if list_fn is not None:
-                before, left, bad_a = list_fn()
-            else:
-                before, left, bad_a = {}, 0, False
-                for r in trees:
-                    part, pl, pb = _listing(r, "/", skip, real); before.update(part); left += pl; bad_a = bad_a or pb
+            before, left, bad_a = {}, 0, False
+            for r in trees:
+                part, pl, pb = _listing(r, "/", skip, real); before.update(part); left += pl; bad_a = bad_a or pb
             with open(names_path, "wb") as fh:
                 fh.write(b"\0".join(os.fsencode(x) for x in sorted(before)))
             cmd = ["tar", "--no-recursion", "-cf", tar_path] + (["-C", tmp] + sorted(want) if want else []) + ["-C", "/", "--null", "-T", names_path]
             rc = _run_quiet(cmd) if not bad_a else -1
-            if list_fn is not None:
-                after, _, bad_b = list_fn()
-            else:
-                after, bad_b = {}, False
-                for r in trees:
-                    part, _, pb = _listing(r, "/", skip, real); after.update(part); bad_b = bad_b or pb
+            after, bad_b = {}, False
+            for r in trees:
+                part, _, pb = _listing(r, "/", skip, real); after.update(part); bad_b = bad_b or pb
             bad = bad_a or bad_b
             if not bad and rc == 0 and before == after: break
             if os.path.exists(tar_path): os.unlink(tar_path)
@@ -375,8 +359,6 @@ def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespa
         except OSError: raise CopyError(f"{name}: remote_list_failed")
         if ls.returncode != 0: raise CopyError(f"{name}: remote_list_failed")
         if out_name not in ls.stdout.decode("utf-8", "replace").splitlines(): raise CopyError(f"{name}: uploaded_object_missing_in_listing")
-        if copied_out is not None:
-            copied_out.update("/" + rel for rel in before)
         return f"{name}: sent {out_name}, {enc_size} bytes, sha256 {enc_sha[:16]}; fetched, decrypted, {len(got)} of {len(want)} files equal; {left} credential-like files left out"
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -394,7 +376,7 @@ def copy_set(name: str, trees: list[str], dbs: list[str], opts: argparse.Namespa
         signal.signal(signal.SIGTERM, prev_term); signal.signal(signal.SIGINT, prev_int)
 
 
-def _dir_is_live(path: str, cutoff: float, copied: frozenset[str] = frozenset(), skip_real: bool = False) -> bool:
+def _dir_is_live(path: str, cutoff: float) -> bool:
     unreadable = False
     def on_err(_exc: OSError) -> None:
         nonlocal unreadable
@@ -402,92 +384,20 @@ def _dir_is_live(path: str, cutoff: float, copied: frozenset[str] = frozenset(),
     for d, ds, fs in os.walk(path, followlinks=False, onerror=on_err):
         if unreadable:
             return True
-        ds[:] = [x for x in ds if x not in GAP_SKIP_DIRS and (not skip_real or (x.lower() not in ("real", "__pycache__") and not os.path.islink(os.path.join(d, x))))]
+        ds[:] = [x for x in ds if x not in GAP_SKIP_DIRS]
         for n in fs:
-            p = os.path.join(d, n)
             try:
-                st = os.lstat(p)
+                st = os.lstat(os.path.join(d, n))
             except OSError:
                 return True
-            if stat.S_ISREG(st.st_mode) and st.st_mtime >= cutoff and p not in copied:
+            if stat.S_ISREG(st.st_mode) and st.st_mtime >= cutoff:
                 return True
     return unreadable
 
 
-def _walk_refused_dir(root: str, on_err):
-    """Walk a refused directory inside an open home, skipping real/, .git, build directories, wt/ and links."""
-    for d, ds, fs in os.walk(root, followlinks=False, onerror=on_err):
-        ds[:] = [x for x in sorted(ds) if x not in GAP_SKIP_DIRS and x.lower() not in ("real", "__pycache__") and not os.path.islink(os.path.join(d, x))]
-        yield d, sorted(fs)
-
-
-def _open_refused_scan(programs: tuple, closed: frozenset[str], live_copy) -> tuple[list[tuple[int, str, object]], int, bool]:
-    """Files the open copy refuses by name inside homes of programs with copy "open", with no age cutoff.
-
-    Returns (items, cred_count, bad) where items holds (size, path, program_row) for each regular non-credential file.
-    Skips real/, .git, build directories, wt/ and symlinks; does not follow links."""
-    items: list[tuple[int, str, object]] = []
-    seen: set[str] = set()
-    creds, bad = 0, False
-
-    def on_err(_exc: OSError) -> None:
-        nonlocal bad
-        bad = True
-
-    def inspect_file(d: str, n: str, row: object) -> None:
-        nonlocal creds, bad
-        p = os.path.join(d, n)
-        if p in seen: return
-        seen.add(p)
-        try: st = os.lstat(p)
-        except OSError: bad = True; return
-        if not stat.S_ISREG(st.st_mode): return
-        try: is_c = _is_cred(p, n, d, True)
-        except OSError: bad = True; return
-        if is_c: creds += 1
-        else: items.append((st.st_size, p, row))
-
-    for row in programs:
-        if row.copy != "open": continue
-        for h in row.homes:
-            home = os.path.normpath(h)
-            if home in closed or os.path.islink(home) or not os.path.isdir(home): continue
-            for d, ds, fs in os.walk(home, followlinks=False, onerror=on_err):
-                stay = []
-                for n in sorted(ds):
-                    p = os.path.join(d, n)
-                    if n in GAP_SKIP_DIRS or n.lower() in ("real", "__pycache__") or os.path.islink(p): continue
-                    if not live_copy.excluded(n, True): stay.append(n)
-                    else:
-                        for rd, rfs in _walk_refused_dir(p, on_err):
-                            for rn in rfs: inspect_file(rd, rn, row)
-                ds[:] = stay
-                for n in sorted(fs):
-                    if not live_copy.excluded(n, False): continue
-                    inspect_file(d, n, row)
-    return items, creds, bad
-
-
-def _format_largest(items: list[tuple[int, str, object]]) -> str:
-    top = sorted(items, key=lambda x: (-x[0], x[1]))[:3]
-    shown = [p for _, p, row in top if row.data == "none"]
-    hidden = [row.name for _, _, row in top if row.data != "none"]
-    parts = shown + [f"{hidden.count(n)} in {n}" for n in sorted(set(hidden))]
-    return ", ".join(parts)
-
-
-def _open_refused_listing(programs: tuple, closed: frozenset[str], live_copy) -> tuple[dict[str, str], int, bool]:
-    items, creds, bad = _open_refused_scan(programs, closed, live_copy)
-    out: dict[str, str] = {}
-    for _, p, _ in items:
-        try: out[os.path.relpath(p, "/")] = _sha(p)
-        except OSError: bad = True
-    return out, creds, bad
-
-
-def _refused_inside(home: str, live_copy, cutoff: float, copied: frozenset[str] = frozenset()) -> list[str]:
-    """What changed since `cutoff` in a home the open copy takes and what that copy refuses there by name, excluding files
-    copied in open-refused in this run. Not looked at: real/ (find_gaps names it), a build's or Git's own directories, and links."""
+def _refused_inside(home: str, live_copy, cutoff: float) -> list[str]:
+    """What changed since `cutoff` in a home the open copy takes and what that copy refuses there by name. Not looked at:
+    real/ (find_gaps names it), a build's or Git's own directories, and links."""
     out: list[str] = []
     for d, ds, fs in os.walk(home, followlinks=False, onerror=lambda exc: out.append(exc.filename or home)):
         stay = []
@@ -495,14 +405,14 @@ def _refused_inside(home: str, live_copy, cutoff: float, copied: frozenset[str] 
             p = os.path.join(d, n)
             if n in GAP_SKIP_DIRS or n.lower() in ("real", "__pycache__") or os.path.islink(p): continue
             if not live_copy.excluded(n, True): stay.append(n)
-            elif _dir_is_live(p, cutoff, copied, skip_real=True): out.append(p)
+            elif _dir_is_live(p, cutoff): out.append(p)
         ds[:] = stay
         for n in sorted(fs):
             p = os.path.join(d, n)
             if not live_copy.excluded(n, False): continue
             try: st = os.lstat(p)
             except OSError: out.append(p); continue
-            if stat.S_ISREG(st.st_mode) and st.st_mtime >= cutoff and p not in copied: out.append(p)
+            if stat.S_ISREG(st.st_mode) and st.st_mtime >= cutoff: out.append(p)
     return out
 
 
@@ -537,8 +447,7 @@ def _acquire_lock(path: str) -> int | None:
 
 
 def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[str], list[str]]], left_out: dict[str, str],
-              archive_root: str | None = None, programs: tuple = (), quiet: list[str] | None = None, real: frozenset[str] = frozenset(),
-              copied_open: frozenset[str] = frozenset()) -> list[str]:
+              archive_root: str | None = None, programs: tuple = (), quiet: list[str] | None = None, real: frozenset[str] = frozenset()) -> list[str]:
     """Entries of work, archive and tools that no copy takes and nobody named; a name left out in work is so once finished.
 
     What left_out says "waits for" a word stays a gap while it is worked on, and so does what the open copy refuses by name
@@ -593,7 +502,7 @@ def find_gaps(work_root: str, tools_root: str, copy_sets: dict[str, tuple[list[s
             if why is None and own and not loose and live_copy.takes(full, work, programs, closed):
                 row = live_copy.table.home_of(programs, full)
                 if row is None or live_copy.allowed_work_root(entry.name): continue
-                if refused := _refused_inside(full, live_copy, cutoff, copied_open):
+                if refused := _refused_inside(full, live_copy, cutoff):
                     paths = ": " + "; ".join(os.path.relpath(p, full) for p in refused) if row.data == "none" else ""
                     gaps.append(f"{full} ({len(refused)} refused by name inside{paths})")
                 continue
@@ -618,49 +527,30 @@ def main(argv: list[str] | None = None) -> int:
         print("private-copy: invalid_args", file=sys.stderr); return 2
     try:
         copy_sets, left_out, real = load_config(opts.config)
-        live_copy = _load_live_copy()
-        table = live_copy.table
+        table = _load_live_copy().table
         try:
             programs = table.load(opts.programs)
             table.private_paths(opts.config, (opts.work_root, opts.archive_root), programs)
         except table.ProgramsError as exc: raise CopyError(str(exc))
         add_program_sets(copy_sets, left_out, programs, os.path.normpath(opts.archive_root))
-        if OPEN_REFUSED_SET in copy_sets: raise CopyError("program_set_named_twice")
         if opts.recipient is None:
             opts.recipient = _load_recipient(os.environ.get("AP_BACKUP_CONFIG", DEFAULT_BACKUP_CONFIG))
     except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); return 2
     # What holds a directory named real runs last: it is large, and a night cut short shall not cost the other sets
-    regular = sorted(copy_sets, key=lambda n: any(_at_or_below(t, real) for t in copy_sets[n][0]))
-    if opts.sets:
-        chosen = opts.sets
-        if unknown := [s for s in chosen if s not in copy_sets and s != OPEN_REFUSED_SET]:
-            print(f"private-copy: unknown_set ({','.join(unknown)})", file=sys.stderr); return 2
-    else:
-        non_real = [n for n in regular if not any(_at_or_below(t, real) for t in copy_sets[n][0])]
-        real_sets = [n for n in regular if any(_at_or_below(t, real) for t in copy_sets[n][0])]
-        chosen = [*non_real, OPEN_REFUSED_SET, *real_sets]
+    chosen = opts.sets or sorted(copy_sets, key=lambda n: any(_at_or_below(t, real) for t in copy_sets[n][0]))
+    if unknown := [s for s in chosen if s not in copy_sets]:
+        print(f"private-copy: unknown_set ({','.join(unknown)})", file=sys.stderr); return 2
     try: lock_fd = _acquire_lock(opts.lock_file)
     except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); return 3
     if lock_fd is None:
         print("private-copy: busy", file=sys.stderr); return 4
     try:
         failed, skip = False, frozenset([*left_out, *(t for trees, _ in copy_sets.values() for t in trees)])
-        copied_open: set[str] = set()
         for name in chosen:
-            if name == OPEN_REFUSED_SET:
-                items, _, scan_bad = _open_refused_scan(programs, skip, live_copy)
-                if not items: continue
-                try:
-                    print(copy_set(name, [], [], opts, skip, real,
-                                   list_fn=lambda: _open_refused_listing(programs, skip, live_copy),
-                                   size_fn=lambda: (sum(sz for sz, _, _ in items), scan_bad, _format_largest(items)),
-                                   copied_out=copied_open))
-                except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); failed = True
-                continue
             try: print(copy_set(name, *copy_sets[name], opts, skip, real))
             except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); failed = True
         quiet: list[str] = []
-        try: gaps = find_gaps(opts.work_root, opts.tools_root, copy_sets, left_out, opts.archive_root, programs, quiet, real, frozenset(copied_open))
+        try: gaps = find_gaps(opts.work_root, opts.tools_root, copy_sets, left_out, opts.archive_root, programs, quiet, real)
         except CopyError as exc: print(f"private-copy: {exc}", file=sys.stderr); return 3 if failed else 1
         if quiet: print(f"private-copy: in no copy, {len(quiet)} named: {', '.join(quiet)}")
         if gaps:
