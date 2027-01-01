@@ -450,7 +450,7 @@ else:
             self.assertEqual(rc_in, 0)
             self.assertEqual(json.loads(buf_in.getvalue())["caps"]["cap-vertex"], 69000)
 
-    def test_billed_fixed_daily_in_state_projection_and_finding(self) -> None:
+    def test_billed_fixed_daily_includes_nat_in_state_projection_and_finding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env, state_dir, call_log, _ = self._make_env(
                 Path(tmp),
@@ -466,25 +466,21 @@ else:
             findings = [c for c in self._read_calls(call_log) if c["tool"] == "ont" and c.get("body", {}).get("action_type") == "open_finding"]
             self.assertEqual(len(findings), 1)
             summary = findings[0]["body"]["parameters"]["summary"]
-            self.assertIn("Cloud VM disks begin costing", summary)
+            self.assertIn("disks and Cloud NAT", summary)
             self.assertIn("~950 KRW/day", summary)
 
-    def test_nat_is_booked_by_the_hour_the_vm_runs(self) -> None:
-        # The config keeps its rate for a whole day: 240 a day are 10 for each hour that the VM runs, and none for the others.
-        for mode in ("ok", "403"):
-            for status, vm_krw in (("TERMINATED", 0), ("RUNNING", 48 * (300 + 10))):
-                with self.subTest(export=mode, status=status), tempfile.TemporaryDirectory() as tmp:
-                    now = time.time()
-                    lg = {
-                        "at_ts": now - 2 * 86400, "through": now - 2 * 86400, "left_billed": 300000.0, "size": 400000.0, "net": 0.0,
-                        "earliest_expires_ts": now + 60 * 86400, "earliest_expires_iso": _iso(now + 60 * 86400), "fixed_daily_krw": 700.0,
-                    }
-                    env, _, _, _ = self._make_env(Path(tmp), bq_mode=mode, nat_krw_per_day=240.0, last_good=lg, through_offset_s=-2 * 86400)
-                    (Path(tmp) / "vm_state.txt").write_text(status, encoding="utf-8")
-                    r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY), "--dry"], env=env, capture_output=True, text=True, timeout=20)
-                    out = json.loads(r.stdout.splitlines()[0])
-                    self.assertEqual(out["fixed_daily_krw"], 700, out)
-                    self.assertAlmostEqual(out["not_billed_yet"], 2 * 700 + vm_krw, delta=5)
+    def test_config_nat_rate_floors_fixed_daily_when_bill_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env, _, _, _ = self._make_env(
+                Path(tmp),
+                trial_used=200000.0,
+                fixed_daily_krw=0.0,
+                nat_krw_per_day=200.0,  # 700 + 200 = 900
+            )
+            r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY)], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            out = json.loads(r.stdout.splitlines()[0])
+            self.assertEqual(out["fixed_daily_krw"], 900)
 
     def test_ledger_open_micros_cases(self) -> None:
         led = _load_ledger()
@@ -1070,9 +1066,10 @@ else:
                 got = self._spans(Path(tmp), ops, last_start=start, last_stop=stop, cached=cached, now=now)
                 self.assertEqual(got, [[start, stop]])
         # No stop time at or after the start: off, and every hour until now counts.
-        for name, last_stop in (("none", None), ("of_an_older_run", start - 3600)):
+        # Nor is a stop from before a restart taken, which would lose the hours after it.
+        for name, last_start, last_stop in (("none", None, None), ("of_an_older_run", None, start - 3600), ("before_a_restart", stop + 3600, stop)):
             with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
-                self.assertEqual(self._spans(Path(tmp), ops, last_stop=last_stop, now=now), [[start, now]])
+                self.assertEqual(self._spans(Path(tmp), ops, last_start=last_start, last_stop=last_stop, now=now), [[start, now]])
         # Only TERMINATED ends a run: any other state, a state nobody knows and an unreadable one go on counting.
         for status in ("RUNNING", "STOPPING", "PENDING_STOP", "SUSPENDING", "SUSPENDED", "PROVISIONING", "STAGING", "REPAIRING", "NEW_STATE", "", None):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:

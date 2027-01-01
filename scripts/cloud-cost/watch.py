@@ -109,7 +109,7 @@ def open_disk_finding(disk_day, disk_krw_per_day, used_pct, expires_iso):
             "kind": "incident",
             "detector": "ap-cloud-cost",
             "severity": "urgent",
-            "summary": f"Cloud VM disks begin costing ~{round(disk_krw_per_day)} KRW/day on {disk_day} UTC (used {used_pct:.1f}%, credit expires {expires_iso}).",
+            "summary": f"Cloud VM disks and Cloud NAT begin costing ~{round(disk_krw_per_day)} KRW/day on {disk_day} UTC (used {used_pct:.1f}%, credit expires {expires_iso}).",
             "subject": {"object_type": "host", "namespace": NS, "native_key": "cloud"},
         },
     }
@@ -132,10 +132,9 @@ def open_disk_finding(disk_day, disk_krw_per_day, used_pct, expires_iso):
         return False
 
 
-def vm_hour_krw(vm):
-    """One hour of the running VM. Google bills Cloud NAT (address and gateway) only while a VM behind it runs, so the config's
-    rate for a whole day is booked by the hour."""
-    return float(vm["krw_per_hour"]) + float(vm.get("nat_krw_per_day", 0)) / 24.0
+def cfg_fixed_daily(cfg):
+    vm = cfg["vm"]
+    return float(vm["disk_krw_per_day"]) + float(vm.get("nat_krw_per_day", 0))
 
 
 def compute_live(cfg, state_dir, now, prev=None):
@@ -145,7 +144,7 @@ def compute_live(cfg, state_dir, now, prev=None):
         "SUM(cost)+SUM((SELECT IFNULL(SUM(c.amount),0) FROM UNNEST(credits) c)) net, "
         "UNIX_SECONDS(MAX(usage_end_time)) through, "
         "SUM(CASE WHEN usage_start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 3 DAY) "
-        "AND sku.description LIKE '%PD Capacity%' "
+        "AND (sku.description LIKE '%PD Capacity%' OR sku.description LIKE '%Cloud NAT IP%' OR sku.description LIKE '%Cloud Nat Gateway Uptime%') "
         "THEN cost ELSE 0 END) / GREATEST(1.0, TIMESTAMP_DIFF(MAX(usage_end_time), TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 3 DAY), SECOND) / 86400.0) AS fixed_daily_krw "
         "FROM {t}"
     )
@@ -191,9 +190,9 @@ def compute_live(cfg, state_dir, now, prev=None):
             live_credits.append(k)
         left += have
     vm = cfg["vm"]
-    vm_krw = vm_seconds(vm, state_dir, through, now) / 3600.0 * vm_hour_krw(vm)
+    vm_krw = vm_seconds(vm, state_dir, through, now) / 3600.0 * float(vm["krw_per_hour"])
     billed_fixed = float(row.get("fixed_daily_krw") or 0.0)
-    fixed_daily = max(float(vm["disk_krw_per_day"]), billed_fixed)
+    fixed_daily = max(cfg_fixed_daily(cfg), billed_fixed)
     fixed_krw = max(0.0, now - through) / 86400.0 * fixed_daily
     vertex_krw, unread, unpriced = read_vertex_unbilled(cfg, through, now)
     left_now = left - vm_krw - fixed_krw - vertex_krw
@@ -269,8 +268,8 @@ def compute_projected(cfg, state, state_dir, now, err):
         earliest_exp = eff_exp
         earliest_iso = dt.datetime.fromtimestamp(eff_exp, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     elapsed = max(0.0, now - through)
-    vm_krw = vm_seconds(vm, state_dir, through, now) / 3600.0 * vm_hour_krw(vm)
-    fixed_daily = max(float(vm["disk_krw_per_day"]), float(lg.get("fixed_daily_krw") or 0.0))
+    vm_krw = vm_seconds(vm, state_dir, through, now) / 3600.0 * float(vm["krw_per_hour"])
+    fixed_daily = max(cfg_fixed_daily(cfg), float(lg.get("fixed_daily_krw") or 0.0))
     fixed_krw = elapsed / 86400.0 * fixed_daily
     vertex_krw, unread, unpriced = read_vertex_unbilled(cfg, through, now)
     left_now = left_billed - vm_krw - fixed_krw - vertex_krw

@@ -55,7 +55,7 @@ def effective_spans(vm, sp, now=None):
     Only TERMINATED ends a run. Any other status, or none that can be read, goes on counting: an open run stays open, and without one
     a run is open from max(lastStartTimestamp, last known end).
     TERMINATED ends an open run at lastStopTimestamp, Google's own time of the stop. The end of an operation of unknown type is not
-    taken: it may be no stop, and the hours after it would be lost. Without a stop at or after the start, all until now counts.
+    taken: it may be no stop, and the hours after it would be lost. Without a stop at or after the last start, all until now counts.
     TERMINATED also adds the last run when it began after all runs known here: its start was of an unknown type."""
     if sp is None:
         return None
@@ -66,7 +66,9 @@ def effective_spans(vm, sp, now=None):
         if status != "TERMINATED":
             return sp
         query.say("cloud hours: the VM is TERMINATED but no known stop ends its run: an operation type is missing in spans()", file=sys.stderr)
-        return [[s, e if e is not None else last_stop if last_stop is not None and last_stop >= s else cur] for s, e in sp]
+        begin = max(s for s, e in sp if e is None)
+        end = last_stop if last_stop is not None and last_stop >= max(begin, last_start or begin) else cur
+        return [[s, end if e is None else e] for s, e in sp]
     if status == "TERMINATED":
         if last_start is not None and last_stop is not None and max(closed_ends, default=0.0) < last_start < last_stop:
             return list(sp) + [[last_start, last_stop]]
