@@ -11130,6 +11130,8 @@ const PC_TAILSCALE: &str = r#"#!/bin/bash
 set -o pipefail
 st=@T@/ts
 n=$(( $(cat "$st/count" 2>/dev/null || echo 0) + 1 )); echo $n > "$st/count"
+# The options of `ssh` stand between the login and its text; the calls are kept without them.
+if [ "$1" = ssh ]; then a=("$1" "$2"); shift 2; while [ "${1-}" = -o ]; do printf '%s\n' "$2" >> "$st/options.$n"; shift 2; done; set -- "${a[@]}" "$@"; fi
 printf '%s\n' "$*" > "$st/args.$n"
 tr '\0' '\n' < /proc/$$/environ | sort > "$st/env.$n"
 case $1 in
@@ -23064,6 +23066,24 @@ fn r93_pc_ssh_255_is_connection_lost_and_unsafe_patch_keeps_patch_level() {
         "{v}"
     );
     assert_eq!(v["attempts"][0]["cause"], v["cause"]);
+    // R59: the author's launch asks whether the other side lives; its other calls do not.
+    let at = f.launches[0]
+        .iter()
+        .position(|a| a == "stage@pc-1")
+        .unwrap();
+    let asks = [
+        "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "ServerAliveCountMax=6",
+    ];
+    assert_eq!(&f.launches[0][at + 1..at + 5], asks);
+    assert_eq!(f.launches[0].len(), at + 6);
+    let n = f.ts_launches()[0].0;
+    assert!(f.ts_calls().len() > 1);
+    for (i, _) in f.ts_calls() {
+        assert_eq!(f.t.join(format!("ts/options.{i}")).exists(), i == n, "{i}");
+    }
 
     // ssh ends 255 AND fetched patch is unsafe => patch-level cause pc_patch_unsafe wins.
     let mut f = Fake::new();
