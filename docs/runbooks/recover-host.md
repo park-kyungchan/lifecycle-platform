@@ -41,20 +41,17 @@ W=$(umask 077 && mktemp -d /dev/shm/r.XXXXXX)
   printf '{"backend":"postgresql","socket_dir":"/run/ap-pg/socket","port":5432,"database":"corpus","user":"ont_engine","domains":[{"name":"work","pg_schema":"work"}]}\n' > "$S/v2/backend.json"; chmod 600 "$S/v2/backend.json"
 )
 ```
-Reset after a partial failure in steps 6-8 (known-new machine only): `test ! -e /usr/local/bin/ont && python3 -I -B scripts/ap-pg undo --remove-data --confirm && rm -f /var/lib/ontology-platform/ont/v2/backend.json`.
-When step 7 says `DIFFERS`, or the dump holds no `corpus.counts.json`: stop and give the Lead the counts; the Lead chooses the dump, and the reset line comes before another try.
+Reset after a partial failure in steps 6-8 (known-new machine only): `test ! -e /usr/local/bin/ont && python3 -I -B scripts/ap-pg undo --remove-data --confirm && rm -f /var/lib/ontology-platform/ont/v2/backend.json`. When step 7 says `DIFFERS`, or the dump holds no `corpus.counts.json`: stop and give the Lead the counts; the Lead chooses the dump, and the reset line comes before another try.
 
 ## Steps 9-14: build, read back, and reconnect services
 ```bash
-( set -euo pipefail; test -s /var/lib/ontology-platform/ont/v2/backend.json   # only after step 8
-# 9. Build and install ont, then ap:
+( set -euo pipefail; test -s /var/lib/ontology-platform/ont/v2/backend.json   # 9. Only after step 8: build and install ont, then ap:
 export PATH="$HOME/.cargo/bin:$PATH"; C=$(git rev-parse origin/main); bash engine/scripts/install-ont.sh install "$C"
 CARGO_TARGET_DIR=/var/tmp/ap bash scripts/install-ap.sh install "$C" && bash scripts/install-content.sh install "$C"   # without content/ every `ap deliver` ends pair_differs
 # 10. Confirm the Brain reads, export public recipient key for step 13, then remove ephemeral key material:
 printf '{}' | ont describe && ap status --brief
 GNUPGHOME="$W/g" gpg --batch --no-tty --armor --export > /etc/agent-platform/backup-recipient.asc && chmod 644 /etc/agent-platform/backup-recipient.asc
-GNUPGHOME="$W/g" gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf -- "$W"; ls /dev/shm   # no r.* and no lc-key.* left
-)
+GNUPGHOME="$W/g" gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf -- "$W"; ls /dev/shm )   # no r.* and no lc-key.* left
 ```
 - **11 (OWNER):** `tailscale up` under the old node's name (the LINE webhook and every page address hang on it); on the Windows PC run `tailscale lock sign <node-key>`; assign the previous address in the admin console (the host firewall, the SSH listener and `host/deployments/` name it). `deploy/ont-serve.service` stays disabled. Read back: `tailscale status --self`, `tailscale lock status`.
 - **12 (OWNER):** sign in to `gcloud` (also `gcloud auth application-default login`), `gh`, `claude` and each `agy` account of `accounts` in the policy; configure the rclone remote `gdrive-lifecycle` (type drive, scope `drive.file`, `root_folder_id` from `host-state/rclone.txt`, which the command under step 14 unpacks through the remote `d`: run it before this step) **with the OAuth client of the old host**: that scope shows a client only its own files. Read back: `rclone lsf gdrive-lifecycle:vps-store-backup-enc --include 'pg-hot-*.dump.gpg' | LC_ALL=C sort | tail -n 1` names the file of step 4; an error or an empty answer means the wrong client or folder, and step 13 must not run.
