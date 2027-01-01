@@ -15,32 +15,58 @@ Each rule is one behaviour. The words of the skill are in `content/skills/interv
   `interview page` refuses the same; `interview read` asks only for the form of the items, so that older rounds stay readable.
 - R6: What the store could not hold is refused before he sees it: `interview check` names each field that is longer than its bound (`too_long`).
 - R7: Every field with a label reaches the page through `Interview.parts(id)`, in the order of the definition, and `Interview.missing()` names each item that the page does not draw.
+  Of a question that he answers before he sees the default, the recommendation and its reason are left out until he has answered.
 - R8: An answer belongs to one wording. The page drops an answer that the browser kept for another wording of the item, and `interview read` and `interview settle` refuse a copied text whose digest is not that of the round file (`answer_to_another_wording`).
-- R9: The press is kept apart from the default. The copied text says for each item that he wrote beside without pressing that it was not pressed; the stored `pressed` is `yes`, `no`, or `not_known` where an older page printed the default as his tick.
+- R9: The press is kept apart from the default. The copied text says for each item that he wrote beside without pressing that it was not pressed; the stored `pressed` is `yes`, `no`, `not_seen` (R29), or `not_known` where an older page printed the default as his tick.
 - R10: A copied text that was cut, that belongs to another round, or that names among its answers an item the round does not have is refused, and nothing of it is taken.
-- R11: No word of his is lost. A line behind the answers that is none of ours goes to his words on the whole round, and `interview settle` prints the words around the copied text.
-- R12: `interview settle` stores each item of the round as one `question` under the key `<intent>-r<N>-<item>`, with what he saw, the options, the choice, the press, his words, the round, who was asked and the request that holds his message; his words on the whole are the item `all`.
+- R11: No word of his is lost. A line behind the answers that is none of ours goes to his words on the whole round, `interview settle` prints the words around the copied text, and his own line breaks are kept.
+- R12: `interview settle` stores each item of the round as one `question` under the key `<intent>-r<N>-<item>`, with what he saw, the options, what we recommended, the choice, the press, his words, the round, who was asked and the request that holds his message;
+  his words on the whole are the item `all`.
   Choices out of several options stay a list.
-- R13: The state of an item says who decided. `answered`: he pressed it, or his words agree with the default. `assumed`: he left it alone, or wrote only an order of its own beside it, so our default holds. `open`: he left open what he had to answer first, or tick and words differ.
+  `answer` is made from the choice by the program and is never given.
+- R13: The state of an item says who decided.
+  `answered`: he pressed it, or his words agree with the default or chose it.
+  `assumed`: he left it alone, or wrote only an order of its own beside it, so our default holds.
+  `open`: he left open what he had to answer first, or tick and words differ.
+  `withdrawn`: his words made it pointless (R30).
 - R14: Words are read by somebody, never guessed at.
-  `interview settle` refuses the whole round, and writes nothing, while an item with words or a free answer, or his words on the whole, has no reading `same`, `differs: <how>` or `adds: <request key>`; it prints each one that is missing with his words beside it.
+  `interview settle` refuses the whole round, and writes nothing, while an item with words or a free answer, or his words on the whole, has no reading: one of `same: <how>`, `differs: <how>` and `drops: <how>`, and `adds: <request key>` beside it or alone.
+  It prints each one that is missing with his words beside it.
 - R15: An order in a note has a request of its own. The reading `adds` names requests that are in the store and are not the one of the copied text itself; the item keeps them in `adds`.
-- R16: Settling again writes only what differs. The same text a second time, also from a later message, writes nothing, and a run that broke goes on where it stopped.
-- R17: A corrected text changes the corrected items alone. `interview settle` names each criterion that came from an answer replaced in this way, for the Lead to waive by the user's word, and refuses a text that is older than the one an item stands on (`older_paste`).
-- R18: An item that asks an earlier one again (`again_of`) closes it only by being answered: the earlier one becomes `replaced` in the same step, and no later settling opens it again. An earlier item that is not in the store is refused (`again_unknown`).
+- R16: Settling again writes only what differs.
+  The same text a second time, also from a later message or read by another, writes nothing; a run that broke goes on where it stopped; a label renamed since rewrites no row whose page is the same.
+  A round that is larger than one request of the engine goes in several.
+- R17: A corrected text changes the corrected items alone. `interview settle` names each criterion that rests on an answer replaced in this way, for the Lead to waive by the user's word, and refuses a text that is older than the one an item stands on (`older_paste`).
+- R18: An item that asks an earlier one again (`again_of`) closes it as soon as it is not open and he had it on his screen, answered or left alone: the earlier one becomes `replaced` in the same step, the later row is the state of the matter, and no later settling opens the earlier one again.
+  An earlier item that is not in the store is refused (`again_unknown`).
 - R19: An item that two people decide is one `question` for each, its key ending in the person.
   Where they chose unlike, the row that came later is `open` and `differs` names both choices; a correction that brings them together decides both rows.
   The page asks who answers, and an answer to an item that this person is not asked is refused.
 - R20: `interview settle` names every field of the round file that the definition does not know and that it therefore did not carry.
 - R21: With `--dry-run` `interview settle` prints what it would write and writes nothing.
-- R22: `interview settle` makes a `criterion` of the intent from each criterion item that he agreed to or left alone, once, with a `check` made of its two cases and with the question it came from. It says which ones he left alone. A text from a page that did not keep the press makes none.
-- R23: `interview criterion` draws a criterion from any other decided question of an intent, once for the same words, and a question that is open is refused.
-- R24: `interview thread` prints what became of an answer and stores nothing: the question, its state, the choice, his words, each criterion with its check, and for the act named as its use how often, first and last it was applied since the criterion was added, read from the log of that store.
+- R22: `interview settle` makes a `criterion` of the intent from each criterion item that he agreed to, or saw and left alone, once, with a `check` made of its two cases and with the question it rests on.
+  It says which ones he left alone.
+  A text from a page that did not keep the press makes none.
+- R23: `interview criterion` draws a criterion from one or more other decided questions of an intent, once for the same words; a question that is open, or that he never had on his screen, is refused.
+- R24: `interview thread` prints what became of an answer and stores nothing: the question, its state, the choice, his words and how they were read, each criterion that rests on it with its check, and for the act named as its use how often, first and last it was applied since the criterion was added, read from the log of that store.
   Which change served the criterion is not recorded, and the output says so.
 - R25: The store holds the same rules against every caller.
-  `settle_question` and `settle_question_again` belong to the role `lead` and refuse an item that is not settled by a current request of the user with verified words, one that is decided although `differs` is filled, one that is `answered` without his press or his words, one that was asked outside a round, and one that is replaced or withdrawn;
-  `add_criterion` refuses a question that is neither answered nor assumed, or is of another intent.
+  `settle_question` and `settle_question_again` belong to the role `lead` and refuse an item that is not settled by a current request of the user with verified words, one that is decided although `differs` is filled, one that is `answered` without his press or his words, one that is `withdrawn` without his words and their reading, one that was asked outside a round, and one that is replaced.
+  `answer_question` refuses an item of a round (`item_of_a_round`), and `withdraw_question` refuses every question to the user.
 - R26: `interview page` puts the questions at the one marker of a design, where no text of a question can end the script element; without a design it prints the plain page, and refuses a question whose answer that page has no control for (`design_needed`).
+- R27: What he types is settled like what he pastes.
+  For a message of his, `interview settle` takes from the readings file, for each item that it names, the choice, his words for it and their reading, and touches no other item; so an open item, a round asked by message and an answer typed beside a page have one way into the store.
+  Words that do not stand in the stored words of the request are refused (`words_not_his`).
+- R28: A row says among what he chose.
+  It keeps what follows from each option (`shows`) and why we recommended (`because`), and in `given` the path and the SHA-256 digest of the page and of the round file as he was given them.
+  A page that is missing, or that does not hold the wording of the round file, is refused (`page_missing`, `page_of_another_wording`); a round asked by message has the file alone.
+- R29: What he never had on his screen is no answer of his. The item is stored with `pressed` `not_seen` and the state that our default gives it, `interview settle` names it, `interview thread` says so, and no criterion can rest on it.
+- R30: Words of his can make a question pointless. The reading `drops: <how>` stores the item as `withdrawn` by his request, so that it is asked no more; without words of his it is refused (`dropped_without_his_words`), and a later reading can put it right.
+- R31: A criterion names every question it rests on.
+  `interview criterion <question>... --add-to <criterion>` adds more to an existing one and changes nothing else of it.
+  The store refuses a list that leaves out one it holds, or adds one that is open, that he never saw, or that belongs to another intent (`question_not_decided`).
+- R32: How his words were understood is kept beside them in one sentence (`reading`), with who read and who confirmed it (`read_by`); a reading without a reader is refused (`reader_missing`).
+- R33: What we recommended is kept in `default_answer` in the form of `answer`, for every kind of item, so that where he departs from us is one comparison of two properties.
 
 ## Interface
 

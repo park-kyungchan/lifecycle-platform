@@ -244,7 +244,7 @@ console.log(JSON.stringify([Interview.changes(), Interview.pressed('1-1'), Inter
         (self.dir / "a.txt").write_text(text, encoding="utf-8")
         self.assertIn("His words: one line ⏎ and another ⏎  ⏎ the last", run("read", self.round(), self.dir / "a.txt")[1])
 
-    # spec: specs/ap/interview.md#R26
+    # spec: specs/ap/interview.md#R7
     def test_a_question_to_answer_first_hides_what_we_recommend_and_why(self):
         names = "console.log(JSON.stringify(Interview.parts('1-4').map(p => p.name)));"
         before, after = json.loads(self.node(names)), json.loads(self.node("Interview.set('1-4', 1);" + names))
