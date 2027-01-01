@@ -1880,14 +1880,23 @@ class ContactTests(unittest.TestCase):
         self.assertEqual(contact["last_gap"]["from"], contact["watching_since"])
 
     def test_a_missing_or_broken_file_is_a_fresh_start(self):
-        for text in ("{", "[]", '{"asked_at": 5, "answered_at": [], "last_gap": "x"}'):
-            with self.subTest(text=text):
+        for text in ("{", "[]", "[" * 16000, '{"asked_at": 5, "answered_at": [], "last_gap": "x"}'):
+            with self.subTest(text=text[:60]):
                 self.state_dir.mkdir(parents=True, exist_ok=True)
                 (self.state_dir / "contact.json").write_text(text, encoding="utf-8")
                 self.mod = load_module()
                 contact = self.watch([self.answer()])
                 self.assertEqual(contact["watching_since"], "2026-12-31T12:07:30Z")
                 self.assertIsNone(contact["last_gap"])
+
+    def test_a_file_too_deep_for_the_reader_is_replaced(self):
+        # Python 3.12, which runs the guard, answers such a file with RecursionError; 3.14 reads it or refuses it.
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "contact.json").write_text("[" * 16000, encoding="utf-8")
+        with mock.patch.object(self.mod.json, "loads", side_effect=RecursionError):
+            self.assertEqual(self.mod.heard((1, 61, 30, 50, 0)), (1, 61, 30, 50, 0))
+        self.assertEqual(self.contact()["battery"], 61)
+        self.assertEqual(self.out.getvalue(), "")
 
     def test_a_failure_to_write_is_said_once_and_changes_no_reading(self):
         with mock.patch.object(self.mod, "write_whole", side_effect=OSError("disk")):

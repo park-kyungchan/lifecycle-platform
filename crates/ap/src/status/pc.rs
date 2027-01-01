@@ -1,7 +1,8 @@
-//! `ap status pc`: is the PC well, now (`specs/ap/status.md` R71)? It asks the PC's two doors itself, reads what the
-//! battery guard wrote down, the reading of Windows' memory and the store, and prints plain lines, the worst first.
-//! What could not be read is said, and is never taken for well. It writes nothing and names no login or address.
-use super::{DAY, active_holds, one, text, utc};
+//! `ap status pc`: does the PC take work now (`specs/ap/status.md` R71)? It asks the PC's two doors what the placement
+//! of `ap check` and `ap run` asks them and lets the same functions judge; it reads what the battery guard wrote down,
+//! the reading of Windows' memory and the store, and prints plain lines, the worst first. What could not be read is
+//! said, and is never taken for well. It writes nothing, and prints no text in which a login or an address can stand.
+use super::{DAY, eq, text, utc};
 use crate::{
     check::{self, Pc, WindowsMemoryRead},
     host::{Failure, System, fail},
@@ -12,6 +13,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::ErrorKind,
+    net::IpAddr,
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -22,9 +24,14 @@ const GUARD: &str = "/var/lib/agent-platform/battery-guard";
 const WATCHED: u64 = 300;
 /// What the clocks of two writers on this host may differ.
 const AHEAD: u64 = 60;
-const DOOR_MS: u64 = 15_000;
+/// The bounds of R71: the store in all, one question to a door, and the question to this server's own network.
+const STORE: Duration = Duration::from_secs(25);
+const DOOR_MS: u64 = 20_000;
+const HERE_MS: u64 = 5_000;
 /// The orders a list names; the others are counted.
 const ORDERS: usize = 10;
+/// What `ap check` and `ap run` ask besides before they place work.
+const NOT_ASKED: &str = "the sign-ins of the agents, the programs claude and codex, a free slot for a test, the engine and the owed patch of a worktree";
 const NO_STORE: &str = "not known (the store does not answer)";
 /// The one member of the answer, which the verb prints as plain lines with and without `--text`.
 const MEMBER: &str = "machine";
@@ -127,36 +134,113 @@ fn minutes(seconds: u64) -> String {
     }
 }
 
+/// What a door of the PC says to new work.
+enum Door {
+    Silent,
+    /// The placement takes work there.
+    Takes,
+    /// What it takes none of, each with the placement's reason, and the free memory of its Linux.
+    Refuses(Vec<(&'static str, &'static str)>, u64),
+}
 /// How the PC's side stands, as far as this server can tell.
 struct Doors {
-    /// Each door's name and whether it answered.
-    doors: Vec<(&'static str, bool)>,
+    doors: Vec<(&'static str, Door)>,
     /// No name answered although this server's own network works.
     away: bool,
     /// `tailscale` of this server does not work, so nothing was learned of the PC.
     deaf_here: bool,
 }
-/// Asks each door: a ping of its name, then one word over `tailscale ssh`. A name that does not answer is asked no
-/// further.
-fn knock(s: &mut impl System, pc: &Pc) -> Doors {
-    let mut names = vec![("tests", pc.ssh.as_str())];
-    names.extend(pc.stages.as_ref().map(|t| ("agents", t.ssh.as_str())));
+/// The door of `ap check`: its probe, judged by its own `placement`.
+fn tests_door(s: &mut impl System, pc: &Pc, windows: Option<WindowsMemoryRead>) -> Door {
+    let words = check::probe_words(pc, "none");
+    let said = door::call(s, &["ssh", &pc.ssh, &words], DOOR_MS);
+    let Some(answer) = said.and_then(|b| check::probe_answer(&String::from_utf8_lossy(&b))) else {
+        return Door::Silent;
+    };
+    let mut probe = answer.probe;
+    if let Some(read) = windows {
+        probe.note_windows(read);
+    }
+    match check::placement(pc, &probe) {
+        Some(why) => Door::Refuses(vec![("NOTHING", why)], probe.available_mb()),
+        None => Door::Takes,
+    }
+}
+/// The door of `ap run`: its probe, judged as it judges an author and a reviewer.
+fn agents_door(s: &mut impl System, pc: &Pc, windows: Option<WindowsMemoryRead>) -> Door {
+    let fresh = match windows {
+        Some(WindowsMemoryRead::Fresh(w)) => Some(w),
+        _ => None,
+    };
+    let Some(r) = door::readiness(s, pc, fresh, DOOR_MS) else {
+        return Door::Silent;
+    };
+    let refused = match (r.author, r.reviewer) {
+        (Some(why), Some(same)) if why == same => vec![("NOTHING", why)],
+        (author, reviewer) => {
+            let author = author.map(|why| ("NO AUTHOR", why));
+            let reviewer = reviewer.map(|why| ("NO REVIEWER", why));
+            author.into_iter().chain(reviewer).collect()
+        }
+    };
+    match refused.is_empty() {
+        true => Door::Takes,
+        false => Door::Refuses(refused, r.linux_mb),
+    }
+}
+/// Asks each door; a name that does not answer the ping is asked no further.
+fn knock(s: &mut impl System, pc: &Pc, windows: Option<WindowsMemoryRead>) -> Doors {
     let (mut doors, mut heard) = (vec![], false);
-    for (name, ssh) in names {
+    for (name, ssh) in [
+        ("tests", Some(&pc.ssh)),
+        ("agents", pc.stages.as_ref().map(|t| &t.ssh)),
+    ] {
+        let Some(ssh) = ssh else {
+            continue;
+        };
         let pinged = door::pings(s, ssh);
         heard |= pinged;
-        let said = pinged
-            .then(|| door::call(s, &["ssh", ssh, "echo ap-ok"], DOOR_MS))
-            .flatten();
-        doors.push((name, said.is_some_and(|b| b.trim_ascii() == b"ap-ok")));
+        let said = match (pinged, name) {
+            (false, _) => Door::Silent,
+            (_, "tests") => tests_door(s, pc, windows),
+            _ => agents_door(s, pc, windows),
+        };
+        doors.push((name, said));
     }
     // A failed ping alone does not tell a PC that is off from a network that is down here.
-    let deaf_here = !heard && door::call(s, &["status", "--peers=false"], 5_000).is_none();
+    let deaf_here = !heard && door::call(s, &["status", "--peers=false"], HERE_MS).is_none();
     Doors {
         doors,
         away: !heard && !deaf_here,
         deaf_here,
     }
+}
+/// The placement's reason in plain words, and what to do about it; a wait is no fault of the PC.
+fn reason(why: &'static str, linux_mb: u64) -> (String, Todo) {
+    match why {
+        "pc_memory_low" => (
+            format!("too little free memory, its Linux has {linux_mb} MB"),
+            Todo::Mend("free memory on the PC, or wait until an order there ends"),
+        ),
+        "pc_busy" => (
+            "it has as many orders as it may have".to_owned(),
+            Todo::Wait("wait until an order there ends"),
+        ),
+        "pc_not_ready" => (
+            "a program or its way to the network is missing".to_owned(),
+            Todo::Mend("look what the agents' side of the PC misses"),
+        ),
+        "pc_places_unread" => (
+            "the places given on this server cannot be read".to_owned(),
+            Todo::Mend("look at the list of given places on this server"),
+        ),
+        other => (other.to_owned(), Todo::Mend("look why the PC refuses work")),
+    }
+}
+/// Something that is not as it should be.
+enum Todo {
+    Mend(&'static str),
+    Wait(&'static str),
 }
 
 /// What became of an order.
@@ -190,30 +274,48 @@ fn life(s: &impl System, f: &Value, now: u64) -> Life {
         None => Life::Unknown,
     }
 }
-fn order_line(f: &Value, life: &Life, now: u64) -> String {
+/// A short word of the store, unless it is none or could be a login, an address or a machine name.
+fn plain(t: &str, pc: &Pc) -> String {
+    let low = t.to_lowercase();
+    let logins = [Some(&pc.ssh), pc.stages.as_ref().map(|t| &t.ssh)];
+    let named = logins.into_iter().flatten().any(|login| {
+        let login = login.to_lowercase();
+        let host = door::host_of(&login);
+        let parts = [login.split('@').next(), host.split('.').next()];
+        let mut parts = parts.into_iter().flatten().filter(|p| !p.is_empty());
+        parts.any(|p| low.contains(p))
+    });
+    let word = |c: char| c.is_ascii_alphanumeric() || "._:-".contains(c);
+    let part = |c: char| !(c.is_ascii_hexdigit() || ".:".contains(c));
+    let address = |p: &str| p.trim_matches('.').parse::<IpAddr>().is_ok();
+    let shown = !t.is_empty() && t.chars().all(word) && !named && !low.split(part).any(address);
+    if shown { t } else { "(not shown)" }.to_owned()
+}
+fn order_line(key: &str, f: &Value, life: &Life, (pc, now): (&Pc, u64)) -> String {
     let started = run::parse_rfc3339(text(&f["started_at"]));
     let started = started.map_or("at an unknown time".to_owned(), |t| clock(t, now));
     let state = match life {
-        Life::Lives => "running",
-        Life::Gone => "lost (its ap run is gone)",
-        Life::Ended(state, _) => state,
-        Life::Unknown => "not known whether it runs (its record cannot be read)",
+        Life::Lives => "running".to_owned(),
+        Life::Gone => "lost (its ap run is gone)".to_owned(),
+        Life::Ended(state, _) => plain(state, pc),
+        Life::Unknown => "not known whether it runs (its record cannot be read)".to_owned(),
     };
-    one(&format!(
+    format!(
         "- {} {}, started {started}, {state}: {}",
-        text(&f["role"]),
-        text(&f["model"]),
-        f["record"].as_str().unwrap_or("no record")
-    ))
+        plain(text(&f["role"]), pc),
+        plain(text(&f["model"]), pc),
+        plain(key, pc)
+    )
 }
+type Order = (String, Value, Life);
 /// `<label>: <count>` and a line for each order, the oldest first.
-fn listed(out: &mut Vec<String>, label: &str, orders: &[(&Value, &Life)], now: u64) {
+fn listed(out: &mut Vec<String>, label: &str, orders: &[&Order], at: (&Pc, u64)) {
     if orders.is_empty() {
         return out.push(format!("{label}: none"));
     }
     out.push(format!("{label}: {}", orders.len()));
     let named = orders.iter().take(ORDERS);
-    out.extend(named.map(|(f, life)| order_line(f, life, now)));
+    out.extend(named.map(|(key, f, life)| order_line(key, f, life, at)));
     if orders.len() > ORDERS {
         out.push(format!("- (+{} more)", orders.len() - ORDERS));
     }
@@ -251,21 +353,7 @@ fn patches(s: &impl System, pc: &Pc) -> Option<(usize, usize)> {
     Some((owed, unread))
 }
 
-/// A text of the store without the PC's logins and names.
-fn unnamed(t: &str, pc: &Pc) -> String {
-    let logins = [Some(&pc.ssh), pc.stages.as_ref().map(|t| &t.ssh)];
-    let logins: Vec<&String> = logins.into_iter().flatten().collect();
-    let names = logins.iter().map(|l| door::host_of(l));
-    let all = logins.iter().map(|l| l.as_str()).chain(names);
-    one(&all.fold(t.to_owned(), |t, name| t.replace(name, "the PC")))
-}
-
 fn lines(s: &mut impl System, store: Option<&str>, pc: &Pc) -> Vec<String> {
-    let Doors {
-        doors,
-        away,
-        deaf_here,
-    } = knock(s, pc);
     let wall = s.wall();
     let now = wall
         .duration_since(UNIX_EPOCH)
@@ -282,12 +370,67 @@ fn lines(s: &mut impl System, store: Option<&str>, pc: &Pc) -> Vec<String> {
         let from = c.answered.max(c.since)?;
         Some((from, c.answered == Some(from)))
     });
-    let unheard = silent.filter(|(from, _)| !away && now.saturating_sub(*from) >= WATCHED);
+    let heard = known.and_then(|c| c.answered);
     let recent = known
         .and_then(|c| c.gap.as_ref())
         .filter(|g| g.to <= now + AHEAD && now.saturating_sub(g.to) <= DAY);
+
+    // The store before the doors, so that a PC that hangs takes no time from it.
+    let end = s.now() + STORE;
+    let active = vec![eq("status", "active")];
+    let holds = store::pages_until(
+        s,
+        store,
+        "hold",
+        active,
+        &["status", "subject", "set_at"],
+        end,
+    );
+    let holds = holds.map(|mut h| {
+        h.retain(|(_, f)| door::holds_pc(f));
+        h
+    });
+    // Without the holds the store does not answer: it is not asked again.
+    let runs = holds.as_ref().and_then(|_| {
+        let select = [
+            "role",
+            "model",
+            "status",
+            "state",
+            "started_at",
+            "ended_at",
+            "record",
+            "host",
+        ];
+        let running = vec![eq("status", "running")];
+        let mut runs: Vec<Found> = store::pages_until(s, store, "run", running, &select, end)?;
+        // The earliest beginning an absence can have, whatever the doors will say.
+        let begins = [silent.map(|(from, _)| from), heard, recent.map(|g| g.from)];
+        if let Some(from) = begins.into_iter().flatten().min() {
+            let begun = vec![json!({"ge": ["started_at", utc(from.saturating_sub(DAY))]})];
+            runs.extend(store::pages_until(s, store, "run", begun, &select, end)?);
+        }
+        runs.retain(|(_, f)| f["host"]["object_type"] == "host" && f["host"]["native_key"] == "pc");
+        Some(runs.into_iter().collect::<BTreeMap<_, _>>())
+    });
+    let orders = runs.map(|runs| {
+        let judged = runs.into_iter().map(|(key, f)| {
+            let life = life(s, &f, now);
+            (key, f, life)
+        });
+        let mut judged: Vec<Order> = judged.collect();
+        judged.sort_by_key(|(_, f, _)| text(&f["started_at"]).to_owned());
+        judged
+    });
+    let patches = patches(s, pc);
+    let Doors {
+        doors,
+        away,
+        deaf_here,
+    } = knock(s, pc, windows);
+
+    let unheard = silent.filter(|(from, _)| !away && now.saturating_sub(*from) >= WATCHED);
     // The absence whose cost is told: the present one, else the last of a day.
-    let heard = known.and_then(|c| c.answered);
     let gap = match (away, unheard) {
         (true, _) => silent
             .map(|(from, _)| from)
@@ -296,89 +439,53 @@ fn lines(s: &mut impl System, store: Option<&str>, pc: &Pc) -> Vec<String> {
         (_, Some((from, _))) => Some((from, now)),
         _ => recent.map(|g| (g.from, g.to)),
     };
-
-    let on_pc = |f: &Value, member: &str| {
-        f[member]["object_type"] == "host" && f[member]["native_key"] == "pc"
-    };
-    let holds = active_holds(s, store).ok().map(|mut h| {
-        h.retain(|(_, f)| on_pc(f, "subject"));
-        h
-    });
-    // Without the holds the store does not answer: it is not asked again.
-    let runs = holds.as_ref().and_then(|_| {
-        let running = vec![json!({"eq": ["status", "running"]})];
-        let mut runs: Vec<Found> = store::search_bulk(s, store, "run", running).ok()?;
-        if let Some((from, _)) = gap {
-            let since = utc(from.saturating_sub(DAY));
-            let begun = vec![json!({"ge": ["started_at", since]})];
-            runs.extend(store::search_bulk(s, store, "run", begun).ok()?);
-        }
-        runs.retain(|(_, f)| on_pc(f, "host"));
-        Some(runs.into_iter().collect::<BTreeMap<_, _>>())
-    });
-    let orders = runs.map(|runs| {
-        let judged = runs.into_values().map(|f| {
-            let life = life(s, &f, now);
-            (f, life)
-        });
-        let mut judged: Vec<(Value, Life)> = judged.collect();
-        judged.sort_by_key(|(f, _)| text(&f["started_at"]).to_owned());
-        judged
-    });
-    let there = |life: &Life| matches!(life, Life::Lives | Life::Unknown);
     let caught = |f: &Value, life: &Life| {
         let started = run::parse_rfc3339(text(&f["started_at"]));
         gap.zip(started).is_some_and(|((from, to), started)| {
-            let over = matches!(life, Life::Ended(_, Some(end)) if *end < from);
+            let over = match life {
+                Life::Ended(_, end) => end.is_some_and(|end| end < from),
+                // Nobody knows when it ended; no run lasts longer than that.
+                Life::Gone => from.saturating_sub(started) > run::OLD_AGE.as_secs(),
+                Life::Lives | Life::Unknown => false,
+            };
             started < to && !over
         })
     };
-    let patches = patches(s, pc);
 
-    let windows_silent = matches!(windows, Some(WindowsMemoryRead::Unknown(_)));
-    let unread_order = (orders.iter().flatten()).any(|(_, l)| matches!(l, Life::Unknown));
-    let unread_patch = patches.is_none_or(|(_, unread)| unread > 0);
-    let battery = known.and_then(|c| c.battery.zip(c.mains).zip(c.answered));
-    // The guard watches, and what it wrote down lacks a part.
-    let part = watched && (battery.is_none() || known.is_some_and(|c| c.since.is_none()));
-    let amiss = deaf_here
-        || doors.iter().any(|(_, answers)| !answers)
-        || windows_silent
-        || !watched
-        || part
-        || unheard.is_some()
-        || orders.is_none()
-        || unread_order
-        || unread_patch;
-    let word = match () {
-        () if away => "away",
-        () if holds.as_ref().is_some_and(|h| !h.is_empty()) => "held",
-        () if amiss => "not well",
-        () => "well",
-    };
-    let mut out = vec![format!("pc: {word}")];
-    let mut todo: Vec<&str> = vec![];
-
-    let mut now_line: Vec<String> = doors
-        .iter()
-        .map(|(name, answers)| match (deaf_here, answers) {
-            (true, _) => format!("{name} NOT ASKED"),
-            (_, true) => format!("{name} answer"),
-            (_, false) => format!("{name} NO ANSWER"),
-        })
-        .collect();
+    let mut out = vec![];
+    let mut todo: Vec<Todo> = vec![];
+    let mut now_line: Vec<String> = vec![];
+    for (name, said) in &doors {
+        now_line.push(match said {
+            _ if deaf_here => format!("{name} NOT ASKED"),
+            Door::Takes => format!("{name} answer"),
+            Door::Silent => {
+                if !away {
+                    todo.push(Todo::Mend(match *name {
+                        "tests" => "look why the PC answers no tests",
+                        _ => "look why the PC answers no agents",
+                    }));
+                }
+                format!("{name} NO ANSWER")
+            }
+            Door::Refuses(refused, linux_mb) => {
+                let each = refused.iter().map(|(what, why)| {
+                    let (words, mend) = reason(why, *linux_mb);
+                    todo.push(mend);
+                    format!("TAKE {what} ({words})")
+                });
+                let each: Vec<String> = each.collect();
+                format!("{name} answer but {}", each.join(", "))
+            }
+        });
+    }
     if deaf_here {
         now_line.push("the network of this server (tailscale) DOES NOT WORK".to_owned());
-        todo.push("look at tailscale on this server, not at the PC");
+        todo.push(Todo::Mend(
+            "look at tailscale on this server, not at the PC",
+        ));
     } else if away {
-        todo.push("look whether the PC is on and has network");
-    } else {
-        for (name, _) in doors.iter().filter(|(_, answers)| !answers) {
-            todo.push(match *name {
-                "tests" => "look why the PC takes no tests",
-                _ => "look why the PC takes no agents",
-            });
-        }
+        todo.push(Todo::Mend("look whether the PC is on and has network"));
     }
     match windows {
         Some(WindowsMemoryRead::Fresh(w)) => {
@@ -387,13 +494,16 @@ fn lines(s: &mut impl System, store: Option<&str>, pc: &Pc) -> Vec<String> {
         Some(WindowsMemoryRead::Unknown(why)) => {
             now_line.push(format!("Windows memory NO READING ({why})"));
             if !away && !deaf_here {
-                todo.push("look why Windows gives no reading");
+                todo.push(Todo::Mend("look why Windows gives no reading"));
             }
         }
         None => {}
     }
     out.push(format!("now: {}", now_line.join(", ")));
 
+    let battery = known.and_then(|c| c.battery.zip(c.mains).zip(c.answered));
+    // The guard watches, and what it wrote down lacks a part.
+    let part = watched && (battery.is_none() || known.is_some_and(|c| c.since.is_none()));
     let at = |t: u64| clock(t, now);
     out.push(format!(
         "away: {}",
@@ -441,7 +551,7 @@ fn lines(s: &mut impl System, store: Option<&str>, pc: &Pc) -> Vec<String> {
     out.push(match battery {
         Some(((percent, mains), read)) => {
             if !mains && !away {
-                todo.push("plug the charger in");
+                todo.push(Todo::Mend("plug the charger in"));
             }
             let power = if mains { "charging" } else { "NOT charging" };
             format!("battery: {percent} %, {power}, read {}", at(read))
@@ -454,35 +564,46 @@ fn lines(s: &mut impl System, store: Option<&str>, pc: &Pc) -> Vec<String> {
         Err(why) => format!("watched: NO, {why}"),
     });
     if !watched {
-        todo.push("look why the battery guard does not watch");
+        todo.push(Todo::Mend("look why the battery guard does not watch"));
     } else if unheard.is_some() || (part && !away) {
-        todo.push("ask again in a minute, then look why the battery guard gets no answer");
+        todo.push(Todo::Mend(
+            "ask again in a minute, then look why the battery guard gets no answer",
+        ));
     }
 
     match &orders {
         None => {
-            out.push(format!("orders there now: {NO_STORE}"));
-            out.push(format!("orders caught by the gap: {NO_STORE}"));
-            todo.push("ask again when the store answers");
+            for label in [
+                "orders there now",
+                "orders caught by the gap",
+                "other lost orders",
+            ] {
+                out.push(format!("{label}: {NO_STORE}"));
+            }
+            todo.push(Todo::Mend("ask again when the store answers"));
         }
         Some(orders) => {
             let of = |keep: &dyn Fn(&Value, &Life) -> bool| {
-                let rows = orders.iter().filter(|(f, l)| keep(f, l));
-                rows.map(|(f, l)| (f, l)).collect::<Vec<_>>()
+                let rows = orders.iter().filter(|(_, f, l)| keep(f, l));
+                rows.collect::<Vec<&Order>>()
             };
-            listed(&mut out, "orders there now", &of(&|_, l| there(l)), now);
+            let there = of(&|_, l| matches!(l, Life::Lives | Life::Unknown));
+            listed(&mut out, "orders there now", &there, (pc, now));
+            if there.iter().any(|(_, _, l)| matches!(l, Life::Unknown)) {
+                todo.push(Todo::Mend("look at the order whose record cannot be read"));
+            }
             // Without the guard's word nobody knows of a gap that could have caught one.
             match gap.is_some() || (watched && known.is_some_and(|c| c.since.is_some())) {
                 true => {
                     let rows = of(&caught);
-                    listed(&mut out, "orders caught by the gap", &rows, now);
-                    let fine = |l: &Life| match l {
-                        Life::Lives => true,
-                        Life::Ended(state, _) => state == "ok",
-                        Life::Gone | Life::Unknown => false,
+                    listed(&mut out, "orders caught by the gap", &rows, (pc, now));
+                    let bad = |l: &Life| match l {
+                        Life::Lives | Life::Unknown => false,
+                        Life::Ended(state, _) => state != "ok",
+                        Life::Gone => true,
                     };
-                    if rows.iter().any(|(_, l)| !fine(l)) {
-                        todo.push("read the caught orders");
+                    if rows.iter().any(|(_, _, l)| bad(l)) {
+                        todo.push(Todo::Mend("read the caught orders"));
                     }
                 }
                 false => out.push(
@@ -490,37 +611,62 @@ fn lines(s: &mut impl System, store: Option<&str>, pc: &Pc) -> Vec<String> {
                         .to_owned(),
                 ),
             }
+            let lost = of(&|f, l| matches!(l, Life::Gone) && !caught(f, l));
+            listed(&mut out, "other lost orders", &lost, (pc, now));
+            if !lost.is_empty() {
+                todo.push(Todo::Mend("read the other lost orders"));
+            }
         }
     }
+    let unread = "look at the list of patches that cannot be read";
     out.push(match patches {
         Some((0, 0)) => "patches still on the PC: none".to_owned(),
         Some((owed, 0)) => format!("patches still on the PC: {owed}"),
-        Some((owed, unread)) => {
+        Some((owed, files)) => {
+            todo.push(Todo::Mend(unread));
             format!(
-                "patches still on the PC: {owed}, and {unread} not known (the file cannot be read)"
+                "patches still on the PC: {owed}, and {files} not known (the file cannot be read)"
             )
         }
-        None => "patches still on the PC: not known (their list cannot be read)".to_owned(),
+        None => {
+            todo.push(Todo::Mend(unread));
+            "patches still on the PC: not known (their list cannot be read)".to_owned()
+        }
     });
-    if unread_patch {
-        todo.push("look at the list of patches that cannot be read");
-    }
+    let held = holds.as_ref().is_some_and(|h| !h.is_empty());
     out.push(match &holds {
         None => format!("held: {NO_STORE}"),
         Some(h) if h.is_empty() => "held: no".to_owned(),
         Some(h) => {
-            todo.push("see whether what the hold waits for has come");
-            let said = |f: &Value| {
-                let (effect, until) = (text(&f["effect"]), text(&f["until"]));
-                unnamed(&format!("{effect} (until: {until})"), pc)
-            };
-            let all: Vec<String> = h.iter().map(|(_, f)| said(f)).collect();
-            format!("held: {}", all.join("; "))
+            todo.push(Todo::Mend("see whether what the hold waits for has come"));
+            let set = h
+                .iter()
+                .filter_map(|(_, f)| run::parse_rfc3339(text(&f["set_at"])));
+            let since = set.min().map_or("an unknown time".to_owned(), at);
+            let holds = if h.len() == 1 { "hold" } else { "holds" };
+            let words = "its words: ap status --all";
+            format!("held: yes, {} {holds} since {since} ({words})", h.len())
         }
     });
-    out.push(match todo.is_empty() {
+    out.push(format!("not asked: {NOT_ASKED}"));
+    let mut said: Vec<&str> = vec![];
+    for Todo::Mend(t) | Todo::Wait(t) in &todo {
+        if !said.contains(t) {
+            said.push(t);
+        }
+    }
+    out.push(match said.is_empty() {
         true => "do: nothing".to_owned(),
-        false => format!("do: {}", todo.join("; ")),
+        false => format!("do: {}", said.join("; ")),
     });
+    // The first line follows from the last, so that `well` never stands over something to do.
+    let word = match () {
+        () if away => "away",
+        () if held => "held",
+        () if todo.iter().any(|t| matches!(t, Todo::Mend(_))) => "not well",
+        () if !todo.is_empty() => "busy",
+        () => "well",
+    };
+    out.insert(0, format!("pc: {word}"));
     out
 }

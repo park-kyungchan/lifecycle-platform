@@ -745,7 +745,8 @@ fn reserve_place(s: &impl System, role: &str) -> Option<PlaceHold> {
 /// file whose holder exited or was killed. Unknown or unreadable entries count as heavy.
 /// Only an absent directory counts as `(0, 0)`; any other read error returns `None` so no stage
 /// is admitted past a place that may be given.
-fn pending_places(s: &impl System) -> Option<(u64, u64)> {
+/// With `clean` a file without a live holder is removed; `ap status pc` only reads.
+fn pending_places(s: &impl System, clean: bool) -> Option<(u64, u64)> {
     use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
     use std::io::Read;
     let dir = places_dir(s);
@@ -796,7 +797,7 @@ fn pending_places(s: &impl System) -> Option<(u64, u64)> {
         match flock(&file, FlockOperation::NonBlockingLockShared) {
             Ok(()) => {
                 // No live holder: clean up if we can take exclusive lock, never count it.
-                if flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok() {
+                if clean && flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok() {
                     let _ = fs::remove_file(&path);
                 }
             }
@@ -989,11 +990,149 @@ fn held(s: &mut impl System, store: Option<&str>) -> Option<bool> {
         HOLDS_MS,
     )
     .ok()?;
-    Some(holds.iter().any(|(_, h)| {
-        h["status"] == "active"
-            && h["subject"]["object_type"] == "host"
-            && h["subject"]["native_key"] == "pc"
-    }))
+    Some(holds.iter().any(|(_, h)| holds_pc(h)))
+}
+/// Whether a hold is active and names host `pc` as its subject (R58).
+pub(crate) fn holds_pc(h: &Value) -> bool {
+    h["status"] == "active"
+        && h["subject"]["object_type"] == "host"
+        && h["subject"]["native_key"] == "pc"
+}
+/// The words that `tailscale ssh` runs on the PC for the probe of R58.
+fn probe_words(stages: &Stages, key: &str, timeout: u64, runtime: Runtime) -> String {
+    format!(
+        "bash -c {} ap-stage-probe {} {} {} {} {} {}",
+        quote(PROBE),
+        quote(&format!("{}/repos/{key}", stages.work)),
+        quote(proxy::PROGRAM),
+        quote(EXPIRES),
+        quote(&timeout.to_string()),
+        quote(runtime.word()),
+        quote(STAGES)
+    )
+}
+/// A stage that asks for a place: its role, its runtime and its time in seconds.
+struct Asking<'a> {
+    role: &'a str,
+    runtime: Runtime,
+    timeout: u64,
+}
+/// What this host knows besides the probe: the places given and not yet shown on the PC (all, and the light ones),
+/// Windows' fresh reading, when the newest author got a place, and the clock.
+struct Beside {
+    pending: (u64, u64),
+    windows: Option<check::WindowsMemory>,
+    last_author: Option<f64>,
+    wall: Duration,
+}
+/// What the probe and the readings beside it decide for one stage (R58, R77): the count of stages and the bound, and
+/// why the PC does not take it, None when it does. `ap run` places by it and `ap status pc` reports by it.
+fn judge(
+    pc: &Pc,
+    asking: &Asking<'_>,
+    found: &Found,
+    beside: &Beside,
+) -> ((u64, u64), Option<&'static str>) {
+    let role = asking.role;
+    let r = check::reading_of(&found.probe, found.probe.wsl_mb);
+    let total = found.stages.saturating_add(beside.pending.0);
+    let light = found.stages_review.saturating_add(beside.pending.1);
+    let (bound, memory) = bound_of(&r, pc, role, total, light);
+    let refused = || {
+        if !found.programs || !found.ready {
+            return Some("pc_not_ready");
+        }
+        let now = beside.wall.as_millis();
+        let later_than = |ms: u128| found.expires.is_some_and(|e| u128::from(e) > now + ms);
+        match asking.runtime {
+            // Claude's token is refreshed during the look (R59): 300 s left are enough. The end read is
+            // the probe's second reading, after its renewal (R85).
+            Runtime::Claude if !later_than(SIGN_IN_LEFT_MS) => return Some("pc_signed_out"),
+            // Codex's is not renewed: it must outlast the call's bound and 300 s (R58).
+            Runtime::Codex if !later_than(u128::from(asking.timeout) * 1000 + SIGN_IN_LEFT_MS) => {
+                return Some("pc_not_ready");
+            }
+            // `agy`'s sign-in is renewed by the PC's side (`run-limits.md` R22): no decision here.
+            Runtime::Claude | Runtime::Codex | Runtime::Agy => {}
+        }
+        if found.probe.available_mb() < stage_min_mb(pc, role) {
+            return Some("pc_memory_low");
+        }
+        // Windows free memory floor applies to authors only, separately from Linux MemAvailable (R58).
+        if author(role)
+            && let (Some(win), Some(w)) = (&pc.windows, beside.windows)
+            && w.free_mb < win.min_free_mb
+        {
+            return Some("pc_memory_low");
+        }
+        // R77: the PC's own count of stages in flight plus local pending holds, at or over the bound.
+        if total >= bound {
+            return Some(if memory { "pc_memory_low" } else { "pc_busy" });
+        }
+        // One fresh Windows reading starts one author: wait for a reading at least 60 s after the
+        // newest author place given on the PC (R58).
+        if author(role)
+            && pc.windows.is_some()
+            && let Some(w) = beside.windows
+            && let Some(last_at) = beside.last_author
+            && w.at_secs < last_at + 60.0
+        {
+            return Some("pc_busy");
+        }
+        None
+    };
+    ((total, bound), refused())
+}
+/// What the agents' side of the PC answers `ap status pc` (`specs/ap/status.md` R71).
+pub(crate) struct Readiness {
+    /// Why it takes no author now, and why no reviewer; None when it takes one.
+    pub(crate) author: Option<&'static str>,
+    pub(crate) reviewer: Option<&'static str>,
+    pub(crate) linux_mb: u64,
+}
+/// Asks the agents' side within `ms` what `ap run` asks it, for the runtime `agy`: that one reads no sign-in and
+/// renews none. Nothing is placed, recorded or removed. None when it gives no answer that can be read.
+pub(crate) fn readiness(
+    s: &mut impl System,
+    pc: &Pc,
+    windows: Option<check::WindowsMemory>,
+    ms: u64,
+) -> Option<Readiness> {
+    let stages = pc.stages.as_ref()?;
+    let pending = pending_places(s, false);
+    let text = probe_words(stages, "none", 0, Runtime::Agy);
+    let out = call(s, &["ssh", &stages.ssh, &text], ms)?;
+    let found = parse(&String::from_utf8_lossy(&out))?;
+    let linux_mb = found.probe.available_mb();
+    let Some(pending) = pending else {
+        let unread = Some("pc_places_unread");
+        return Some(Readiness {
+            author: unread,
+            reviewer: unread,
+            linux_mb,
+        });
+    };
+    let wall = s.wall().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let beside = Beside {
+        pending,
+        windows,
+        last_author: last_author_placed(s, wall.as_secs_f64()),
+        wall,
+    };
+    let of = |role: &str| {
+        let (runtime, timeout) = (Runtime::Agy, 0);
+        let asking = Asking {
+            role,
+            runtime,
+            timeout,
+        };
+        judge(pc, &asking, &found, &beside).1
+    };
+    Some(Readiness {
+        author: of("implementer"),
+        reviewer: of("reviewer"),
+        linux_mb,
+    })
 }
 /// The decisions of `place`.
 fn decide(
@@ -1023,20 +1162,10 @@ fn decide(
         return Place::Here("pc_unreachable");
     }
     let key = key_of(&q.cwd);
-    let repo = format!("{}/repos/{key}", stages.work);
-    let text = format!(
-        "bash -c {} ap-stage-probe {} {} {} {} {} {}",
-        quote(PROBE),
-        quote(&repo),
-        quote(proxy::PROGRAM),
-        quote(EXPIRES),
-        quote(&q.timeout.to_string()),
-        quote(q.runtime.word()),
-        quote(STAGES)
-    );
+    let text = probe_words(stages, &key, q.timeout, q.runtime);
     // Count unshown local places before sending the probe so a stage that takes its lock and
     // removes its place file while the probe is in flight cannot be missed by both (R58, R77).
-    let Some((pending_total, pending_review)) = pending_places(s) else {
+    let Some(pending) = pending_places(s, true) else {
         return Place::Here("pc_unreachable");
     };
     let Some(out) = call(s, &["ssh", &stages.ssh, &text], PROBE_MS) else {
@@ -1064,50 +1193,21 @@ fn decide(
     } else {
         None
     };
-    let r = check::reading_of(&found.probe, found.probe.wsl_mb);
-    let total_stages = found.stages.saturating_add(pending_total);
-    let total_review = found.stages_review.saturating_add(pending_review);
-    let (bound, memory) = bound_of(&r, pc, &q.role, total_stages, total_review);
-    *counted = Some((total_stages, bound));
-    if !found.programs || !found.ready {
-        return Place::Here("pc_not_ready");
-    }
-    let now = wall.as_millis();
-    let later_than = |ms: u128| found.expires.is_some_and(|e| u128::from(e) > now + ms);
-    match q.runtime {
-        // Claude's token is refreshed during the look (R59): 300 s left are enough. The end read is
-        // the probe's second reading, after its renewal (R85).
-        Runtime::Claude if !later_than(SIGN_IN_LEFT_MS) => return Place::Here("pc_signed_out"),
-        // Codex's is not renewed: it must outlast the call's bound and 300 s (R58).
-        Runtime::Codex if !later_than(u128::from(q.timeout) * 1000 + SIGN_IN_LEFT_MS) => {
-            return Place::Here("pc_not_ready");
-        }
-        // `agy`'s sign-in is renewed by the PC's side (`run-limits.md` R22): no decision here.
-        Runtime::Claude | Runtime::Codex | Runtime::Agy => {}
-    }
-    if found.probe.available_mb() < stage_min_mb(pc, &q.role) {
-        return Place::Here("pc_memory_low");
-    }
-    // Windows free memory floor applies to authors only, separately from Linux MemAvailable (R58).
-    if author(&q.role)
-        && let (Some(win), Some(w)) = (&pc.windows, win_reading)
-        && w.free_mb < win.min_free_mb
-    {
-        return Place::Here("pc_memory_low");
-    }
-    // R77: the PC's own count of stages in flight plus local pending holds, at or over the bound.
-    if total_stages >= bound {
-        return Place::Here(if memory { "pc_memory_low" } else { "pc_busy" });
-    }
-    // One fresh Windows reading starts one author: wait for a reading at least 60 s after the
-    // newest author place given on the PC (R58).
-    if author(&q.role)
-        && pc.windows.is_some()
-        && let Some(w) = win_reading
-        && let Some(last_at) = last_author_placed(s, wall.as_secs_f64())
-        && w.at_secs < last_at + 60.0
-    {
-        return Place::Here("pc_busy");
+    let beside = Beside {
+        pending,
+        windows: win_reading,
+        last_author: last_author_placed(s, wall.as_secs_f64()),
+        wall,
+    };
+    let asking = Asking {
+        role: &q.role,
+        runtime: q.runtime,
+        timeout: q.timeout,
+    };
+    let (count, refused) = judge(pc, &asking, &found, &beside);
+    *counted = Some(count);
+    if let Some(why) = refused {
+        return Place::Here(why);
     }
     let hold = Mutex::new(reserve_place(s, &q.role));
     if author(&q.role) {

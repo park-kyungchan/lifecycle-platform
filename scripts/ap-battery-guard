@@ -432,7 +432,7 @@ def load_contact():
     try:
         with open(contact_path(), "rb") as fh:
             data = json.loads(fh.read(MAX_STATE_BYTES))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
 

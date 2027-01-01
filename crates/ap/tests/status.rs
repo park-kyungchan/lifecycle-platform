@@ -104,6 +104,14 @@ struct F {
     /// host works, and the words of every call of it.
     pings: BTreeSet<String>,
     doors: BTreeSet<String>,
+    /// What the probes of `ap check` and `ap run` print there.
+    tests_probe: String,
+    agents_probe: String,
+    /// Every call lasts to its bound and fails; what the bounds come to.
+    hang: Option<std::time::Instant>,
+    hung: std::time::Duration,
+    /// So long the store takes for an answer while the others hang.
+    slow_store: Option<std::time::Duration>,
     tailscale: bool,
     tailscale_seen: Vec<Vec<String>>,
     /// The environment of the process; none is the real one.
@@ -148,6 +156,11 @@ impl F {
             git_seen: vec![],
             pings: BTreeSet::new(),
             doors: BTreeSet::new(),
+            tests_probe: String::new(),
+            agents_probe: String::new(),
+            hang: None,
+            hung: std::time::Duration::ZERO,
+            slow_store: None,
             tailscale: true,
             tailscale_seen: vec![],
             env: None,
@@ -430,7 +443,26 @@ impl F {
     }
 }
 impl System for F {
-    fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+    fn now(&self) -> std::time::Instant {
+        self.hang
+            .map_or_else(std::time::Instant::now, |t| t + self.hung)
+    }
+    fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+        let bound = std::time::Duration::from_millis(ms);
+        let answers = self.slow_store.filter(|t| program == "ont" && *t <= bound);
+        if self.hang.is_some() && answers.is_some() {
+            self.hung += answers.unwrap_or_default();
+        } else if self.hang.is_some() {
+            self.hung += bound;
+            // A name that answers does so at the last moment.
+            let pinged = args.iter().any(|a| a == "ping") && !self.pings.is_empty();
+            return Ok(Reply {
+                success: pinged,
+                exit: None,
+                bytes: vec![],
+                stdout: vec![],
+            });
+        }
         if program == "git" {
             let strs: Vec<&str> = args.iter().map(String::as_str).collect();
             if let ["--no-optional-locks", "-C", tree, _, _, _, _, ask, ..] = strs.as_slice() {
@@ -523,7 +555,14 @@ impl System for F {
                     other => panic!("tailscale {other}"),
                 };
             let stdout = match words[0].as_str() {
-                "ssh" if success => b"ap-ok\n".to_vec(),
+                "ssh" if success && words[2].contains("ap-check-probe") => {
+                    self.tests_probe.clone().into_bytes()
+                }
+                "ssh" if success => {
+                    // The probe of `ap run`, for the runtime that renews no sign-in.
+                    assert!(words[2].contains("ap-stage-probe") && words[2].contains(" 'agy' "));
+                    self.agents_probe.clone().into_bytes()
+                }
                 _ => vec![],
             };
             return Ok(Reply {
@@ -6520,10 +6559,13 @@ const AGENTS: &str = "stager@invented-agents";
 const POLICY: &str = "/invented/policy.json";
 const CONTACT: &str = "/invented/guard/contact.json";
 const LOST: &str = "/invented/try/first.answer.md.run.json";
+const NOT_ASKED: &str = "not asked: the sign-ins of the agents, the programs claude and codex, a free slot for a test, the engine and the owed patch of a worktree";
 
 struct Evening {
     f: F,
     dir: std::path::PathBuf,
+    /// Open files with a lock that lasts as long as the fixture.
+    locks: Vec<std::fs::File>,
 }
 impl Drop for Evening {
     fn drop(&mut self) {
@@ -6532,13 +6574,16 @@ impl Drop for Evening {
 }
 fn pc_policy() -> Value {
     json!({"hosts": {"pc": {"ssh": TESTS, "work": "/invented/checks", "busy_load": 0.8,
+        "min_available_mb": 3072, "review_min_available_mb": 1000, "max_authors": 3,
         "stages": {"ssh": AGENTS, "work": "/invented/stages"},
         "windows": {"target": "/invented/target.json", "min_free_mb": 1024}}}})
 }
 impl Evening {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("ap-status-pc.{}.{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = format!("ap-status-pc.{}.{name}.{n}", std::process::id());
+        let dir = std::env::temp_dir().join(dir);
         std::fs::create_dir_all(dir.join("pc-patches")).unwrap();
         let at = |file: &str| dir.join(file).to_str().unwrap().to_owned();
         let mut f = F::empty();
@@ -6579,7 +6624,13 @@ impl Evening {
             "2026-12-31T11:20:00Z",
             before,
         );
-        let mut evening = Self { f, dir };
+        let mut evening = Self {
+            f,
+            dir,
+            locks: vec![],
+        };
+        evening.tests(14_000);
+        evening.agents(14_000, 0);
         evening.contact(json!({}));
         evening.record(LOST, 1, "running");
         evening.windows("2026-12-31T12:52:00Z", Value::Null);
@@ -6599,10 +6650,36 @@ impl Evening {
         std::fs::remove_file(e.dir.join("pc-patches/one.json")).unwrap();
         e
     }
+    /// The Linux of the tests' side has `mb` available.
+    fn tests(&mut self, mb: u64) {
+        self.f.tests_probe = format!("22 1.50 {}\nont 0.1 {}\n", mb * 1024, "a".repeat(40));
+    }
+    /// The Linux of the agents' side has `mb` available, and `stages` orders that build are in flight.
+    fn agents(&mut self, mb: u64, stages: u64) {
+        self.f.agents_probe = format!(
+            "22 1.50 {}\nprograms yes yes yes\negress ap-egress ready 1\nconfig /invented/.cli\nexpires -\nstages {stages}\nstages_review 0\nhead \n",
+            mb * 1024
+        );
+    }
+    /// An author's place that is given here and not yet shown on the PC.
+    fn place(&mut self, name: &str) {
+        let dir = self.dir.join("pc-places");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), "implementer").unwrap();
+        let file = std::fs::File::open(dir.join(name)).unwrap();
+        file.lock().unwrap();
+        self.locks.push(file);
+    }
     fn contact(&mut self, more: Value) {
         let mut c = json!({"asked_at": "2026-12-31T12:52:39Z", "answered_at": "2026-12-31T12:52:39Z",
             "watching_since": "2026-12-28T13:20:00Z", "boot_id": "b", "battery": 61, "mains": true,
             "last_gap": {"from": "2026-12-31T12:07:30Z", "to": "2026-12-31T12:51:38Z", "restarted": false}});
+        // What an earlier fault of the same fixture wrote stays.
+        if let Some(Ok(Value::Object(old))) =
+            self.f.files.get(CONTACT).map(|t| serde_json::from_str(t))
+        {
+            c = Value::Object(old);
+        }
         for (k, v) in more.as_object().unwrap() {
             c[k] = v.clone();
         }
@@ -6615,6 +6692,13 @@ impl Evening {
         let record = json!({"state": state, "driver": driver, "end": "2026-12-31T12:20:00Z"});
         self.f.files.insert(path.to_owned(), record.to_string());
     }
+    /// An order on the PC that the store calls running.
+    fn order(&mut self, name: &str, started: &str, ticks: u64, state: &str) {
+        let record = format!("/invented/{name}.run.json");
+        let more = json!({"host": oid("host", "pc"), "record": record});
+        run_object(&mut self.f, name, "running", started, more);
+        self.record(&record, ticks, state);
+    }
     fn windows(&self, at: &str, free: Value) {
         let text = json!({"at": at, "free_mb": free}).to_string();
         std::fs::write(self.dir.join("windows.json"), text).unwrap();
@@ -6624,7 +6708,7 @@ impl Evening {
     }
     fn held(&mut self) {
         let more = json!({"subject": oid("host", "pc"), "effect": format!("Work on {TESTS}\nis held"),
-            "until": "the PC has mains power"});
+            "until": "INVENTED-AGENTS at 100.64.0.7 has mains power"});
         hold(
             &mut self.f,
             "hold-pc",
@@ -6633,26 +6717,59 @@ impl Evening {
             more,
         );
     }
+    /// The lines of this fixture. What R71 promises of every answer is asked of each one that a test reads.
     fn lines(&mut self) -> Vec<String> {
         self.f.tailscale_seen.clear();
         let v = run(&mut self.f, &key("pc"));
         let out = text_of(&key("pc"), &v);
+        let low = out.to_lowercase();
         for private in [
-            TESTS,
-            AGENTS,
             "invented-tests",
             "invented-agents",
             "checker",
             "stager",
             "target.json",
+            "100.64",
+            "fd7a:",
+            "@",
         ] {
-            assert!(!out.contains(private), "{private} in {out}");
+            assert!(!low.contains(private), "{private} in {out}");
         }
         assert!(
             self.f.calls.iter().all(|c| c.0[0] == "search"),
             "it only reads"
         );
-        out.lines().map(str::to_owned).collect()
+        let lines: Vec<String> = out.lines().map(str::to_owned).collect();
+        let labels = [
+            "pc: ",
+            "now: ",
+            "away: ",
+            "battery: ",
+            "watched: ",
+            "orders there now: ",
+            "orders caught by the gap: ",
+            "other lost orders: ",
+            "patches still on the PC: ",
+            "held: ",
+            "not asked: ",
+            "do: ",
+        ];
+        let heads: Vec<&String> = lines.iter().filter(|l| !l.starts_with("- ")).collect();
+        assert_eq!(heads.len(), labels.len(), "{out}");
+        assert!(
+            heads
+                .iter()
+                .zip(labels)
+                .all(|(l, label)| l.starts_with(label)),
+            "{out}"
+        );
+        let nothing = lines.last().unwrap() == "do: nothing";
+        assert_eq!(
+            lines[0] == "pc: well",
+            nothing,
+            "well and nothing to do stand together: {out}"
+        );
+        lines
     }
     fn line(&mut self, label: &str) -> String {
         let lines = self.lines();
@@ -6677,24 +6794,21 @@ fn r71_the_evening_of_the_gap_is_told_word_for_word() {
             "watched: yes, last asked 12:52",
             "orders there now: none",
             "orders caught by the gap: 1",
-            "- implementer gemini-helium-high, started 12:06, lost (its ap run is gone): /invented/try/first.answer.md.run.json",
+            "- implementer gemini-helium-high, started 12:06, lost (its ap run is gone): run-lost",
+            "other lost orders: none",
             "patches still on the PC: 1",
             "held: no",
+            NOT_ASKED,
             "do: look why Windows gives no reading; read the caught orders",
         ]
     );
-    assert_eq!(
-        e.f.tailscale_seen
-            .iter()
-            .map(|w| w[0].as_str())
-            .collect::<Vec<_>>(),
-        ["ping", "ssh", "ping", "ssh"]
-    );
+    let asked: Vec<&str> = e.f.tailscale_seen.iter().map(|w| w[0].as_str()).collect();
+    assert_eq!(asked, ["ping", "ssh", "ping", "ssh"]);
 }
 
 // spec: specs/ap/status.md#R71
 #[test]
-fn r71_the_first_line_has_four_forms() {
+fn r71_the_first_line_has_five_forms() {
     let mut e = Evening::quiet("well");
     assert_eq!(
         e.lines(),
@@ -6706,25 +6820,32 @@ fn r71_the_first_line_has_four_forms() {
             "watched: yes, last asked 12:52",
             "orders there now: none",
             "orders caught by the gap: none",
+            "other lost orders: none",
             "patches still on the PC: none",
             "held: no",
+            NOT_ASKED,
             "do: nothing",
         ]
     );
-    e.f.doors.remove(AGENTS);
-    assert_eq!(
-        e.lines()[..2],
-        [
-            "pc: not well",
-            "now: tests answer, agents NO ANSWER, Windows memory 5120 MB free"
-        ]
+    // As many authors as it may have: it is not broken, and it takes no further one.
+    e.agents(14_000, 3);
+    let lines = e.lines();
+    assert_eq!(lines[0], "pc: busy");
+    assert!(
+        lines[1].starts_with(
+            "now: tests answer, agents answer but TAKE NO AUTHOR (it has as many orders"
+        ),
+        "{lines:?}"
     );
-    // A hold goes before what is not well, and an absence before a hold.
+    assert_eq!(lines.last().unwrap(), "do: wait until an order there ends");
+    // What is broken goes before a wait, a hold before what is broken, and an absence before a hold.
+    e.f.doors.remove(TESTS);
+    assert_eq!(e.line("pc: "), "not well");
     e.held();
     assert_eq!(e.line("pc: "), "held");
     assert_eq!(
         e.line("held: "),
-        "Work on the PC is held (until: the PC has mains power)"
+        "yes, 1 hold since 12:00 (its words: ap status --all)"
     );
     e.f.pings.clear();
     assert_eq!(e.line("pc: "), "away");
@@ -6747,124 +6868,324 @@ fn r71_the_first_line_has_four_forms() {
     assert_eq!(e.line("pc: "), "well");
 }
 
+type Fault = fn(&mut Evening);
+/// Each thing that is not as it should be, and the line, or its beginning, that says so.
+const FAULTS: [(&str, Fault, &str); 28] = [
+    (
+        "stopped",
+        |e| e.contact(json!({"asked_at": "2026-12-31T11:52:00Z"})),
+        "watched: NO, last asked 11:52",
+    ),
+    (
+        "absent",
+        |e| drop(e.f.files.remove(CONTACT)),
+        "watched: NO, nothing is written down yet",
+    ),
+    (
+        "broken",
+        |e| drop(e.f.files.insert(CONTACT.into(), "{".into())),
+        "watched: NO, what it wrote down cannot be read",
+    ),
+    (
+        "nested",
+        |e| drop(e.f.files.insert(CONTACT.into(), "[".repeat(16_000))),
+        "watched: NO, what it wrote down cannot be read",
+    ),
+    (
+        "forbidden",
+        |e| e.f.forbidden = Some(CONTACT.into()),
+        "watched: NO, what it wrote down cannot be read",
+    ),
+    (
+        "ahead",
+        |e| e.contact(json!({"asked_at": "2026-12-31T14:00:00Z"})),
+        "watched: NO, last asked 14:00",
+    ),
+    (
+        "no-answer-yet",
+        |e| {
+            let none = json!({"answered_at": null, "battery": null, "mains": null, "watching_since": "2026-12-31T12:51:00Z"});
+            e.contact(none);
+        },
+        "battery: not known",
+    ),
+    (
+        "unheard",
+        |e| e.contact(json!({"answered_at": "2026-12-31T12:40:00Z"})),
+        "away: from 12:40 until just now, or the battery guard gets no answer",
+    ),
+    (
+        "no-mains",
+        |e| e.contact(json!({"mains": false})),
+        "battery: 61 %, NOT charging",
+    ),
+    (
+        "nearly-empty",
+        |e| e.contact(json!({"mains": false, "battery": 9})),
+        "battery: 9 %, NOT charging",
+    ),
+    (
+        "tests-silent",
+        |e| e.f.doors.retain(|d| d != TESTS),
+        "now: tests NO ANSWER, agents answer",
+    ),
+    (
+        "tests-garbled",
+        |e| e.f.tests_probe = "Welcome\n".into(),
+        "now: tests NO ANSWER, agents answer",
+    ),
+    (
+        "tests-memory",
+        |e| e.tests(3_071),
+        "now: tests answer but TAKE NOTHING (too little free memory, its Linux has 3071 MB)",
+    ),
+    (
+        "agents-silent",
+        |e| e.f.doors.retain(|d| d != AGENTS),
+        "now: tests answer, agents NO ANSWER",
+    ),
+    (
+        "agents-garbled",
+        |e| e.f.agents_probe.truncate(30),
+        "now: tests answer, agents NO ANSWER",
+    ),
+    (
+        "agents-program",
+        |e| e.f.agents_probe = e.f.agents_probe.replace("yes yes yes", "yes no yes"),
+        "now: tests answer, agents answer but TAKE NOTHING (a program or its way to the network is missing)",
+    ),
+    (
+        "agents-network",
+        |e| e.f.agents_probe = e.f.agents_probe.replace("ready", "blocked"),
+        "now: tests answer, agents answer but TAKE NOTHING (a program or its way to the network is missing)",
+    ),
+    (
+        "author-memory",
+        |e| e.agents(3_071, 0),
+        "now: tests answer, agents answer but TAKE NO AUTHOR (too little free memory, its Linux has 3071 MB)",
+    ),
+    (
+        "agents-memory",
+        |e| e.agents(999, 0),
+        "now: tests answer, agents answer but TAKE NOTHING (too little free memory",
+    ),
+    (
+        "windows-floor",
+        |e| e.windows("2026-12-31T12:52:00Z", json!(1_023)),
+        "now: tests answer but TAKE NOTHING (too little free memory, its Linux has 14000 MB), agents answer but TAKE NO AUTHOR (too little",
+    ),
+    (
+        "tailscale",
+        |e| e.f.tailscale = false,
+        "now: tests NOT ASKED, agents NOT ASKED, the network of this server (tailscale) DOES NOT WORK",
+    ),
+    (
+        "windows-absent",
+        |e| {
+            let _ = std::fs::remove_file(e.dir.join("windows.json"));
+        },
+        "now: tests answer, agents answer, Windows memory NO READING (absent)",
+    ),
+    (
+        "windows-stale",
+        |e| e.windows("2026-12-31T12:00:00Z", json!(5120)),
+        "now: tests answer, agents answer, Windows memory NO READING (stale)",
+    ),
+    (
+        "store",
+        |e| e.f.refuse = Some(("search", json!({"code": "store_failure"}))),
+        "held: not known (the store does not answer)",
+    ),
+    (
+        "runs",
+        |e| e.f.refuse_search = Some(("run", json!({"code": "store_failure"}))),
+        "other lost orders: not known (the store does not answer)",
+    ),
+    (
+        "debt",
+        |e| e.debt("two.json", "{"),
+        "patches still on the PC: 0, and 1 not known (the file cannot be read)",
+    ),
+    (
+        "record",
+        |e| {
+            let more = json!({"host": oid("host", "pc"), "record": "/invented/none.run.json"});
+            run_object(
+                &mut e.f,
+                "run-unread",
+                "running",
+                "2026-12-31T12:45:00Z",
+                more,
+            );
+        },
+        "- implementer invented-model, started 12:45, not known whether it runs (its record cannot be read): run-unread",
+    ),
+    // No gap is known that could have caught it, and its `ap run` is gone.
+    (
+        "lost",
+        |e| e.order("run-gone", "2026-12-31T12:41:00Z", 1, "running"),
+        "- implementer invented-model, started 12:41, lost (its ap run is gone): run-gone",
+    ),
+];
+
 // spec: specs/ap/status.md#R71
 #[test]
-fn r71_a_silent_or_broken_source_is_said_and_never_taken_for_well() {
-    type Fault = fn(&mut Evening);
-    let faults: [(&str, Fault, &str); 15] = [
-        (
-            "stopped",
-            |e| e.contact(json!({"asked_at": "2026-12-31T11:52:00Z"})),
-            "watched: NO, last asked 11:52",
-        ),
-        (
-            "absent",
-            |e| drop(e.f.files.remove(CONTACT)),
-            "watched: NO, nothing is written down yet",
-        ),
-        (
-            "broken",
-            |e| drop(e.f.files.insert(CONTACT.into(), "{".into())),
-            "watched: NO, what it wrote down cannot be read",
-        ),
-        (
-            "forbidden",
-            |e| e.f.forbidden = Some(CONTACT.into()),
-            "watched: NO, what it wrote down cannot be read",
-        ),
-        (
-            "ahead",
-            |e| e.contact(json!({"asked_at": "2026-12-31T14:00:00Z"})),
-            "watched: NO, last asked 14:00",
-        ),
-        (
-            "no-answer-yet",
-            |e| {
-                e.contact(json!({"answered_at": null, "battery": null, "mains": null, "watching_since": "2026-12-31T12:51:00Z"}))
-            },
-            "battery: not known",
-        ),
-        (
-            "unheard",
-            |e| e.contact(json!({"answered_at": "2026-12-31T12:40:00Z"})),
-            "away: from 12:40 until just now, or the battery guard gets no answer",
-        ),
-        (
-            "tests",
-            |e| assert!(e.f.doors.remove(TESTS)),
-            "now: tests NO ANSWER, agents answer, Windows memory 5120 MB free",
-        ),
-        (
-            "tailscale",
-            |e| e.f.tailscale = false,
-            "now: tests NOT ASKED, agents NOT ASKED, the network of this server (tailscale) DOES NOT WORK, Windows memory 5120 MB free",
-        ),
-        (
-            "windows-absent",
-            |e| std::fs::remove_file(e.dir.join("windows.json")).unwrap(),
-            "now: tests answer, agents answer, Windows memory NO READING (absent)",
-        ),
-        (
-            "windows-stale",
-            |e| e.windows("2026-12-31T12:00:00Z", json!(5120)),
-            "now: tests answer, agents answer, Windows memory NO READING (stale)",
-        ),
-        (
-            "store",
-            |e| e.f.refuse = Some(("search", json!({"code": "store_failure"}))),
-            "held: not known (the store does not answer)",
-        ),
-        (
-            "runs",
-            |e| e.f.refuse_search = Some(("run", json!({"code": "store_failure"}))),
-            "orders there now: not known (the store does not answer)",
-        ),
-        (
-            "debt",
-            |e| e.debt("two.json", "{"),
-            "patches still on the PC: 0, and 1 not known (the file cannot be read)",
-        ),
-        (
-            "record",
-            |e| {
-                let more = json!({"host": oid("host", "pc"), "record": "/invented/none.run.json"});
-                run_object(
-                    &mut e.f,
-                    "run-unread",
-                    "running",
-                    "2026-12-31T12:45:00Z",
-                    more,
-                );
-            },
-            "- implementer invented-model, started 12:45, not known whether it runs (its record cannot be read): /invented/none.run.json",
-        ),
-    ];
-    for (name, fault, said) in faults {
+fn r71_whatever_is_wrong_is_said_and_never_taken_for_well() {
+    for (name, fault, said) in FAULTS {
         let mut e = Evening::quiet(name);
         fault(&mut e);
         let lines = e.lines();
         assert_eq!(lines[0], "pc: not well", "{name}: {lines:?}");
-        assert!(lines.iter().any(|l| l == said), "{name}: {lines:?}");
         assert!(
-            lines.last().is_some_and(|l| l.starts_with("do: ")),
+            lines.iter().any(|l| l.starts_with(said)),
             "{name}: {lines:?}"
         );
-        // A source that fails takes no other line with it.
-        for label in [
-            "now: ",
-            "away: ",
-            "battery: ",
-            "watched: ",
-            "orders there now: ",
-            "orders caught",
-            "patches",
-            "held: ",
-        ] {
+    }
+    // Two at once: `lines` asks of each that it is not well when something is to be done, and the reverse.
+    for (one, first, _) in FAULTS {
+        for (two, second, _) in FAULTS {
+            let mut e = Evening::quiet("two");
+            first(&mut e);
+            second(&mut e);
+            assert_eq!(e.line("pc: "), "not well", "{one} and {two}");
+        }
+    }
+}
+
+// spec: specs/ap/status.md#R71
+#[test]
+fn r71_well_is_said_exactly_when_the_placement_takes_work() {
+    let pc = ap::check::all_hosts(&pc_policy()).unwrap().unwrap().pc;
+    let (mut well, mut asked) = (0, 0);
+    for tests in [500, 3_071, 3_072, 14_000] {
+        for agents in [999, 1_000, 3_072, 9_216, 14_000] {
+            for windows in [200, 1_023, 1_024, 5_120] {
+                for stages in [0, 1, 3, 20] {
+                    let mut e = Evening::quiet("grid");
+                    e.tests(tests);
+                    e.agents(agents, stages);
+                    e.windows("2026-12-31T12:52:00Z", json!(windows));
+                    let probe = ap::check::Probe {
+                        cpus: 22,
+                        load: "1.50".to_owned(),
+                        wsl_mb: tests,
+                        windows_mb: Some(windows),
+                        windows_unknown: None,
+                    };
+                    // The rule of `ap run` (R58, R77), written down once more by hand: 3 authors, and for every
+                    // order its memory beside that of those in flight.
+                    let author = windows >= 1_024 && stages < 3 && (stages + 1) * 3_072 <= agents;
+                    let reviewer = stages < 16 && stages * 3_072 + 1_000 <= agents;
+                    let takes = ap::check::placement(&pc, &probe).is_none() && author && reviewer;
+                    let word = e.line("pc: ");
+                    assert_eq!(
+                        word == "well",
+                        takes,
+                        "{tests} {agents} {windows} {stages}: {word}"
+                    );
+                    asked += 1;
+                    well += u32::from(takes);
+                }
+            }
+        }
+    }
+    assert!(well > 0 && well < asked / 2, "{well} of {asked}");
+    // Places that are given here and not yet shown there count too, and so does an author of this minute.
+    let mut e = Evening::quiet("places");
+    e.place("a");
+    e.place("b");
+    assert_eq!(e.line("pc: "), "well");
+    e.place("c");
+    assert_eq!(e.line("pc: "), "busy");
+    let mut e = Evening::quiet("orphan");
+    std::fs::create_dir_all(e.dir.join("pc-places")).unwrap();
+    std::fs::write(e.dir.join("pc-places/left"), "implementer").unwrap();
+    assert_eq!(e.line("pc: "), "well");
+    assert!(e.dir.join("pc-places/left").exists(), "it removes nothing");
+    std::fs::write(e.dir.join("pc-author-placed"), format!("{EVENING}\n")).unwrap();
+    assert_eq!(e.line("pc: "), "busy");
+    std::fs::write(e.dir.join("pc-places"), "").unwrap_or_else(|_| {
+        std::fs::remove_dir_all(e.dir.join("pc-places")).unwrap();
+        std::fs::write(e.dir.join("pc-places"), "").unwrap();
+    });
+    assert_eq!(
+        e.line("pc: "),
+        "not well",
+        "the places given here cannot be read"
+    );
+}
+
+// spec: specs/ap/status.md#R71
+#[test]
+fn r71_no_name_login_or_address_is_printed_from_any_field() {
+    for private in [
+        TESTS,
+        "invented-tests",
+        "Invented-Agents",
+        "CHECKER",
+        "stager",
+        "x-stager-1",
+        "100.64.0.7",
+        "at-100.64.0.7.",
+        "fd7a:115c:a1e0::1",
+        "a@b",
+        "two words",
+        "/home/stager/x.run.json",
+        "",
+    ] {
+        for field in ["role", "model", "record", "state", "key", "effect"] {
+            let mut e = Evening::new("private");
+            let mut more = json!({"host": oid("host", "pc"), "ended_at": "2026-12-31T12:30:00Z", "state": "failed"});
+            let name = if field == "key" {
+                private
+            } else {
+                "run-private"
+            };
+            if ["role", "model", "record", "state"].contains(&field) {
+                more[field] = json!(private);
+            }
+            run_object(&mut e.f, name, "closed", "2026-12-31T12:05:00Z", more);
+            if field == "effect" {
+                let more =
+                    json!({"subject": oid("host", "pc"), "effect": private, "until": private});
+                hold(&mut e.f, "hold-pc", "active", "2026-12-31T12:00:00Z", more);
+            }
+            let lines = e.lines();
+            assert_eq!(lines[6], "orders caught by the gap: 2", "{field} {private}");
+            let hidden = lines[7].contains("(not shown)");
+            assert_eq!(
+                hidden,
+                !["record", "effect"].contains(&field),
+                "{field} {private}: {lines:?}"
+            );
             assert!(
-                lines.iter().any(|l| l.starts_with(label)),
-                "{name}: {label} in {lines:?}"
+                private.is_empty() || !lines.join("\n").contains(private),
+                "{field} {private}: {lines:?}"
             );
         }
+    }
+}
+
+// spec: specs/ap/status.md#R71
+#[test]
+fn r71_it_ends_within_90_seconds_when_every_call_hangs() {
+    // The names answer or not, and the store fails or answers each question late.
+    for (names, store) in [
+        (true, None),
+        (false, None),
+        (true, Some(20)),
+        (true, Some(8)),
+    ] {
+        let mut e = Evening::quiet("hang");
+        e.f.hang = Some(std::time::Instant::now());
+        e.f.slow_store = store.map(std::time::Duration::from_secs);
+        if !names {
+            e.f.pings.clear();
+        }
+        let v = execute(&mut e.f, None, &key("pc")).unwrap();
+        assert!(text_of(&key("pc"), &v).starts_with("pc: not well\n"));
+        let hung = e.f.hung.as_secs();
+        assert!((50..=90).contains(&hung), "{names} {store:?}: {hung}");
     }
 }
 
@@ -6882,7 +7203,7 @@ fn r71_a_pc_that_is_away_is_asked_no_further_and_its_orders_are_named() {
         "now: tests NO ANSWER, agents NO ANSWER, Windows memory NO READING (null)"
     );
     assert_eq!(lines[2], "away: since 12:07");
-    let order = "- implementer gemini-helium-high, started 12:06, running: /invented/try/first.answer.md.run.json";
+    let order = "- implementer gemini-helium-high, started 12:06, running: run-lost";
     assert_eq!(
         lines[5..9],
         [
@@ -6912,8 +7233,6 @@ fn r71_a_pc_that_is_away_is_asked_no_further_and_its_orders_are_named() {
             "now, since when is not known (last heard 12:07)",
         ),
     ] {
-        let mut more = more;
-        more["answered_at"] = json!("2026-12-31T12:07:30Z");
         e.contact(more);
         assert_eq!(e.line("away: "), said);
     }
@@ -6924,7 +7243,6 @@ fn r71_a_pc_that_is_away_is_asked_no_further_and_its_orders_are_named() {
 // spec: specs/ap/status.md#R71
 #[test]
 fn r71_the_last_absence_is_told_as_far_as_it_was_watched() {
-    let mut e = Evening::quiet("absence");
     let gap = |restarted: Value| json!({"from": "2026-12-30T23:30:00Z", "to": "2026-12-31T03:21:00Z", "restarted": restarted});
     for (more, said) in [
         (
@@ -6957,58 +7275,50 @@ fn r71_the_last_absence_is_told_as_far_as_it_was_watched() {
             "not in the last 24 hours",
         ),
     ] {
+        let mut e = Evening::quiet("absence");
         e.contact(more);
         assert_eq!(e.line("away: "), said);
     }
-    e.contact(json!({"battery": 9, "mains": false}));
-    assert_eq!(e.line("battery: "), "9 %, NOT charging, read 12:52");
 }
 
 // spec: specs/ap/status.md#R71
 #[test]
 fn r71_the_store_is_not_believed_about_a_run_whose_ap_run_is_gone() {
     let mut e = Evening::quiet("orders");
-    let on_pc = |record: &str| json!({"host": oid("host", "pc"), "record": record});
-    for (k, started) in [("lives", "12:40"), ("gone", "12:41"), ("ended", "12:42")] {
-        let record = format!("/invented/{k}.run.json");
-        run_object(
-            &mut e.f,
-            k,
-            "running",
-            &format!("2026-12-31T{started}:00Z"),
-            on_pc(&record),
-        );
-    }
-    e.record("/invented/lives.run.json", 77, "running");
-    e.record("/invented/gone.run.json", 1, "running");
-    e.record("/invented/ended.run.json", 1, "failed");
-    let lines = e.lines();
+    e.order("lives", "2026-12-31T12:40:00Z", 77, "running");
+    e.order("gone", "2026-12-31T12:41:00Z", 1, "running");
+    e.order("ended", "2026-12-31T12:42:00Z", 1, "failed");
+    // Lost days ago, and never closed in the store.
+    e.order("old", "2026-12-28T09:00:00Z", 1, "running");
+    let old = "- implementer invented-model, started 12-28 09:00, lost (its ap run is gone): old";
+    let gone = "- implementer invented-model, started 12:41, lost (its ap run is gone): gone";
     assert_eq!(
-        lines[5..8],
+        e.lines()[5..11],
         [
             "orders there now: 1",
-            "- implementer invented-model, started 12:40, running: /invented/lives.run.json",
+            "- implementer invented-model, started 12:40, running: lives",
             "orders caught by the gap: none",
+            "other lost orders: 2",
+            old,
+            gone,
         ]
     );
-    // All three are judged by their records when a gap may have caught them.
-    e.contact(json!({}));
+    // All are judged by their records when a gap may have caught them; what was lost days ago was not caught today.
+    e.contact(json!({"last_gap": {"from": "2026-12-31T12:07:30Z", "to": "2026-12-31T12:51:38Z", "restarted": false}}));
     let lines = e.lines();
     assert_eq!(lines[7], "orders caught by the gap: 3");
-    assert!(
-        lines[9].ends_with("12:41, lost (its ap run is gone): /invented/gone.run.json"),
-        "{lines:?}"
+    assert_eq!(lines[9], gone);
+    assert_eq!(
+        lines[10],
+        "- implementer invented-model, started 12:42, failed: ended"
     );
-    assert!(
-        lines[10].ends_with("12:42, failed: /invented/ended.run.json"),
-        "{lines:?}"
-    );
+    assert_eq!(lines[11..13], ["other lost orders: 1", old]);
     // The runs are asked by required properties only.
     let asked: Vec<&Value> = e.f.calls.iter().map(|c| &c.1["where"]["all"]).collect();
     assert_eq!(asked[1], &json!([{"eq": ["status", "running"]}]));
     assert_eq!(
-        asked[2],
-        &json!([{"ge": ["started_at", "2026-12-30T12:07:30Z"]}])
+        asked.last().unwrap(),
+        &&json!([{"ge": ["started_at", "2026-12-30T12:07:30Z"]}])
     );
 }
 
