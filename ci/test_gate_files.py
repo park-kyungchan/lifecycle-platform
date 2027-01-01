@@ -36,7 +36,6 @@ LEFT_OUT_ON_PURPOSE = {
         "in content/skills/lead/scripts/lead-review; nearly every change touches them, and a line for each "
         "would make the answers a formality"
     ),
-    "docs/designs/lifecycle.md": "doc under test by ci/test_design_page.py, not a check",
     "docs/designs/drive-ultra-consolidation.md": "design doc listed as a no_test path in ci/test_ci_lists.py, not a check",
     "docs/runbooks/ap-pg.md": "runbook doc checked by ci/test_ap_academy_move.py, ci/test_ap_pg.py, ci/test_ops_drill_disk.py, and ci/test_private_database.py, not a check",
     "docs/runbooks/recover-host.md": "runbook doc checked by ci/test_ap_pg.py, not a check",

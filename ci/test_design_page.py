@@ -1,5 +1,5 @@
-"""Tests that the table of facts in docs/designs/lifecycle.md names only places that exist, and that no text sends an
-agent to a design that page has ended."""
+"""Tests that the table of facts in docs/designs/lifecycle.md names only places that exist, and that no
+instruction, specification or document sends an agent to a design that this page has ended."""
 import json
 import re
 import unittest
@@ -50,6 +50,8 @@ def faults(page: str, repo: Path, known: set[str]) -> list[str]:
             out.append(f"{row[0]}: a fact, its decider and its reader must be named")
             continue
         places = re.findall(r"`([^`]+)`", row[2])
+        if re.sub(r"`[^`]+`|[\s,]", "", row[2]):
+            out.append(f"{row[0]}: a place stands in backticks, and nothing else in its cell")
         if not places and not row[4]:
             out.append(f"{row[0]}: names no place and does not say what is not there yet")
         out += [f"{row[0]}: no such place: {p}" for p in places if not place_exists(p, repo, known)]
@@ -75,9 +77,10 @@ class DesignPage(unittest.TestCase):
 
     def test_a_row_without_decider_or_place_is_found(self) -> None:
         row = "| A new fact | | `request.words` | the Lead | |"
-        bare = "| A new fact | the Lead | somewhere | the Lead | |"
+        bare = "| A new fact | the Lead | | the Lead | |"
+        prose = "| A new fact | the Lead | somewhere | the Lead | soon (3) |"
         mark = "| --- | --- | --- | --- | --- |"
-        for planted in (row, bare):
+        for planted in (row, bare, prose):
             self.assertEqual(len(faults(self.page.replace(mark, mark + "\n" + planted), REPO, self.known)), 1)
 
     def test_agents_are_sent_to_the_page_and_to_no_ended_design(self) -> None:
@@ -88,7 +91,9 @@ class DesignPage(unittest.TestCase):
         sent = []
         for top in TEXTS:
             base = REPO / top
-            for path in [base] if base.is_file() else sorted(base.rglob("*.md")):
+            paths = [base] if base.is_file() else sorted(base.rglob("*.md"))
+            self.assertTrue(paths, f"{top} is gone or holds no text: name what took its place")
+            for path in paths:
                 if path.relative_to(REPO).as_posix() != PAGE:
                     text = path.read_text(encoding="utf-8")
                     sent += [f"{path.relative_to(REPO)}: {name}" for name in ENDED if name in text]
