@@ -488,7 +488,7 @@ pub(super) fn environment(s: &impl System) -> Vec<(String, String)> {
         .collect()
 }
 /// One `tailscale` call through the port: its standard output when it succeeded.
-fn call(s: &mut impl System, words: &[&str], ms: u64) -> Option<Vec<u8>> {
+pub(crate) fn call(s: &mut impl System, words: &[&str], ms: u64) -> Option<Vec<u8>> {
     let (program, args) = through_env(s, words);
     let reply = s.call(&program, &args, &Value::Null, ms).ok()?;
     reply.success.then_some(reply.stdout)
@@ -502,8 +502,21 @@ fn key_of(cwd: &str) -> String {
         .unwrap_or_else(|| cwd.to_owned());
     digest(real.as_bytes())[..16].to_owned()
 }
-fn host_of(ssh: &str) -> &str {
+pub(crate) fn host_of(ssh: &str) -> &str {
     ssh.split_once('@').map_or("", |(_, h)| h)
+}
+/// Whether the machine of `ssh` answers one `tailscale ping` within 10 seconds (R58).
+pub(crate) fn pings(s: &mut impl System, ssh: &str) -> bool {
+    let ping = [
+        "ping",
+        "--c",
+        "1",
+        "--timeout",
+        "10s",
+        "--until-direct=false",
+        host_of(ssh),
+    ];
+    call(s, &ping, 12_000).is_some()
 }
 
 /// What the probe printed (R58).
@@ -1006,16 +1019,7 @@ fn decide(
         Some(true) => return Place::Here("pc_held"),
         None => return Place::Here("pc_hold_unread"),
     }
-    let ping = [
-        "ping",
-        "--c",
-        "1",
-        "--timeout",
-        "10s",
-        "--until-direct=false",
-        host_of(&stages.ssh),
-    ];
-    if call(s, &ping, 12_000).is_none() {
+    if !pings(s, &stages.ssh) {
         return Place::Here("pc_unreachable");
     }
     let key = key_of(&q.cwd);
@@ -1656,7 +1660,7 @@ pub(super) fn aside(s: &impl System, nonce: &str) -> PathBuf {
     owed_dir(s).join(format!("{nonce}.patch"))
 }
 /// The directory of those files, beside the egress log.
-fn owed_dir(s: &impl System) -> PathBuf {
+pub(crate) fn owed_dir(s: &impl System) -> PathBuf {
     Path::new(&proxy::log_path(s)).with_file_name("pc-patches")
 }
 /// Creates, locks, writes and syncs one debt file and its directory; removes the file it created

@@ -100,6 +100,16 @@ struct F {
     /// What Git says of a worktree: its commits that are not in main, and its changed files.
     trees: BTreeMap<String, (&'static str, &'static str)>,
     git_seen: Vec<Vec<String>>,
+    /// The names whose `tailscale ping` is answered, the logins whose `tailscale ssh` is, whether `tailscale` of this
+    /// host works, and the words of every call of it.
+    pings: BTreeSet<String>,
+    doors: BTreeSet<String>,
+    tailscale: bool,
+    tailscale_seen: Vec<Vec<String>>,
+    /// The environment of the process; none is the real one.
+    env: Option<Vec<(String, String)>>,
+    /// A file that is there and that may not be read.
+    forbidden: Option<String>,
 }
 impl F {
     fn empty() -> Self {
@@ -136,6 +146,12 @@ impl F {
             home: None,
             trees: BTreeMap::new(),
             git_seen: vec![],
+            pings: BTreeSet::new(),
+            doors: BTreeSet::new(),
+            tailscale: true,
+            tailscale_seen: vec![],
+            env: None,
+            forbidden: None,
         }
     }
     fn put(&mut self, kind: &str, key: &str, fields: Value) {
@@ -490,6 +506,33 @@ impl System for F {
                 other => panic!("unexpected git call: {other:?}"),
             }
         }
+        if program == "/usr/bin/env" {
+            let at = args.iter().position(|a| a == "tailscale").unwrap();
+            let known = ["PATH=", "HOME=", "USER=", "LOGNAME="];
+            let clean = args[1..at]
+                .iter()
+                .all(|a| known.iter().any(|k| a.starts_with(k)));
+            assert!(args[0] == "-i" && clean, "{args:?}");
+            let words = args[at + 1..].to_vec();
+            self.tailscale_seen.push(words.clone());
+            let success = self.tailscale
+                && match words[0].as_str() {
+                    "ping" => self.pings.contains(words.last().unwrap()),
+                    "ssh" => self.doors.contains(&words[1]),
+                    "status" => true,
+                    other => panic!("tailscale {other}"),
+                };
+            let stdout = match words[0].as_str() {
+                "ssh" if success => b"ap-ok\n".to_vec(),
+                _ => vec![],
+            };
+            return Ok(Reply {
+                success,
+                exit: Some(i32::from(!success)),
+                bytes: stdout.clone(),
+                stdout,
+            });
+        }
         assert_eq!(program, "ont", "only the store is called");
         let mut args = args.to_vec();
         let store = args.iter().position(|a| a == "--store").map(|i| {
@@ -536,6 +579,9 @@ impl System for F {
     }
     fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
         self.reads.borrow_mut().push(path.to_owned());
+        if self.forbidden.as_deref() == Some(path) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         match self.files.get(path) {
             Some(t) => Ok(t.clone().into_bytes()),
             None => Err(std::io::ErrorKind::NotFound.into()),
@@ -560,6 +606,20 @@ impl System for F {
     }
     fn proc_stat(&self, pid: u64) -> std::io::Result<Option<(char, u64)>> {
         Ok((pid == 41).then_some(('S', 77)))
+    }
+    fn boot_id(&self) -> Option<String> {
+        Some("invented-boot".to_owned())
+    }
+    fn machine_id(&self) -> Option<String> {
+        Some("invented-machine".to_owned())
+    }
+    fn pid_ns(&self) -> Option<String> {
+        Some("pid:[1]".to_owned())
+    }
+    fn environment(&self) -> Vec<(String, String)> {
+        self.env
+            .clone()
+            .unwrap_or_else(|| std::env::vars().collect())
     }
     fn wall(&self) -> std::time::SystemTime {
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(self.now)
@@ -6448,4 +6508,565 @@ fn r14_intent_shown_read_list_matches_old_way_in_one_call() {
         strs(&column(&new_v["requests"], "request")),
         ["q-routed", "q-sub"]
     );
+}
+
+// `ap status pc` (R71). The evening of 2026-12-31, with invented names: the PC was away from 12:07 to 12:51, and one
+// order of an author was running on it.
+
+/// 2026-12-31T12:52:40Z.
+const EVENING: u64 = 1798721560;
+const TESTS: &str = "checker@invented-tests";
+const AGENTS: &str = "stager@invented-agents";
+const POLICY: &str = "/invented/policy.json";
+const CONTACT: &str = "/invented/guard/contact.json";
+const LOST: &str = "/invented/try/first.answer.md.run.json";
+
+struct Evening {
+    f: F,
+    dir: std::path::PathBuf,
+}
+impl Drop for Evening {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+fn pc_policy() -> Value {
+    json!({"hosts": {"pc": {"ssh": TESTS, "work": "/invented/checks", "busy_load": 0.8,
+        "stages": {"ssh": AGENTS, "work": "/invented/stages"},
+        "windows": {"target": "/invented/target.json", "min_free_mb": 1024}}}})
+}
+impl Evening {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("ap-status-pc.{}.{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pc-patches")).unwrap();
+        let at = |file: &str| dir.join(file).to_str().unwrap().to_owned();
+        let mut f = F::empty();
+        f.now = EVENING;
+        f.policy = Some(POLICY.to_owned());
+        f.files.insert(POLICY.to_owned(), pc_policy().to_string());
+        f.env = Some(vec![
+            ("PATH".to_owned(), "/invented/bin".to_owned()),
+            ("INVENTED_SECRET".to_owned(), "not passed on".to_owned()),
+            (
+                "AP_BATTERY_STATE_DIR".to_owned(),
+                "/invented/guard".to_owned(),
+            ),
+            ("AP_PC_MEMORY_FILE".to_owned(), at("windows.json")),
+            ("AP_EGRESS_LOG".to_owned(), at("egress.jsonl")),
+        ]);
+        f.pings = ["invented-tests", "invented-agents"]
+            .map(str::to_owned)
+            .into();
+        f.doors = [TESTS, AGENTS].map(str::to_owned).into();
+        // The order that the PC took with it: the store still calls it running, its `ap run` is gone.
+        run_object(
+            &mut f,
+            "run-lost",
+            "running",
+            "2026-12-31T12:06:10Z",
+            json!({"runtime": "agy", "model": "gemini-helium-high", "host": oid("host", "pc"), "record": LOST}),
+        );
+        // Its second run on this server, and an order of the PC that ended before.
+        let here = json!({"state": "ok", "ended_at": "2026-12-31T12:27:22Z", "host": oid("host", "local")});
+        run_object(&mut f, "run-here", "closed", "2026-12-31T12:21:30Z", here);
+        let before =
+            json!({"state": "ok", "ended_at": "2026-12-31T11:40:00Z", "host": oid("host", "pc")});
+        run_object(
+            &mut f,
+            "run-before",
+            "closed",
+            "2026-12-31T11:20:00Z",
+            before,
+        );
+        let mut evening = Self { f, dir };
+        evening.contact(json!({}));
+        evening.record(LOST, 1, "running");
+        evening.windows("2026-12-31T12:52:00Z", Value::Null);
+        evening.debt(
+            "one.json",
+            &json!({"ssh": AGENTS, "out": "/invented/try/first.answer.md"}).to_string(),
+        );
+        evening
+    }
+    /// An hour in which nothing is wrong.
+    fn quiet(name: &str) -> Self {
+        let mut e = Self::new(name);
+        e.f.objects
+            .remove(&("run".to_owned(), "run-lost".to_owned()));
+        e.contact(json!({"last_gap": null}));
+        e.windows("2026-12-31T12:52:00Z", json!(5120));
+        std::fs::remove_file(e.dir.join("pc-patches/one.json")).unwrap();
+        e
+    }
+    fn contact(&mut self, more: Value) {
+        let mut c = json!({"asked_at": "2026-12-31T12:52:39Z", "answered_at": "2026-12-31T12:52:39Z",
+            "watching_since": "2026-12-28T13:20:00Z", "boot_id": "b", "battery": 61, "mains": true,
+            "last_gap": {"from": "2026-12-31T12:07:30Z", "to": "2026-12-31T12:51:38Z", "restarted": false}});
+        for (k, v) in more.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        self.f.files.insert(CONTACT.to_owned(), c.to_string());
+    }
+    /// A record whose `ap run` lives when `ticks` is 77, the start of the one process there is.
+    fn record(&mut self, path: &str, ticks: u64, state: &str) {
+        let driver = json!({"pid": 41, "start_ticks": ticks, "boot_id": "invented-boot",
+            "machine_id": "invented-machine", "pid_ns": "pid:[1]"});
+        let record = json!({"state": state, "driver": driver, "end": "2026-12-31T12:20:00Z"});
+        self.f.files.insert(path.to_owned(), record.to_string());
+    }
+    fn windows(&self, at: &str, free: Value) {
+        let text = json!({"at": at, "free_mb": free}).to_string();
+        std::fs::write(self.dir.join("windows.json"), text).unwrap();
+    }
+    fn debt(&self, name: &str, text: &str) {
+        std::fs::write(self.dir.join("pc-patches").join(name), text).unwrap();
+    }
+    fn held(&mut self) {
+        let more = json!({"subject": oid("host", "pc"), "effect": format!("Work on {TESTS}\nis held"),
+            "until": "the PC has mains power"});
+        hold(
+            &mut self.f,
+            "hold-pc",
+            "active",
+            "2026-12-31T12:00:00Z",
+            more,
+        );
+    }
+    fn lines(&mut self) -> Vec<String> {
+        self.f.tailscale_seen.clear();
+        let v = run(&mut self.f, &key("pc"));
+        let out = text_of(&key("pc"), &v);
+        for private in [
+            TESTS,
+            AGENTS,
+            "invented-tests",
+            "invented-agents",
+            "checker",
+            "stager",
+            "target.json",
+        ] {
+            assert!(!out.contains(private), "{private} in {out}");
+        }
+        assert!(
+            self.f.calls.iter().all(|c| c.0[0] == "search"),
+            "it only reads"
+        );
+        out.lines().map(str::to_owned).collect()
+    }
+    fn line(&mut self, label: &str) -> String {
+        let lines = self.lines();
+        let mut mine = lines.iter().filter_map(|l| l.strip_prefix(label));
+        mine.next()
+            .unwrap_or_else(|| panic!("{label} in {lines:?}"))
+            .to_owned()
+    }
+}
+
+// spec: specs/ap/status.md#R71
+#[test]
+fn r71_the_evening_of_the_gap_is_told_word_for_word() {
+    let mut e = Evening::new("evening");
+    assert_eq!(
+        e.lines(),
+        [
+            "pc: not well",
+            "now: tests answer, agents answer, Windows memory NO READING (null)",
+            "away: from 12:07 to 12:51 (44 min), not restarted",
+            "battery: 61 %, charging, read 12:52",
+            "watched: yes, last asked 12:52",
+            "orders there now: none",
+            "orders caught by the gap: 1",
+            "- implementer gemini-helium-high, started 12:06, lost (its ap run is gone): /invented/try/first.answer.md.run.json",
+            "patches still on the PC: 1",
+            "held: no",
+            "do: look why Windows gives no reading; read the caught orders",
+        ]
+    );
+    assert_eq!(
+        e.f.tailscale_seen
+            .iter()
+            .map(|w| w[0].as_str())
+            .collect::<Vec<_>>(),
+        ["ping", "ssh", "ping", "ssh"]
+    );
+}
+
+// spec: specs/ap/status.md#R71
+#[test]
+fn r71_the_first_line_has_four_forms() {
+    let mut e = Evening::quiet("well");
+    assert_eq!(
+        e.lines(),
+        [
+            "pc: well",
+            "now: tests answer, agents answer, Windows memory 5120 MB free",
+            "away: not in the last 24 hours",
+            "battery: 61 %, charging, read 12:52",
+            "watched: yes, last asked 12:52",
+            "orders there now: none",
+            "orders caught by the gap: none",
+            "patches still on the PC: none",
+            "held: no",
+            "do: nothing",
+        ]
+    );
+    e.f.doors.remove(AGENTS);
+    assert_eq!(
+        e.lines()[..2],
+        [
+            "pc: not well",
+            "now: tests answer, agents NO ANSWER, Windows memory 5120 MB free"
+        ]
+    );
+    // A hold goes before what is not well, and an absence before a hold.
+    e.held();
+    assert_eq!(e.line("pc: "), "held");
+    assert_eq!(
+        e.line("held: "),
+        "Work on the PC is held (until: the PC has mains power)"
+    );
+    e.f.pings.clear();
+    assert_eq!(e.line("pc: "), "away");
+    // A hold on another host, or one that is over, holds nothing here.
+    let mut e = Evening::quiet("other-hold");
+    hold(
+        &mut e.f,
+        "h-a",
+        "active",
+        "2026-12-31T12:00:00Z",
+        json!({"subject": oid("host", "cloud")}),
+    );
+    hold(
+        &mut e.f,
+        "h-b",
+        "lifted",
+        "2026-12-31T12:00:00Z",
+        json!({"subject": oid("host", "pc")}),
+    );
+    assert_eq!(e.line("pc: "), "well");
+}
+
+// spec: specs/ap/status.md#R71
+#[test]
+fn r71_a_silent_or_broken_source_is_said_and_never_taken_for_well() {
+    type Fault = fn(&mut Evening);
+    let faults: [(&str, Fault, &str); 15] = [
+        (
+            "stopped",
+            |e| e.contact(json!({"asked_at": "2026-12-31T11:52:00Z"})),
+            "watched: NO, last asked 11:52",
+        ),
+        (
+            "absent",
+            |e| drop(e.f.files.remove(CONTACT)),
+            "watched: NO, nothing is written down yet",
+        ),
+        (
+            "broken",
+            |e| drop(e.f.files.insert(CONTACT.into(), "{".into())),
+            "watched: NO, what it wrote down cannot be read",
+        ),
+        (
+            "forbidden",
+            |e| e.f.forbidden = Some(CONTACT.into()),
+            "watched: NO, what it wrote down cannot be read",
+        ),
+        (
+            "ahead",
+            |e| e.contact(json!({"asked_at": "2026-12-31T14:00:00Z"})),
+            "watched: NO, last asked 14:00",
+        ),
+        (
+            "no-answer-yet",
+            |e| {
+                e.contact(json!({"answered_at": null, "battery": null, "mains": null, "watching_since": "2026-12-31T12:51:00Z"}))
+            },
+            "battery: not known",
+        ),
+        (
+            "unheard",
+            |e| e.contact(json!({"answered_at": "2026-12-31T12:40:00Z"})),
+            "away: from 12:40 until just now, or the battery guard gets no answer",
+        ),
+        (
+            "tests",
+            |e| assert!(e.f.doors.remove(TESTS)),
+            "now: tests NO ANSWER, agents answer, Windows memory 5120 MB free",
+        ),
+        (
+            "tailscale",
+            |e| e.f.tailscale = false,
+            "now: tests NOT ASKED, agents NOT ASKED, the network of this server (tailscale) DOES NOT WORK, Windows memory 5120 MB free",
+        ),
+        (
+            "windows-absent",
+            |e| std::fs::remove_file(e.dir.join("windows.json")).unwrap(),
+            "now: tests answer, agents answer, Windows memory NO READING (absent)",
+        ),
+        (
+            "windows-stale",
+            |e| e.windows("2026-12-31T12:00:00Z", json!(5120)),
+            "now: tests answer, agents answer, Windows memory NO READING (stale)",
+        ),
+        (
+            "store",
+            |e| e.f.refuse = Some(("search", json!({"code": "store_failure"}))),
+            "held: not known (the store does not answer)",
+        ),
+        (
+            "runs",
+            |e| e.f.refuse_search = Some(("run", json!({"code": "store_failure"}))),
+            "orders there now: not known (the store does not answer)",
+        ),
+        (
+            "debt",
+            |e| e.debt("two.json", "{"),
+            "patches still on the PC: 0, and 1 not known (the file cannot be read)",
+        ),
+        (
+            "record",
+            |e| {
+                let more = json!({"host": oid("host", "pc"), "record": "/invented/none.run.json"});
+                run_object(
+                    &mut e.f,
+                    "run-unread",
+                    "running",
+                    "2026-12-31T12:45:00Z",
+                    more,
+                );
+            },
+            "- implementer invented-model, started 12:45, not known whether it runs (its record cannot be read): /invented/none.run.json",
+        ),
+    ];
+    for (name, fault, said) in faults {
+        let mut e = Evening::quiet(name);
+        fault(&mut e);
+        let lines = e.lines();
+        assert_eq!(lines[0], "pc: not well", "{name}: {lines:?}");
+        assert!(lines.iter().any(|l| l == said), "{name}: {lines:?}");
+        assert!(
+            lines.last().is_some_and(|l| l.starts_with("do: ")),
+            "{name}: {lines:?}"
+        );
+        // A source that fails takes no other line with it.
+        for label in [
+            "now: ",
+            "away: ",
+            "battery: ",
+            "watched: ",
+            "orders there now: ",
+            "orders caught",
+            "patches",
+            "held: ",
+        ] {
+            assert!(
+                lines.iter().any(|l| l.starts_with(label)),
+                "{name}: {label} in {lines:?}"
+            );
+        }
+    }
+}
+
+// spec: specs/ap/status.md#R71
+#[test]
+fn r71_a_pc_that_is_away_is_asked_no_further_and_its_orders_are_named() {
+    let mut e = Evening::new("away");
+    e.f.pings.clear();
+    e.contact(json!({"answered_at": "2026-12-31T12:07:30Z", "last_gap": null}));
+    e.record(LOST, 77, "running");
+    let lines = e.lines();
+    assert_eq!(lines[0], "pc: away");
+    assert_eq!(
+        lines[1],
+        "now: tests NO ANSWER, agents NO ANSWER, Windows memory NO READING (null)"
+    );
+    assert_eq!(lines[2], "away: since 12:07");
+    let order = "- implementer gemini-helium-high, started 12:06, running: /invented/try/first.answer.md.run.json";
+    assert_eq!(
+        lines[5..9],
+        [
+            "orders there now: 1",
+            order,
+            "orders caught by the gap: 1",
+            order
+        ]
+    );
+    assert_eq!(
+        lines.last().unwrap(),
+        "do: look whether the PC is on and has network"
+    );
+    assert!(
+        e.f.tailscale_seen.iter().all(|w| w[0] != "ssh"),
+        "{:?}",
+        e.f.tailscale_seen
+    );
+    // Nobody watched at the time: no start is invented.
+    for (more, said) in [
+        (
+            json!({"watching_since": "2026-12-31T12:30:00Z"}),
+            "since 12:30 or earlier",
+        ),
+        (
+            json!({"asked_at": "2026-12-31T12:10:00Z"}),
+            "now, since when is not known (last heard 12:07)",
+        ),
+    ] {
+        let mut more = more;
+        more["answered_at"] = json!("2026-12-31T12:07:30Z");
+        e.contact(more);
+        assert_eq!(e.line("away: "), said);
+    }
+    e.f.files.remove(CONTACT);
+    assert_eq!(e.line("away: "), "now, since when is not known");
+}
+
+// spec: specs/ap/status.md#R71
+#[test]
+fn r71_the_last_absence_is_told_as_far_as_it_was_watched() {
+    let mut e = Evening::quiet("absence");
+    let gap = |restarted: Value| json!({"from": "2026-12-30T23:30:00Z", "to": "2026-12-31T03:21:00Z", "restarted": restarted});
+    for (more, said) in [
+        (
+            json!({"last_gap": gap(json!(true))}),
+            "from 12-30 23:30 to 03:21 (3 h 51 min), restarted",
+        ),
+        (
+            json!({"last_gap": gap(Value::Null)}),
+            "from 12-30 23:30 to 03:21 (3 h 51 min), not known whether it restarted",
+        ),
+        (
+            json!({"last_gap": gap(json!(false)), "watching_since": "2026-12-31T09:00:00Z"}),
+            "from 12-30 23:30 to 03:21 (3 h 51 min), not restarted; not watched all the time until 09:00",
+        ),
+        (
+            json!({"last_gap": gap(json!(false)), "asked_at": "2026-12-31T10:00:00Z"}),
+            "from 12-30 23:30 to 03:21 (3 h 51 min), not restarted; not known since 10:00",
+        ),
+        (
+            json!({"watching_since": "2026-12-31T09:00:00Z", "last_gap": null}),
+            "not since 09:00; before that not known",
+        ),
+        (
+            json!({"asked_at": "2026-12-31T10:00:00Z", "last_gap": null}),
+            "not known since 10:00",
+        ),
+        // An absence that ended more than a day ago is none of today's.
+        (
+            json!({"last_gap": {"from": "2026-12-29T10:00:00Z", "to": "2026-12-29T12:00:00Z", "restarted": true}}),
+            "not in the last 24 hours",
+        ),
+    ] {
+        e.contact(more);
+        assert_eq!(e.line("away: "), said);
+    }
+    e.contact(json!({"battery": 9, "mains": false}));
+    assert_eq!(e.line("battery: "), "9 %, NOT charging, read 12:52");
+}
+
+// spec: specs/ap/status.md#R71
+#[test]
+fn r71_the_store_is_not_believed_about_a_run_whose_ap_run_is_gone() {
+    let mut e = Evening::quiet("orders");
+    let on_pc = |record: &str| json!({"host": oid("host", "pc"), "record": record});
+    for (k, started) in [("lives", "12:40"), ("gone", "12:41"), ("ended", "12:42")] {
+        let record = format!("/invented/{k}.run.json");
+        run_object(
+            &mut e.f,
+            k,
+            "running",
+            &format!("2026-12-31T{started}:00Z"),
+            on_pc(&record),
+        );
+    }
+    e.record("/invented/lives.run.json", 77, "running");
+    e.record("/invented/gone.run.json", 1, "running");
+    e.record("/invented/ended.run.json", 1, "failed");
+    let lines = e.lines();
+    assert_eq!(
+        lines[5..8],
+        [
+            "orders there now: 1",
+            "- implementer invented-model, started 12:40, running: /invented/lives.run.json",
+            "orders caught by the gap: none",
+        ]
+    );
+    // All three are judged by their records when a gap may have caught them.
+    e.contact(json!({}));
+    let lines = e.lines();
+    assert_eq!(lines[7], "orders caught by the gap: 3");
+    assert!(
+        lines[9].ends_with("12:41, lost (its ap run is gone): /invented/gone.run.json"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[10].ends_with("12:42, failed: /invented/ended.run.json"),
+        "{lines:?}"
+    );
+    // The runs are asked by required properties only.
+    let asked: Vec<&Value> = e.f.calls.iter().map(|c| &c.1["where"]["all"]).collect();
+    assert_eq!(asked[1], &json!([{"eq": ["status", "running"]}]));
+    assert_eq!(
+        asked[2],
+        &json!([{"ge": ["started_at", "2026-12-30T12:07:30Z"]}])
+    );
+}
+
+// spec: specs/ap/status.md#R71
+#[test]
+fn r71_the_key_goes_on_without_a_pc_in_the_policy_and_a_broken_policy_is_refused() {
+    let mut e = Evening::quiet("policy");
+    for call in [
+        Call::KeyFull("pc".into()),
+        Call::KeyAll("pc".into()),
+        key("cloud"),
+    ] {
+        assert_eq!(refusal(&mut e.f, &call).code, "unknown_key");
+    }
+    for policy in [Some("{}"), None] {
+        e.f.files.remove(POLICY);
+        if let Some(p) = policy {
+            e.f.files.insert(POLICY.to_owned(), p.to_owned());
+        }
+        assert_eq!(refusal(&mut e.f, &key("pc")).code, "unknown_key");
+    }
+    for broken in ["{", r#"{"hosts": {"pc": {"ssh": "no login"}}}"#] {
+        e.f.files.insert(POLICY.to_owned(), broken.to_owned());
+        assert_eq!(refusal(&mut e.f, &key("pc")).code, "policy_invalid");
+        // Any other key is answered without the policy.
+        assert_eq!(refusal(&mut e.f, &key("cloud")).code, "unknown_key");
+    }
+    assert!(e.f.tailscale_seen.is_empty());
+}
+
+// spec: specs/ap/status.md#R71
+#[test]
+fn r71_the_command_prints_plain_lines_and_ends_0_when_nothing_answers() {
+    let e = Evening::quiet("command");
+    let policy = e.dir.join("policy.json");
+    std::fs::write(&policy, pc_policy().to_string()).unwrap();
+    for args in [vec!["status", "pc"], vec!["status", "pc", "--text"]] {
+        // `PATH` names no program: neither `tailscale` nor the store answers.
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ap"))
+            .args(&args)
+            .env("PATH", "/nonexistent")
+            .env("AP_CALLS_LOG", "")
+            .env("AP_POLICY_FILE", &policy)
+            .env("AP_BATTERY_STATE_DIR", e.dir.join("none"))
+            .env("AP_PC_MEMORY_FILE", e.dir.join("none.json"))
+            .env("AP_EGRESS_LOG", e.dir.join("egress.jsonl"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{said}");
+        assert!(
+            said.starts_with("pc: not well\nnow: tests NOT ASKED, agents NOT ASKED, "),
+            "{said}"
+        );
+        assert!(
+            said.contains("\nheld: not known (the store does not answer)\n"),
+            "{said}"
+        );
+    }
 }
