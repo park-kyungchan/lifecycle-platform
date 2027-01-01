@@ -26,7 +26,12 @@ names = ask("""SELECT '"' || n.nspname || '"."' || c.relname || '"' FROM pg_clas
   WHERE c.relkind IN ('r', 'p') AND c.relpersistence <> 't' AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')""")
 have = {t: int(ask(f"SELECT count(*) FROM {t}")[0]) for t in names}
 wrong = sorted(t for t in want.keys() | have.keys() if want.get(t) != have.get(t))
-print("equal" if want and not wrong else "DIFFERS", len(want), "tables", wrong)
+if want and not wrong:
+    print("equal", len(want), "tables", wrong)
+else:
+    print("DIFFERS", len(want), "tables", wrong)
+    for t in wrong:
+        print(f"  {t}: dump={want.get(t, 'missing')} db={have.get(t, 'missing')}")
 sys.exit(1 if wrong or not want else 0)
 PY
   install -d -m 700 "$A"
@@ -36,13 +41,13 @@ PY
 
 `$A/roles.json` is in no repository and no copy: take `deploy/roles.json` and add `attest_verifier` and `academy_runner` to `uid:0` (mode 0644). Then `install -m 644 host/etc/agent-platform/backup-academy.json /etc/agent-platform/`.
 
-Read back: the block says `equal` and `"ok":true`. It counts the tables of `academy` itself against the dump's own counts, before the marker stands, because a function called through `ont` adds a row to `fn_calls`. At `DIFFERS`, or when the dump holds no `academy.counts.json`, the block stops and writes no marker: stop and give the Lead the two counts. The newer dump stays on the remote. Whether it holds after all, or the next older one is taken, is the Lead's decision; `ap-pg restore` wants an empty database, so for another dump the Lead first drops `academy`, which holds this failed copy alone: `docker exec --user postgres ap-pg psql -U postgres -c 'DROP DATABASE academy WITH (FORCE)'`.
+Read back: the block says `equal` and `"ok":true`. It counts the tables of `academy` itself against the dump's own counts, before the marker stands, because a function called through `ont` adds a row to `fn_calls`. At `DIFFERS`, or when the dump holds no `academy.counts.json`, the block stops and writes no marker: stop and give the Lead the two counts. The newer dump stays on the remote. Whether it holds after all, or the next older one is taken, is the Lead's decision; `ap-pg restore` wants an empty database, so for another dump the Lead first drops `academy`, which holds this failed copy alone: `docker exec --user postgres ap-pg psql -U postgres -c 'DROP DATABASE academy WITH (FORCE)'`. If the Lead decides that the dump holds, do not repeat `ap-pg restore` (nor rerun the block, since `ap-pg restore` refuses a filled database). From `/root/workspace/platforms/lifecycle-platform` with `A=/var/lib/ontology-platform/academy`, run the block's last three commands in order: `install -d -m 700 "$A"`, the `printf` that writes `"$A/backend.json"` with `chmod 600 "$A/backend.json"`, and `python3 -I -B scripts/ap-pg private-check`.
 
 ## 3. Work, private rows and host settings
 
 1. `host-state/` was unpacked before step 12 (`recover-host.md`, the command under step 14). Put back by `RESTORE.txt` what it lists for `/etc/agent-platform` (`deliver.json` from here, not from `deploy/`: the two differ), `/etc/host-firewall.d`, `held-paths.json` and the drop-ins; not the two `backend.json`, which step 8 and part 2 wrote, and not `/etc/gitconfig` (part 5). Then clone the repositories that `checkouts` in `deliver.json` names, and those of `host/programs.json`.
 2. That command unpacks nothing else. The work lies in the same archive, `live-copy.tar.gz` beside `extract/`: unpack it whole into an empty 0700 directory and follow steps 2 to 4 of `RESTORE.txt` (`work/`, `archive/`, `bundles/`, `EQUAL.txt`).
-3. The private copies, `vps-private-copy-enc`: for each set the newest `<set>-<stamp>.tar.zst.gpg` (the sets: `copy` in `host/private-copy.json` and each private program of `host/programs.json`). `gpg -d | zstd -d | tar -x -C <empty 0700 directory>`; the paths inside are those below `/`; look, then move. The program `learning` has its only history here.
+3. The private copies, `vps-private-copy-enc`: for each set the newest `<set>-<stamp>.tar.zst.gpg` (the sets: `copy` in `host/private-copy.json`, each private program of `host/programs.json`, and `open-refused` when present). `gpg -d | zstd -d | tar -x -C <empty 0700 directory>`; the paths inside are those below `/`, but for databases: these lie in `db/<file name>`, without their place. `databases` of the set in `host/private-copy.json` names it: the entry that ends in the same file name is where the SQLite file goes, and `db/<database>.pgdump` belongs to the entry `postgres:<container>/<user>/<database>` and goes in with `pg_restore`. Look, then move. The program `learning` has its only history here.
 4. Host settings of `host/deployments/`: slices, cron, update hour, firewall (`nft -c -f` first; it includes `/etc/host-firewall.d/tailnet.nft`). The SSH files and the login path are the owner's, with a second session open.
 5. `gcloud`, `tailscale`, `bun`, Node, `nftables`, `bubblewrap`, `adb` and `cryptsetup` are not in step 1.
 6. Corpus vectors: in no hot dump. `docs/runbooks/ap-pg.md`, "The first use", builds them from a served release of `lifecycle-corpus`.

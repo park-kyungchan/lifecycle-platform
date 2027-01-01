@@ -108,7 +108,7 @@ elif cmd == 'ap':
 elif cmd == 'ont':
     if S.get('ont_rc'): sys.exit(S['ont_rc'])
     if 'ont_raw' in S: print(S['ont_raw']); sys.exit(0)
-    q = json.loads(body or '{}'); rows = S['reviews'] if q.get('object_type') == 'review' else S['merges']
+    q = json.loads(body or '{}'); rows = S.get('runs', []) if q.get('object_type') == 'run' else S['reviews'] if q.get('object_type') == 'review' else S['merges']
     ok = lambda r, w: True if not w else all(ok(r, c) for c in w['all']) if 'all' in w else r.get(w['eq'][0]) == w['eq'][1]
     print(json.dumps({'status': 'ok', 'result': {'basis': {'qualified': True}, 'objects': [{'id': {'object_type': q.get('object_type'), 'native_key': r['key']}, 'head': {'fields': {k: {'value': v} for k, v in r.items()}}} for r in rows if ok(r, q.get('where'))]}}))
 elif cmd == 'git':
@@ -414,6 +414,29 @@ class LeadReviewTest(unittest.TestCase):
         r = self._run(REVIEW, ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", "opus", "--runtime", "claude", "--model", "opus", "--owner-word", "w-1", "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task)], extra=env)
         self.assertEqual(r.returncode, 0, r.stderr)
     # spec: specs/ap/review.md#R16
+    # spec: specs/ap/review.md#R26
+    def test_an_author_that_ap_run_recorded_is_not_declared_as_another(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        row = {"key": "run-1", "trace_id": "branch:o/r#b", "role": "implementer", "model": "gemini-4-neon-high"}
+        cases = [
+            ("opus", [row], "author_not_true"), ("opus", [{**row, "role": "fixer", "model": "gemini-helium-high"}], "author_not_true"), ("sonnet", [row], "author_not_true"),
+            ("gemini-4-neon-high", [row], None),  # the true author: the plan check counts its lines
+            ("opus", [], None), ("opus", [{**row, "trace_id": "branch:o/r#other"}], None), ("opus", [{**row, "trace_id": "branch:o/else#b"}], None),
+            ("opus", [{**row, "role": "reviewer"}], None), ("opus", [{**row, "model": "opus"}], None),
+        ]
+        for author, runs, code in cases:
+            with self.subTest(author=author, runs=runs):
+                self.log.unlink(missing_ok=True); self.cfg["runs"] = runs; self._save()
+                r = self._run(REVIEW, self._rargs(g, "--author-model", author))
+                started = any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap"))
+                if code: self.assertEqual((r.returncode, started), (2, False), r.stderr); self.assertIn(code, r.stderr); self.assertIn(runs[0]["model"], r.stderr)
+                else: self.assertEqual((r.returncode, started), (0, True), r.stderr)
+        for patch in ({"ont_rc": 1}, {"ont_raw": "{}"}, {"ont_raw": "no json"}, {"ont_raw": json.dumps({"result": {"objects": [], "continuation": "more"}})}):
+            with self.subTest(patch=patch):
+                self.log.unlink(missing_ok=True); self.cfg = {k: v for k, v in self.cfg.items() if k not in ("ont_rc", "ont_raw")} | patch; self._save()
+                r = self._run(REVIEW, self._rargs(g, "--author-model", "opus"))
+                self.assertEqual(r.returncode, 2, r.stderr); self.assertIn("author_unread", r.stderr)
+                self.assertFalse(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
     def test_28_gate_unreadable_stops_before_start(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         self.cfg.update({"gate_rc": 3, "gate_error": "gate_files_unread"}); self._save()

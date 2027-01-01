@@ -9003,6 +9003,7 @@ fn record_triage_prints_counts_never_the_text() {
         // api-key, short, .credentials.json and hosts.yml; the link is not followed.
         "credentials_read": 4,
         "credentials_unreadable": 1,
+        "unread": [creds.join("linked").to_string_lossy()],
         "matched_credentials": 0,
     });
     assert_eq!(v, counts);
@@ -9182,9 +9183,15 @@ fn record_triage_reads_the_sign_in_of_codex_behind_its_link() {
         (
             exit,
             &v["matched_credentials"],
-            &v["credentials_unreadable"]
+            &v["credentials_unreadable"],
+            &v["unread"],
         ),
-        (0, &json!(4), &json!(1)),
+        (
+            0,
+            &json!(4),
+            &json!(1),
+            &json!([account.join("auth.json").to_string_lossy()]),
+        ),
         "{v}"
     );
     for (member, opened) in [
@@ -9279,6 +9286,7 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
             ],
             "credentials_read": 4,
             "credentials_unreadable": 0,
+            "unread": [],
             "matched_credentials": 3,
         })
     );
@@ -9381,6 +9389,486 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
         sha(&line),
     ] {
         assert!(!all.contains(&leak), "leaked: {leak}");
+    }
+}
+
+/// A synthetic PEM/OpenSSH private key block built at run time from `kind` and `marker`.
+fn synthetic_private_key(kind: &str, marker: &str) -> String {
+    [
+        "-----BEGIN ",
+        kind,
+        " PRIVATE KEY-----\n",
+        &marker.repeat(6),
+        "\n-----END ",
+        kind,
+        " PRIVATE KEY-----",
+    ]
+    .concat()
+}
+
+/// A synthetic 40-byte `ghp_` token built at run time with a valid base-62 CRC-32 and `tag`.
+fn synthetic_token(tag: &str) -> String {
+    assert_eq!(tag.len(), 3);
+    gh_token_with_crc("p", &format!("{}{tag}", "Tr8Marker".repeat(3)))
+}
+
+// spec: specs/ap/watch.md#R54
+#[test]
+fn record_triage_matches_each_new_credential_place_with_its_label() {
+    let mut f = F::quiet();
+    let now = f.now();
+    let ssh_key = synthetic_private_key("OPENSSH", "Sk1Marker");
+    let pem_key = synthetic_private_key("RSA", "Pm2Marker");
+    let t_pass = synthetic_token("001");
+    let t_hostinger_tok = synthetic_token("002");
+    let t_hostinger_cfg = synthetic_token("003");
+    let t_plugin = synthetic_token("004");
+    let t_cf = synthetic_token("005");
+    let t_anthropic = synthetic_token("006");
+    let t_gemini = synthetic_token("007");
+    let t_adc = synthetic_token("008");
+    let t_adc_bak = synthetic_token("009");
+    let t_legacy_adc = synthetic_token("010");
+    let t_boto = synthetic_token("011");
+    let t_claude_d1 = synthetic_token("012");
+    let t_claude_d2_json = synthetic_token("013");
+    let t_claude_d2_env = synthetic_token("014");
+    let t_pub = synthetic_token("015");
+    let t_depth3 = synthetic_token("016");
+    let t_unnamed = synthetic_token("017");
+
+    let all_secrets = vec![
+        ssh_key.clone(),
+        pem_key.clone(),
+        t_pass.clone(),
+        t_hostinger_tok.clone(),
+        t_hostinger_cfg.clone(),
+        t_plugin.clone(),
+        t_cf.clone(),
+        t_anthropic.clone(),
+        t_gemini.clone(),
+        t_adc.clone(),
+        t_adc_bak.clone(),
+        t_legacy_adc.clone(),
+        t_boto.clone(),
+        t_claude_d1.clone(),
+        t_claude_d2_json.clone(),
+        t_claude_d2_env.clone(),
+        t_pub.clone(),
+        t_depth3.clone(),
+        t_unnamed.clone(),
+    ];
+    let text: String = all_secrets
+        .iter()
+        .map(|s| format!("{}\n", json!({"type": "user", "content": s})))
+        .collect();
+    let rec = put_record(&f, ".claude/projects/-root-work/s1.jsonl", &text, now - 60);
+    f.at(5);
+    f.pass();
+    f.files
+        .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
+    let creds = credentials_dir(&f);
+    set_policy(&mut f, json!({"accounts": {}}));
+
+    // Every new credential place under <home>.
+    let ssh_priv = f.home.join(".ssh/id_ed25519");
+    put_file(&ssh_priv, &format!("{ssh_key}\n"));
+    // .pub must not be read.
+    put_file(&f.home.join(".ssh/id_ed25519.pub"), &format!("{t_pub}\n"));
+    let lead_pem = f.home.join(".config/lead-app/app.pem");
+    put_file(&lead_pem, &format!("{pem_key}\n"));
+    let ap_pass = f.home.join(".config/agent-platform/vault.pass");
+    put_file(&ap_pass, &format!("{t_pass}\n"));
+    let hm_tok = f.home.join(".config/hostinger-mail/token");
+    put_file(&hm_tok, &format!("{t_hostinger_tok}\n"));
+    let hm_cfg = f.home.join(".config/hostinger-mail/config.json");
+    put_file(
+        &hm_cfg,
+        &json!({"smtp_password": t_hostinger_cfg}).to_string(),
+    );
+    let agy_plug = f.home.join(".config/antigravity/plugin-secrets.json");
+    put_file(
+        &agy_plug,
+        &json!({"plugins": {"mail": {"api_secret": t_plugin}}}).to_string(),
+    );
+    let cf_state = f.home.join(".config/cloudflare/state.json");
+    put_file(&cf_state, &json!({"oauth_token": t_cf}).to_string());
+    let anth_cfg = f.home.join(".config/anthropic/configs/prod.json");
+    put_file(&anth_cfg, &json!({"apiKey": t_anthropic}).to_string());
+    let gem_cfg = f.home.join(".config/gemini-api/config.yaml");
+    put_file(&gem_cfg, &format!("api_key: {t_gemini}\n"));
+    let adc = f
+        .home
+        .join(".config/gcloud/application_default_credentials.json");
+    put_file(&adc, &json!({"client_secret": t_adc}).to_string());
+    let adc_bak = f
+        .home
+        .join(".config/gcloud/application_default_credentials.json.bak");
+    put_file(&adc_bak, &json!({"refresh_token": t_adc_bak}).to_string());
+    let legacy_adc = f
+        .home
+        .join(".config/gcloud/legacy_credentials/acct-a/adc.json");
+    put_file(
+        &legacy_adc,
+        &json!({"refresh_token": t_legacy_adc}).to_string(),
+    );
+    let legacy_boto = f
+        .home
+        .join(".config/gcloud/legacy_credentials/acct-a/.boto");
+    put_file(
+        &legacy_boto,
+        &format!("[OAuth2]\ngs_oauth2_refresh_token = {t_boto}\n"),
+    );
+    let claude_d1 = f.home.join(".claude-api/api-key");
+    put_file(&claude_d1, &format!("{t_claude_d1}\n"));
+    let claude_d2_json = f.home.join(".claude-api/sub/cred.json");
+    put_file(
+        &claude_d2_json,
+        &json!({"access_token": t_claude_d2_json}).to_string(),
+    );
+    let claude_d2_env = f.home.join(".claude-api/sub/auth.env");
+    put_file(&claude_d2_env, &format!("API_PASS={t_claude_d2_env}\n"));
+    // Outside depth 2 or without a keyword: must not be read.
+    put_file(
+        &f.home.join(".claude-api/sub/deep/secret.json"),
+        &json!({"api_secret": t_depth3}).to_string(),
+    );
+    put_file(
+        &f.home.join(".claude-api/notes.txt"),
+        &format!("{t_unnamed}\n"),
+    );
+
+    f.reset();
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["credentials_read"], 16, "{v}");
+    assert_eq!(v["credentials_unreadable"], 0, "{v}");
+    assert_eq!(v["unread"], json!([]), "{v}");
+    assert_eq!(v["matched_credentials"], 16, "{v}");
+
+    let expected_labels = [
+        ssh_priv.display().to_string(),
+        lead_pem.display().to_string(),
+        ap_pass.display().to_string(),
+        hm_tok.display().to_string(),
+        format!("{}#smtp_password", hm_cfg.display()),
+        format!("{}#plugins.mail.api_secret", agy_plug.display()),
+        format!("{}#oauth_token", cf_state.display()),
+        format!("{}#apiKey", anth_cfg.display()),
+        format!("{}#api_key", gem_cfg.display()),
+        format!("{}#client_secret", adc.display()),
+        format!("{}#refresh_token", adc_bak.display()),
+        format!("{}#refresh_token", legacy_adc.display()),
+        format!("{}#OAuth2.gs_oauth2_refresh_token", legacy_boto.display()),
+        claude_d1.display().to_string(),
+        format!("{}#access_token", claude_d2_json.display()),
+        format!("{}#API_PASS", claude_d2_env.display()),
+    ];
+    let k_pk = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("private_key", &rec),
+    );
+    let k_gh = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("github_token", &rec),
+    );
+    for (idx, label) in expected_labels.iter().enumerate() {
+        let finding = f.finding(&k("triage", label));
+        assert_eq!(finding["detector"], "watch:triage", "{label}");
+        assert_eq!(finding["kind"], "security", "{label}");
+        assert_eq!(finding["severity"], "urgent", "{label}");
+        assert_eq!(finding["state"], "open", "{label}");
+        assert_eq!(
+            finding["summary"],
+            format!("credential match {label}: rotation owed (1 hits in 1 records)")
+        );
+        let expected_fk = if idx < 2 { &k_pk } else { &k_gh };
+        assert_eq!(
+            finding["evidence"],
+            format!("1 hits in 1 records, of the findings {expected_fk} (1)")
+        );
+    }
+    let triaged_count = f
+        .findings
+        .values()
+        .filter(|o| o["detector"] == "watch:triage")
+        .count();
+    assert_eq!(triaged_count, expected_labels.len());
+
+    // No secret value, marker or digest stands in stdout, findings, or store requests.
+    let mut all = everything(&f, &v);
+    all.push_str(&format!("{:?}", f.batches.borrow()));
+    for secret in &all_secrets {
+        assert!(!all.contains(secret), "leaked secret");
+        assert!(!all.contains(&sha(secret)), "leaked secret digest");
+    }
+    for marker in ["Sk1Marker", "Pm2Marker", "Tr8Marker"] {
+        assert!(!all.contains(marker), "leaked marker {marker}");
+    }
+}
+
+// spec: specs/ap/watch.md#R54
+#[test]
+fn record_triage_filters_new_structured_members_and_skips_pub_files() {
+    let mut f = F::quiet();
+    let now = f.now();
+    let secret = synthetic_token("099");
+    put_record(
+        &f,
+        ".claude/projects/-root-work/s1.jsonl",
+        &format!("{{\"content\":\"use {secret} now\"}}\n"),
+        now - 60,
+    );
+    f.at(5);
+    f.pass();
+    f.files
+        .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
+    let creds = credentials_dir(&f);
+    set_policy(&mut f, json!({"accounts": {}}));
+
+    // Same value under every member so only member names (and .pub exclusion) decide.
+    let adc = f
+        .home
+        .join(".config/gcloud/application_default_credentials.json");
+    put_file(
+        &adc,
+        &json!({
+            "client_id": secret,
+            "account": secret,
+            "token_uri": secret,
+            "private_key_id": secret,
+            "auth_uri": secret,
+            "secrets": {"account_name": secret},
+            "client_secret": secret,
+        })
+        .to_string(),
+    );
+    let gem = f.home.join(".config/gemini-api/config.yaml");
+    put_file(
+        &gem,
+        &format!(
+            "client_id: {secret}\naccount: {secret}\ntoken_uri: {secret}\n\
+             api_key_id: {secret}\napi_key: {secret}\n"
+        ),
+    );
+    let boto = f
+        .home
+        .join(".config/gcloud/legacy_credentials/acct-a/.boto");
+    put_file(
+        &boto,
+        &format!(
+            "[OAuth2]\nclient_id = {secret}\naccount = {secret}\ntoken_uri = {secret}\n\
+             gs_access_key_id = {secret}\ngs_oauth2_refresh_token = {secret}\n"
+        ),
+    );
+    let hm_cfg = f.home.join(".config/hostinger-mail/config.json");
+    put_file(
+        &hm_cfg,
+        &json!({
+            "email": secret,
+            "password_uri": secret,
+            "token_file": secret,
+            "key_path": secret,
+            "tokens": [secret],
+            "imap_pass": secret,
+        })
+        .to_string(),
+    );
+    // An .ssh/*.pub file must not be read at all.
+    let pub_key = f.home.join(".ssh/id_ed25519.pub");
+    put_file(&pub_key, &format!("{secret}\n"));
+    // Old fixed list keeps its exact present treatment (non-secret member names still match).
+    let old_json = creds.join("old.json");
+    put_file(
+        &old_json,
+        &json!({"account": secret, "token_uri": secret}).to_string(),
+    );
+
+    f.reset();
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!(exit, 0, "{v}");
+    // 4 new structured files + 1 old json; .pub was not read.
+    assert_eq!(v["credentials_read"], 5, "{v}");
+    assert_eq!(v["credentials_unreadable"], 0, "{v}");
+    assert_eq!(v["unread"], json!([]), "{v}");
+    assert_eq!(v["matched_credentials"], 7, "{v}");
+
+    for (label, opened) in [
+        (format!("{}#client_secret", adc.display()), true),
+        (format!("{}#api_key", gem.display()), true),
+        (
+            format!("{}#OAuth2.gs_oauth2_refresh_token", boto.display()),
+            true,
+        ),
+        (format!("{}#imap_pass", hm_cfg.display()), true),
+        (format!("{}#tokens.0", hm_cfg.display()), true),
+        (format!("{}#token_file", hm_cfg.display()), false),
+        (format!("{}#key_path", hm_cfg.display()), false),
+        (format!("{}#account", old_json.display()), true),
+        (format!("{}#token_uri", old_json.display()), true),
+        (format!("{}#client_id", adc.display()), false),
+        (format!("{}#account", adc.display()), false),
+        (format!("{}#token_uri", adc.display()), false),
+        (format!("{}#private_key_id", adc.display()), false),
+        (format!("{}#auth_uri", adc.display()), false),
+        (format!("{}#secrets.account_name", adc.display()), false),
+        (format!("{}#client_id", gem.display()), false),
+        (format!("{}#account", gem.display()), false),
+        (format!("{}#token_uri", gem.display()), false),
+        (format!("{}#api_key_id", gem.display()), false),
+        (format!("{}#OAuth2.client_id", boto.display()), false),
+        (format!("{}#OAuth2.account", boto.display()), false),
+        (format!("{}#OAuth2.token_uri", boto.display()), false),
+        (format!("{}#OAuth2.gs_access_key_id", boto.display()), false),
+        (pub_key.display().to_string(), false),
+    ] {
+        assert_eq!(
+            f.findings.contains_key(&k("triage", &label)),
+            opened,
+            "{label}"
+        );
+    }
+
+    let mut all = everything(&f, &v);
+    all.push_str(&format!("{:?}", f.batches.borrow()));
+    assert!(!all.contains(&secret), "leaked secret");
+    assert!(!all.contains(&sha(&secret)), "leaked secret digest");
+    assert!(!all.contains("Tr8Marker"), "leaked marker");
+}
+
+// spec: specs/ap/watch.md#R54
+#[test]
+fn record_triage_reports_unread_paths_for_old_and_new_places() {
+    let mut f = F::quiet();
+    let now = f.now();
+    let secret = synthetic_token("088");
+    put_record(
+        &f,
+        ".claude/projects/-root-work/s1.jsonl",
+        &format!("{{\"content\":\"use {secret} now\"}}\n"),
+        now - 60,
+    );
+    f.at(5);
+    f.pass();
+    f.files
+        .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
+    let creds = credentials_dir(&f);
+    set_policy(&mut f, json!({"accounts": {}}));
+
+    let secret_target = f.dir.parent().unwrap().join("secret-target");
+    put_file(&secret_target, &format!("{secret}\n"));
+    let secret_dir = f.dir.parent().unwrap().join("secret-dir");
+    put_file(&secret_dir.join("x.pem"), &format!("{secret}\n"));
+
+    // Old places: a symlink, malformed JSON containing the secret, and a directory where a file should be.
+    let old_link = creds.join("old-link");
+    std::os::unix::fs::symlink(&secret_target, &old_link).unwrap();
+    let old_bad_json = creds.join("broken.json");
+    put_file(&old_bad_json, &format!("{{not-json {secret}"));
+    let old_dir_for_file = f.home.join(".codex/auth.json");
+    std::fs::create_dir_all(&old_dir_for_file).unwrap();
+
+    // New places: a directory where a file should be, symlinks, malformed .bak JSON, >4 MiB file, linked dir.
+    let cf_dir = f.home.join(".config/cloudflare/state.json");
+    std::fs::create_dir_all(&cf_dir).unwrap();
+    let hm_link = f.home.join(".config/hostinger-mail/token");
+    std::fs::create_dir_all(hm_link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&secret_target, &hm_link).unwrap();
+    let ssh_link = f.home.join(".ssh/id_linked");
+    std::fs::create_dir_all(ssh_link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&secret_target, &ssh_link).unwrap();
+    // A symlink ending in .pub is not listed and must not enter unread.
+    std::os::unix::fs::symlink(&secret_target, f.home.join(".ssh/id_ignored.pub")).unwrap();
+    let bad_bak = f
+        .home
+        .join(".config/gcloud/application_default_credentials.json.bak");
+    put_file(&bad_bak, &format!("not json {secret}"));
+    let lead_link = f.home.join(".config/lead-app");
+    std::fs::create_dir_all(lead_link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&secret_dir, &lead_link).unwrap();
+    // Links to directories below the two trees are named, whatever their own name.
+    let gcloud_link = f.home.join(".config/gcloud/legacy_credentials/acct-b");
+    std::fs::create_dir_all(gcloud_link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&secret_dir, &gcloud_link).unwrap();
+    let api_link = f.home.join(".claude-api/work");
+    std::fs::create_dir_all(api_link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&secret_dir, &api_link).unwrap();
+    let huge_pass = f.home.join(".config/agent-platform/huge.pass");
+    std::fs::create_dir_all(huge_pass.parent().unwrap()).unwrap();
+    std::fs::write(&huge_pass, vec![b'A'; 4 * 1024 * 1024 + 1]).unwrap();
+
+    f.reset();
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!(exit, 0, "{v}");
+    let mut expected_unread = vec![
+        old_link.display().to_string(),
+        old_bad_json.display().to_string(),
+        old_dir_for_file.display().to_string(),
+        cf_dir.display().to_string(),
+        hm_link.display().to_string(),
+        ssh_link.display().to_string(),
+        bad_bak.display().to_string(),
+        lead_link.display().to_string(),
+        gcloud_link.display().to_string(),
+        api_link.display().to_string(),
+        huge_pass.display().to_string(),
+    ];
+    expected_unread.sort();
+    assert_eq!(v["unread"], json!(expected_unread), "{v}");
+    assert_eq!(v["credentials_unreadable"], expected_unread.len(), "{v}");
+    // The malformed JSON of an earlier place is named, and compared as a whole as it always was.
+    assert_eq!(v["credentials_read"], 1, "{v}");
+    assert_eq!(v["matched_credentials"], 1, "{v}");
+    let opened = format!("{:?}", f.batches.borrow());
+    assert!(opened.contains("broken.json"), "{opened}");
+
+    let mut all = everything(&f, &v);
+    all.push_str(&format!("{:?}", f.batches.borrow()));
+    assert!(!all.contains(&secret), "leaked secret");
+    assert!(!all.contains(&sha(&secret)), "leaked secret digest");
+    assert!(!all.contains("Tr8Marker"), "leaked marker");
+}
+
+// spec: specs/ap/watch.md#R54
+#[test]
+fn record_triage_reads_an_earlier_place_behind_a_linked_directory_as_before() {
+    let mut f = F::quiet();
+    let now = f.now();
+    let secret = synthetic_token("055");
+    put_record(
+        &f,
+        ".claude/projects/-root-work/s1.jsonl",
+        &format!("{{\"content\":\"use {secret} now\"}}\n"),
+        now - 60,
+    );
+    f.at(5);
+    f.pass();
+    f.files
+        .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
+    let creds = credentials_dir(&f);
+    set_policy(&mut f, json!({"accounts": {}}));
+    let far = f.dir.parent().unwrap().join("far-gh");
+    put_file(
+        &far.join("hosts.yml"),
+        &format!("github.com:\n    oauth_token: {secret}\n"),
+    );
+    // A malformed `.env*.json` of an earlier place gives its lines, as before.
+    put_file(&creds.join(".env.json"), &format!("KEY={secret}\n"));
+    std::fs::create_dir_all(f.home.join(".config")).unwrap();
+    std::os::unix::fs::symlink(&far, f.home.join(".config/gh")).unwrap();
+
+    f.reset();
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["matched_credentials"], 2, "{v}");
+    let env = creds.join(".env.json").display().to_string();
+    assert_eq!(v["unread"], json!([env.clone()]), "{v}");
+    let gh = f.home.join(".config/gh/hosts.yml").display().to_string();
+    for label in [format!("{gh}#github.com.oauth_token"), format!("{env}#KEY")] {
+        assert!(
+            f.findings.contains_key(&k("triage", &label)),
+            "{label}: {v}"
+        );
     }
 }
 

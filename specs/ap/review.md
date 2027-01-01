@@ -82,6 +82,11 @@ Design basis (corpus citations):
   It reads GitHub once for all repositories (one GraphQL query of at most 5 seconds, the first 100 open pull requests of each) and the store only when a green head is found.
   A read that fails gives the one line `ap review: repaired heads that wait for a look were not read (<code>)` (`github_unreadable` for GitHub's answer) and never stops the start.
   Standard output is the same as without this rule; a refusal stays the last line of standard error, and `lead-review` passes the lines before it on to its own standard error.
+- R26: The author that `ap run` recorded.
+  When `--author-model` is no Gemini model, `lead-review` asks the store, before the merge base and any start, for the `run` objects whose `trace_id` is `branch:<repository>#<branch of the pull request>`.
+  One of them with the role `implementer` or `fixer` and a Gemini model ends the call as `author_not_true` (exit 2), which names the models, however that run ended: the rule on plans and the front-end rule ask for the true author, and a wrong name would pass both.
+  A store that does not answer whole ends it as `author_unread`.
+  A branch without such a run keeps the author that the caller names, for a session that works by itself leaves no run of `ap run`.
 
 ## Interface
 

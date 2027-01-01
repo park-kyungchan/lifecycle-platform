@@ -115,6 +115,14 @@ Purpose: the disk of this host keeps room because the records nobody reads any m
   What still `waits for ` a word or a move is in no copy and stays a gap while a regular file in it changed in the last 14 days; only `not copied: ` ends the alarm.
   In a home that the table alone lets the open copy take (one without an older prefix), a directory or file which that copy refuses by its name and which changed in the last 14 days is a gap of that home, with the paths only when the program's `data` is `none`;
   a home of an open program that is not there is one too (`home missing`).
+  On a full run (no `--set`), the tool also builds one set `open-refused` at run time (a name that `copy` may not use, so `--set open-refused` is refused `unknown_set` and `--set` runs make no such set and leave gaps as before) holding every non-credential regular file that the open copy refuses by name inside the homes of programs with `copy` `open` (not covered by `copy` or `left_out`), by the same walk and rules as the gap check but with no age cutoff (skipping `real/`, `.git`, `node_modules`, `target`, `.venv`, `wt`, links, and `__pycache__/` outside a refused directory;
+  credential-like files stay out and are counted in the set's line).
+  When there is no such file (or credential-like files alone) and every directory could be read, no `open-refused` set is made and no line is printed;
+  otherwise it runs through `copy_set` to the same remote with the same permanent retention and `500 MiB` (`MAX_SET_BYTES`) bound after the sets holding no directory named `real` and before those that hold one, and above the bound it is not sent, names up to the three largest paths (paths only for programs with `data: none`;
+  others counted alone) with `set_too_large`, and leaves the run failed.
+  A file copied by `open-refused` in this run is no gap;
+  a credential-like file (still under the 14-day cutoff, so an old one is counted in the set's line and is no gap), an unreadable file, or a failed set stays a gap as before, and so does what lies under `real/` inside a refused directory, which no copy takes.
+  Nothing of the other sets changes: names, order, contents, or output line.
   Each run prints in one line what is in no copy without being a gap by itself: what `left_out` names for `work/` and the archive (but `made again by `), every place there whose `real` holds a file (of a copied tree at any depth, also below `wt/`, and of one outside `work/` too), and the number of files directly in `work/`.
   A directory of `work/` or the archive counts when it holds a regular file outside `.git`, `node_modules`, `target`, `.venv` and `wt`, however old, one of `tools/` only when such a file changed in the last 14 days, and each when it or a file entry cannot be read;
   a gap whose directory name matches `DOMAIN_RE` of `ap-live-copy` is printed as `<academy directory>` while the others are printed by name, and the count holds both.
