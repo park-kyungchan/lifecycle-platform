@@ -40,7 +40,24 @@ Each fact has one decider and one place. A copy elsewhere is made from that plac
 - **A. Outcomes name their cause, and the act is the record.** Rejected: a richer decision form filled in by hand. Wrong if, after four weeks, fewer than half of the mends name a cause that a reader confirms.
 - **B. One memory for each organisation, one engine, one set of words** (palantir/docs/foundry/ontologies/ontologies-overview.md:24-47). Inside one organisation, records about pupils stay in a store apart from the record of work, because every agent reads the record of work. That departs from Palantir, on purpose.
 - **C. The brain calls the hands.** Palantir's environments call their hub; here that would open a way into the brain. Copied is the record of an environment (palantir/docs/apollo/core/environments.md:13-21), not the direction of the call. Wrong if a hand that is wanted cannot be reached from the host.
-- **D. A contract begins in TypeScript** (palantir/docs/foundry/superrepo/core-concepts.md:31-39). The JSON that the engine installs is built from it and stays the boundary, so the choice can be turned; the types for TypeScript, Rust and Python are generated from that JSON. Today the platform writes the JSON by hand and generates Rust alone; step 2 brings the rest. The words of a choice are: seen, options, choice, reason, expected, check_on, outcome. `ontology/work.schema.json` is not rewritten: only what is new is defined this way, the rest when it is touched. Wrong if a change of the schema costs a second builder more files than 13, the median of the schema changes of December 2026.
+- **D. A contract begins in TypeScript** (palantir/docs/foundry/superrepo/core-concepts.md:31-39). The JSON that the engine installs is built from it and stays the boundary, so the choice can be turned; the types for TypeScript, Rust and Python are generated from that JSON. Today the platform writes the JSON by hand and generates Rust alone; step 2 brings the rest. The words of a choice are: seen, options, choice, reason, expected, check_on, outcome. Which program keeps which, and where, is the table below; a word that a program does not keep is named there, not left out. `ontology/work.schema.json` is not rewritten: only what is new is defined this way, the rest when it is touched. Wrong if a change of the schema costs a second builder more files than 13, the median of the schema changes of December 2026.
+
+### The seven words in the five programs
+
+Host's column is the schema of version 66. The others are designs of 2027-01-01, not built; the Lead of each program mends its column when it builds.
+
+| Word | host: `question` | academy: `lesson_decision`, version 8 | studio: `decision` | learning: entry `exam` (the page chooses, no person) | phone: the broker's record of an approval |
+| --- | --- | --- | --- | --- | --- |
+| seen | `seen` (who proposed, what speaks against it, the way until now), `given` | `seen` | the version of the plan and the warnings on the screen | `kind`, `seed`, `trade` | the digest of receiver and text |
+| options | `options` | `options` | what the program offered, with what it computed for each | not kept: follows from what he has met | not kept: always approve or reject |
+| choice | `choice`, `pressed` | `choice` | the press | the kind that came | approve or reject |
+| reason | `reason`, his own words | `reason`, `reason_code`, or nothing | one of six buttons, or "not said" | `rule`, why the page brought it | not kept: the key of his request, where there is one |
+| expected | `decision.expected`, by `decision.question`; of an item that is a criterion: its `statement` and `check` | `expected`, may be absent | computed from the choice | not kept: one sentence for all rows | not kept |
+| check_on | `decision.due_at`; a criterion has no day | `check_on`; else the next lesson or test | computed: the last minute at which it shows | not kept: follows from what he has met | not kept |
+| outcome | `decision.outcome`, `outcome_note`, `outcome_at`; of a criterion `state`, `evidence`, `checked_at` | computed; stored only when the teacher corrects it | computed: as expected, otherwise, not known | `place`, `why`, `ok` | the result of the effect |
+
+- The academy has no `differs`, `assumed` and `again_of`, and that is meant: when words and offer do not fit, it asks again at once, and no default of ours stands when the teacher is silent.
+- Studio's reason is a button, and that is meant: it is pressed during work. How often it is "not said" is read each week; above half after four weeks the buttons are wrong.
 
 ## 4. The road
 
