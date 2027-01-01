@@ -19,7 +19,7 @@ Measures:
 
 - F1. Free space on `/`: 21.14 GiB at 2026-12-10T03:32Z and 17.47 GiB at 2026-12-11T03:32Z (the two samples of
   `/var/lib/agent-platform/measure/disk.jsonl`), 16.65 GiB at 11:33Z (`df -B1 /`). The floor the intent names is
-  23 GiB. The series' `top_dirs` explain 0.69 of the 3.67 GiB the disk lost in that day. A walk of `/` at 11:29Z
+  23 GiB (that day's figure; the one in force stands in `docs/storage-policy.md`, Retention). The series' `top_dirs` explain 0.69 of the 3.67 GiB the disk lost in that day. A walk of `/` at 11:29Z
   finds 5.13 GiB of files written in the last 24 hours; the largest part is the store directory with its hourly
   backups (1.26 GiB).
 - F2. Local bytes by class (walk at 11:33Z, GiB): task directories under `/root/workspace/work` with no open intent
