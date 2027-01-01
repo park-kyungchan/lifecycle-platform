@@ -214,6 +214,9 @@ class Check(World):
     def test_a_school_repository_is_ready(self):
         self.git("remote", "set-url", "origin", "https://github.com/park-kyungchan/academy-tools"); self.hands[0]["never"] = self.hands[1]["never"] = []
         self.save(); r = self.run_plan("check"); self.assertEqual((r.returncode, r.out.strip()), (0, "ready " + self.digest()), r.err[-900:])
+    def test_the_list_that_ships_closes_the_private_repositories_to_every_gemini_hand(self):
+        hands = [h for h in json.loads((SCRIPTS.parent / "assets/hands.json").read_text())["hands"] if "gemini" in h["can"]]; self.assertTrue(hands)
+        for h in hands: self.assertLessEqual({"park-kyungchan/academy-platform", "park-kyungchan/education-platform"}, set(h["never"]), h["name"])  # one repository, its name and its old one
     def test_opus_may_make_what_gemini_may_not_see(self):
         self.git("remote", "set-url", "origin", "https://github.com/example/school"); self.hands.append(self.hand("own", "here", can=["opus"], never=[]))
         for p in self.plan["pieces"]: p["needs"] = ["opus"]

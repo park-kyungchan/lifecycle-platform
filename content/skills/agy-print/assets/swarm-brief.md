@@ -13,7 +13,7 @@ Copy every source into `src/`. The swarm sees only this directory.
 - `src/<file>` — raw record | somebody's claim: <what it is>.
 - `src/guide.md` — how to work: a copy of `/root/workspace/external/reference-docs/anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md`.
   It was written for Claude; its way of working holds for you too: the whole outcome, a way to check it yourself, how much checking is enough.
-Never put a credential, or a worktree, clone or old branch of a private repo that ever held pupils' data, into `src/`. Pupils' data goes in only for the work of a school, and never a child's health or allergies (skill `agy-print`, "What any Gemini worker may see").
+Never put a credential, or a worktree, clone or old branch of a repo that ever held pupils' data, into `src/`. Pupils' data goes in only for the work of a school, and never a child's health or allergies (skill `agy-print`, "What any Gemini worker may see").
 
 ## Never
 - Do not touch any file outside this directory or edit anything in `src/`.
