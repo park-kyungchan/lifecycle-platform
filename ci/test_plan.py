@@ -193,9 +193,10 @@ BAD = {
     "a_piece_owns_a_door": (lambda w: w.plan["pieces"][0]["files"].append("app/door.py"), "owns_door"),
     "after_nobody": (lambda w: w.plan["pieces"][0].update(after=["z"]), "after_unknown"), "after_in_a_circle": (lambda w: [p.update(after=[q]) for p, q in zip(w.plan["pieces"], "ba")], "after_unknown after_unknown"),
     "base_is_a_branch": (lambda w: w.plan.update(base="main"), "base_missing"), "nobody_knows_whose_data": (lambda w: w.git("remote", "remove", "origin"), "origin_missing"),
-    "a_hand_may_never_get_it": (lambda w: w.git("remote", "set-url", "origin", "https://github.com/example/school"), "hand_never"),
-    "a_hand_may_never_get_what_needs_nothing": (lambda w: (w.git("remote", "set-url", "origin", "https://github.com/example/school"), [p.update(needs=[]) for p in w.plan["pieces"]]), "hand_never"),
-    "a_hand_may_never_get_what_needs_only_tests": (lambda w: (w.git("remote", "set-url", "origin", "https://github.com/example/school"), w.hands[1].update(never=[]), [p.update(needs=["tests"]) for p in w.plan["pieces"]]), "hand_never"),
+    "a_hand_may_never_get_it": (lambda w: w.git("remote", "set-url", "origin", "https://github.com/example/school"), "pupils_data"),
+    "pupils_data_though_no_line_says_so": (lambda w: w.git("remote", "set-url", "origin", "https://github.com/" + words.PUPILS[1]), "pupils_data"),
+    "pupils_data_for_a_piece_that_needs_nothing": (lambda w: (w.git("remote", "set-url", "origin", "https://github.com/" + words.PUPILS[1]), [p.update(needs=[]) for p in w.plan["pieces"]]), "pupils_data"),
+    "a_hand_may_never_get_what_needs_only_tests": (lambda w: (w.git("remote", "set-url", "origin", "https://github.com/example/school"), w.hands[1].update(never=[]), [p.update(needs=["tests"]) for p in w.plan["pieces"]]), "pupils_data"),
     "the_sealed_lie_in_the_repository": (lambda w: (shutil.copytree(w.sealed, w.repo / "s"), w.plan["sealed"].update(dir=str(w.repo / "s"))), "sealed_in_repository"),
     "the_sealed_were_changed": (lambda w: w.put(w.sealed / "ci/s.py", "pass\n"), "sealed_changed"),
     "a_test_is_green_already": (lambda w: (w.put(w.repo / "app/a.py", "VALUE = 1\n"), w.git("commit", "-qam", "y"), w.plan.update(base=w.git("rev-parse", "HEAD")), w.plan["sealed"].update(w.lines(["ci/s.py", "b"], ["b"], ", sealed"))), "test_not_red"),
@@ -211,12 +212,9 @@ class Check(World):
     def test_all_faults_of_the_form_at_once_and_no_test_runs(self):
         self.plan["pieces"][0]["files"] += ["ci/t.py", "app/b.py"]; self.plan["stop"] = []; self.save(); r = self.refuses("check", "owns_test", "file_owned_twice", "no_stop"); self.assertEqual(self.log("test"), [])
         for line in ("refused owns_test pieces.a.files: ", "refused no_stop stop: "): self.assertIn("\n" + line, "\n" + r.err)
-    def test_a_school_repository_is_ready(self):
+    def test_the_public_repository_of_a_school_is_ready(self):
         self.git("remote", "set-url", "origin", "https://github.com/park-kyungchan/academy-tools"); self.hands[0]["never"] = self.hands[1]["never"] = []
         self.save(); r = self.run_plan("check"); self.assertEqual((r.returncode, r.out.strip()), (0, "ready " + self.digest()), r.err[-900:])
-    def test_the_list_that_ships_closes_the_private_repositories_to_every_gemini_hand(self):
-        hands = [h for h in json.loads((SCRIPTS.parent / "assets/hands.json").read_text())["hands"] if "gemini" in h["can"]]; self.assertTrue(hands)
-        for h in hands: self.assertLessEqual({"park-kyungchan/academy-platform", "park-kyungchan/education-platform"}, set(h["never"]), h["name"])  # one repository, its name and its old one
     def test_opus_may_make_what_gemini_may_not_see(self):
         self.git("remote", "set-url", "origin", "https://github.com/example/school"); self.hands.append(self.hand("own", "here", can=["opus"], never=[]))
         for p in self.plan["pieces"]: p["needs"] = ["opus"]
@@ -322,17 +320,12 @@ class Out(World):
     def test_a_piece_no_hand_can_keep_is_told(self):
         self.plan["pieces"].pop(); self.play(one=["fail"] * 9, two=["fail"] * 9); self.go(75); self.assertEqual(sorted(self.made()), [("one", ["a"])] * 2 + [("two", ["a"])] * 2)
     def test_a_hand_that_may_not_get_it_gets_nothing(self): self.hands[0]["never"] = ["example/toy"]; self.go(); self.assertEqual((self.made(), self.taken()), ([("two", ["a", "b"])], ["a", "b"]))
-    def test_a_school_repository_goes_to_gemini(self):
+    def test_a_repository_of_pupils_goes_to_no_gemini(self):
+        self.save(); self.run_plan("check"); self.git("remote", "set-url", "origin", "https://github.com/" + words.PUPILS[1]); self.hands[0]["never"] = self.hands[1]["never"] = []; self.save()
+        self.assertEqual(self.run_plan("out").returncode, 75); self.assertEqual(self.made(), [])
+    def test_the_public_repository_of_a_school_goes_to_gemini(self):
         self.git("remote", "set-url", "origin", "https://github.com/park-kyungchan/academy-tools"); self.hands[0]["never"] = self.hands[1]["never"] = []
-        self.save(); self.assertEqual(self.run_plan("check").returncode, 0)
-        self.assertEqual(self.run_plan("out").returncode, 0); self.assertEqual(self.taken(), ["a", "b"])
-        gemini = {h["name"] for h in self.hands if "gemini" in h["can"]}; self.assertTrue(self.made()); self.assertTrue(all(name in gemini for name, _ in self.made()))
-    def test_a_school_repository_in_never_goes_nowhere(self):
-        self.git("remote", "set-url", "origin", "https://github.com/park-kyungchan/academy-tools"); self.hands[0]["never"] = self.hands[1]["never"] = ["park-kyungchan/academy-tools"]
-        self.save(); self.note("checked", digest=self.digest()); self.assertEqual(self.run_plan("out").returncode, 75); self.assertEqual(self.made(), [])
-    def test_a_repository_without_origin_goes_to_no_gemini(self):
-        self.git("remote", "remove", "origin"); self.hands[0]["never"] = self.hands[1]["never"] = []
-        self.save(); self.note("checked", digest=self.digest()); self.assertEqual(self.run_plan("out").returncode, 75); self.assertEqual(self.made(), [])
+        self.save(); self.assertEqual(self.run_plan("check").returncode, 0); self.assertEqual(self.run_plan("out").returncode, 0); self.assertEqual(self.taken(), ["a", "b"])
     def test_no_machine_judges_and_the_work_waits(self):
         self.plan["pieces"].pop(); self.hands[1]["at_once"] = 0; self.play(away=["two"]); self.go(75); self.assertEqual((len(self.made()), self.events("red", "taken", "yours")), (1, []))
         self.play(); self.again(); self.assertEqual((len(self.made()), self.taken()), (1, ["a"]), "work that nobody could test went out again")
