@@ -2212,74 +2212,40 @@ class LeadReviewTest(unittest.TestCase):
         self.assertEqual(ra.returncode, 0, ra.stderr)
         self.assertEqual(self._calls("ap-adhoc-run"), [])
 
-    # spec: specs/ap/review.md#R26
+    # spec: specs/ap/review.md#R27
     def test_wholly_deleted_files_are_shown_by_name_size_and_hash(self):
-        repo, git, put = self._repo()
-        real = shutil.which("git")
-        plain_body = "".join(f"OLD_PLAIN_BODY_MARKER_{i:03d}_padding_text_payload_line\n" for i in range(60)).encode()
-        test_body = b"def test_old():\n    DELETED_TEST_BODY_MARKER = True\n    assert DELETED_TEST_BODY_MARKER\n"
-        gate_body = b"def gate_check():\n    DELETED_GATE_BODY_MARKER = True\n    return DELETED_GATE_BODY_MARKER\n"
-        changed_base = b"x = 1\n"
-        changed_head = b"x = 2  # CHANGED_NEW_MARKER\n"
-        rename_body = "".join(f"RENAMED_FILE_BODY_MARKER_{i:02d}_payload\n" for i in range(8)).encode()
-        base = put({
-            b"docs/old_notes.txt": plain_body,
-            b"tests/test_deleted.py": test_body,
-            b"ci/deleted_gate.py": gate_body,
-            b"src/changed.py": changed_base,
-            b"src/before_rename.txt": rename_body,
-        })
-        git("update-ref", "refs/remotes/origin/main", base)
-        plain_oid = git("rev-parse", f"{base}:docs/old_notes.txt")
-        plain_lines = plain_body.count(b"\n") + (1 if plain_body and not plain_body.endswith(b"\n") else 0)
-        for gone in ("docs/old_notes.txt", "tests/test_deleted.py", "ci/deleted_gate.py", "src/before_rename.txt"):
-            (repo / gone).unlink()
-        head = put({
-            b"src/changed.py": changed_head,
-            b"src/after_rename.txt": rename_body,
-        })
+        repo, git, put = self._repo(); real = shutil.which("git")
+        plain = (b"OLD_PLAIN_BODY_MARKER_" + b"x" * 40 + b"\n") * 60
+        ren = b"RENAMED_FILE_BODY_MARKER\n" * 6
+        base = put({b"docs/old_notes.txt": plain, b"tests/test_deleted.py": b"DELETED_TEST_BODY_MARKER\n", b"scripts/test-it.sh": b"SH_TEST_DEL\n",
+                    b"ci/deleted_gate.py": b"DELETED_GATE_BODY_MARKER\n", b"ci/gate-files.json": b'{"paths":["ci/deleted_gate.py"]}\n',
+                    b"bin/run.sh": b"EXEC_DEL_MARKER\n", b"bad\xff.txt": b"NONUTF8_DEL\n", b"bad\n.txt": b"NL_DEL\n",
+                    b"src/changed.py": b"x = 1\n", b"src/before_rename.txt": ren})
+        git("update-index", "--chmod=+x", "bin/run.sh"); git("commit", "-qm", "x"); base = git("rev-parse", "HEAD")
+        git("update-ref", "refs/remotes/origin/main", base); plain_oid = git("rev-parse", f"{base}:docs/old_notes.txt")
+        for p in ("docs/old_notes.txt", "tests/test_deleted.py", "scripts/test-it.sh", "ci/deleted_gate.py", "ci/gate-files.json", "bin/run.sh", "src/before_rename.txt"): (repo / p).unlink()
+        for p in (b"bad\xff.txt", b"bad\n.txt"): os.unlink(os.path.join(os.fsencode(repo), p))
+        head = put({b"src/changed.py": b"x = 2  # CHANGED_NEW_MARKER\n", b"src/after_rename.txt": ren})
         git("update-ref", "refs/remotes/origin/b", head)
         full_diff = subprocess.run([real, "-C", str(repo), "diff", "--no-renames", base, head], check=True, text=True, capture_output=True).stdout
-        part_limit = 1200
-        g = self.task / "g.md"; g.write_text("Goal.")
-        self.cfg.update({
-            "head": head,
-            "base": base,
-            "gate_files": ["ci/deleted_gate.py"],
-            "adhoc_out": f"Verdict: accept\n{head}\n\nGate: ci/deleted_gate.py: no\n",
-        })
-        self._save()
-        self.log.unlink(missing_ok=True)
-        r = self._run(REVIEW, self._rargs(g, "--clone", str(repo), "--part", str(part_limit)))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        prompts = [c["text"] for c in self._calls("prompt")]
-        joined = "\n".join(prompts)
-        expected_heading = f"## Deleted files (1 deleted; `git show {base}:<path>` gives the text)"
-        expected_line = f"- docs/old_notes.txt ({len(plain_body)} bytes, {plain_lines} lines, blob {plain_oid})"
-        self.assertIn(expected_heading, joined)
-        self.assertIn(expected_line, joined)
-        self.assertNotIn("OLD_PLAIN_BODY_MARKER", joined)
-        self.assertIn("DELETED_TEST_BODY_MARKER", joined)
-        self.assertIn("DELETED_GATE_BODY_MARKER", joined)
-        self.assertIn("CHANGED_NEW_MARKER", joined)
-        self.assertIn("RENAMED_FILE_BODY_MARKER_00_payload", joined)
-        self.assertNotIn("- src/before_rename.txt (", joined)
+        g = self.task / "g.md"; g.write_text("Goal."); limit = 1200
+        self.cfg.update({"head": head, "base": base, "gate_files": ["ci/deleted_gate.py"], "adhoc_out": f"Verdict: accept\n{head}\n\nGate: ci/deleted_gate.py: no\n"}); self._save(); self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g, "--clone", str(repo), "--part", str(limit)))
+        self.assertEqual(r.returncode, 0, r.stderr); prompts = [c["text"] for c in self._calls("prompt")]; joined = "\n".join(prompts)
+        for want in (f"## Deleted files (1 deleted; `git show {base}:<path>` gives the text)", f"- docs/old_notes.txt ({len(plain)} bytes, 60 lines, blob {plain_oid})",
+                     "DELETED_TEST_BODY_MARKER", "SH_TEST_DEL", "DELETED_GATE_BODY_MARKER", '-{"paths":["ci/deleted_gate.py"]}', "EXEC_DEL_MARKER", "NONUTF8_DEL", "NL_DEL",
+                     "CHANGED_NEW_MARKER", "RENAMED_FILE_BODY_MARKER"):
+            self.assertIn(want, joined)
+        for nope in ("OLD_PLAIN_BODY_MARKER", "- src/before_rename.txt ("): self.assertNotIn(nope, joined)
         self.assertTrue(any("## Gate files" in p and "- ci/deleted_gate.py" in p for p in prompts), prompts)
-        # Full diff holds the 3 KB plain file plus the others (> 3 parts at 1200); summarized needs fewer parts.
-        self.assertGreater(len(full_diff), 3 * part_limit)
-        self.assertLessEqual(len(prompts), 2, f"expected <=2 parts, got {len(prompts)}")
-        # Part listing for unread parts still includes the summarized deleted file.
-        self.cfg.update({
-            "silent_part": 1,
-            "silent_always": True,
-            "part_outs": {".p2.": f"Verdict: repair\n{head}\n\nBug at src/changed.py:1.\n"},
-        })
-        self._save()
-        self.log.unlink(missing_ok=True)
-        r2 = self._run(REVIEW, self._rargs(g, "--clone", str(repo), "--part", str(part_limit)))
+        self.assertGreater(len(full_diff), 3 * limit); self.assertEqual(len(prompts), 2, f"got {len(prompts)} parts")
+        self.cfg.update({"silent_part": 1, "silent_always": True, "part_outs": {".p2.": f"Verdict: repair\n{head}\n\nBug at src/changed.py:1.\n"}}); self._save(); self.log.unlink(missing_ok=True)
+        r2 = self._run(REVIEW, self._rargs(g, "--clone", str(repo), "--part", str(limit)))
         self.assertEqual(r2.returncode, 1, r2.stderr)
-        self.assertIn("Part 1 not read; files:", r2.stderr + r2.stdout)
-        part1_line = next(ln for ln in (r2.stdout).splitlines() if ln.startswith("- Part 1 not read; files:"))
-        part1_files = json.loads(part1_line.split("files: ", 1)[1])
-        self.assertIn("docs/old_notes.txt", part1_files)
+        p1_line = next(ln for ln in r2.stdout.splitlines() if ln.startswith("- Part 1 not read; files:"))
+        self.assertIn("docs/old_notes.txt", json.loads(p1_line.split("files: ", 1)[1]))
+        for flag, out, code in (("--diff-filter=D", "printf bogus", "paths_unread:"), ("--batch-check", "echo bogus", "diff_failed:")):
+            (self.bin / "git").write_text(f'#!/bin/bash\nfor w; do [ "$w" = fetch ] && exit 0; [ "$w" = {flag} ] && {{ {out}; exit 0; }}; done\nexec {real} "$@"\n')
+            self.log.unlink(missing_ok=True); r3 = self._run(REVIEW, self._rargs(g, "--clone", str(repo)))
+            self.assertEqual(r3.returncode, 2, (flag, r3.stderr)); self.assertIn(code, r3.stderr); self.assertEqual(self._calls("ap-adhoc-run"), [])
 if __name__ == "__main__": unittest.main()

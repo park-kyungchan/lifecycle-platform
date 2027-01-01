@@ -348,8 +348,8 @@ if a.since and earlier_unread:
 MAGIC = {suffix: re.compile(first, re.S) for suffixes, first in (
     ((b".png",), rb"\x89PNG\r\n\x1a\n"), ((b".jpg", b".jpeg"), rb"\xff\xd8\xff"), ((b".webp",), rb"RIFF.{4}WEBP"), ((b".ico",), rb"\x00\x00\x01\x00"),
     ((b".ttf",), rb"\x00\x01\x00\x00"), ((b".otf",), rb"OTTO\x00"), ((b".woff",), rb"wOFF(?:\x00\x01\x00\x00|OTTO)"), ((b".woff2",), rb"wOF2(?:\x00\x01\x00\x00|OTTO)")) for suffix in suffixes}
-def read_bytes(argv, code):
-    try: r = subprocess.run(argv, capture_output=True, timeout=60)
+def read_bytes(argv, code, inp=None):
+    try: r = subprocess.run(argv, input=inp, capture_output=True, timeout=60)
     except (subprocess.TimeoutExpired, OSError) as exc: fail(code, str(exc))
     return r.stdout if r.returncode == 0 else fail(code, os.fsdecode(r.stderr).strip())
 def picture(path, mode, blob):
@@ -734,146 +734,48 @@ if narrow and gate_files:
 hdr_to_path = {header(pt).decode("utf-8", "replace"): pt.decode("utf-8", "replace") for _, pt in listed}
 if narrow and gate_files:
     hdr_to_path.update({header(pt).decode("utf-8", "replace"): pt.decode("utf-8", "replace") for _, pt in g_listed})
-def is_test_path(path_str):
-    segs = path_str.split("/")
-    name = segs[-1]
-    return (
-        "tests" in segs
-        or (name.startswith("test_") and name.endswith(".py"))
-        or name.endswith("_test.py")
-        or (name.startswith("test-") and name.endswith(".sh"))
-        or (name.endswith(".rs") and "tests" in segs[:-1])
-    )
-def find_renamed_old_paths(src_ref, head_ref):
-    raw = read_bytes(
-        git + [
-            "-c", "core.quotePath=true",
-            f"--attr-source={base}",
-            "diff", "--no-color", "--no-ext-diff", "--no-textconv",
-            "-M", "--ignore-submodules=none", "--raw", "-z", "--no-abbrev",
-            src_ref, head_ref,
-        ],
-        "diff_failed",
-    )
-    if not raw:
-        return set()
-    tokens = raw.split(b"\0")
-    if tokens[-1] != b"":
-        fail("paths_unread", "the list of renamed paths is not of its form")
-    tokens.pop()
-    renamed, idx = set(), 0
-    while idx < len(tokens):
-        meta = tokens[idx]
-        if not meta.startswith(b":"):
-            fail("paths_unread", "the list of renamed paths is not of its form")
-        mparts = meta.split(b" ")
-        if len(mparts) != 5:
-            fail("paths_unread", "the list of renamed paths is not of its form")
-        status = mparts[4]
-        if status.startswith((b"R", b"C")):
-            if idx + 2 >= len(tokens):
-                fail("paths_unread", "the list of renamed paths is not of its form")
-            if status.startswith(b"R"):
-                renamed.add(tokens[idx + 1])
-            idx += 3
-        else:
-            if idx + 1 >= len(tokens):
-                fail("paths_unread", "the list of renamed paths is not of its form")
-            idx += 2
-    return renamed
-def read_blob_stats(blob_ids):
-    if not blob_ids:
-        return {}
-    unique = list(dict.fromkeys(blob_ids))
-    inp = ("\n".join(unique) + "\n").encode("ascii")
-    try:
-        r = subprocess.run(git + ["cat-file", "--batch"], input=inp, capture_output=True, timeout=60)
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        fail("diff_failed", str(exc))
-    if r.returncode != 0:
-        fail("diff_failed", os.fsdecode(r.stderr).strip() or "git cat-file --batch failed")
-    out, buf, pos = {}, r.stdout, 0
-    for oid_str in unique:
-        nl = buf.find(b"\n", pos)
-        if nl == -1:
-            fail("diff_failed", f"truncated git cat-file --batch header for {oid_str}")
-        hdr_line = buf[pos:nl].decode("ascii", "replace")
-        pos = nl + 1
-        fields = hdr_line.split(" ")
-        if len(fields) != 3 or fields[1] != "blob":
-            fail("diff_failed", f"unexpected git cat-file --batch entry: {hdr_line}")
-        try:
-            size = int(fields[2])
-        except ValueError:
-            fail("diff_failed", f"invalid blob size in git cat-file --batch: {hdr_line}")
-        if size < 0:
-            fail("diff_failed", f"negative blob size in git cat-file --batch: {hdr_line}")
-        end = pos + size
-        if end >= len(buf) or buf[end:end + 1] != b"\n":
-            fail("diff_failed", f"truncated git cat-file --batch body for {oid_str}")
-        data = buf[pos:end]
-        pos = end + 1
-        line_count = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
-        out[oid_str] = (size, line_count)
-    return out
-def summarize_deleted_files():
-    named_set = set(named)
-    gate_set = set(gate_files) | {"ci/gate-files.json"}
-    dir_prefixes = {
-        b"/".join(segs[:i])
-        for _, pt in listed
-        for segs in (pt.split(b"/"),)
-        for i in range(1, len(segs))
-    }
-    candidates = []
-    for (old, new, was, now, status), pt in listed:
-        if status != b"D" or old[1:] != b"100644" or new != b"000000":
-            continue
-        blob_id = was.decode("ascii", "replace")
-        if not HEX40_RE.fullmatch(blob_id):
-            continue
-        h = header(pt)
-        if h in named_set or pt in dir_prefixes:
-            continue
-        try:
-            path_str = pt.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        if any(ch in path_str for ch in ("\n", "\r", "\0")):
-            continue
-        if path_str in gate_set or is_test_path(path_str):
-            continue
-        candidates.append((h, pt, path_str, blob_id))
-    if not candidates:
-        return diff, {}
-    renamed_old = find_renamed_old_paths(ends[0], head)
-    kept = [c for c in candidates if c[1] not in renamed_old]
-    if not kept:
-        return diff, {}
-    stats = read_blob_stats([c[3] for c in kept])
-    d_hdrs = {c[0] for c in kept}
-    d_lines, d_map = [], {}
-    for h, _, path_str, blob_id in kept:
-        size, line_count = stats[blob_id]
-        line = f"- {path_str} ({size} bytes, {line_count} lines, blob {blob_id})"
-        d_lines.append(line)
-        d_map[line] = path_str
-    heading = f"## Deleted files ({len(kept)} deleted; `git show {ends[0]}:<path>` gives the text)\n"
-    shown = (
-        heading
-        + "\n".join(d_lines)
-        + "\n"
-        + b"".join(x for first, x in sections if first not in named_set and first not in d_hdrs).decode("utf-8", "replace").replace("\0", "\u2400").replace("\r", "\u240d")
-        + "".join(f"{h.decode()}\nBinary files differ (a picture or a font, not shown)\n" for h in named if h not in d_hdrs)
-    )
+def summarize_deleted():
+    named_s, gate_s = set(named), set(gate_files) | {"ci/gate-files.json"}
+    dirs = {b"/".join(s[:i]) for _, pt in listed for s in (pt.split(b"/"),) for i in range(1, len(s))}
+    is_test = lambda p: "tests" in (s := p.split("/")) or any(fnmatch.fnmatchcase(s[-1], pat) for pat in ("test_*.py", "*_test.py", "test-*.sh"))
+    cands = []
+    for (old, new, was, _, st), pt in listed:
+        if st != b"D" or old[1:] != b"100644" or new != b"000000" or pt in dirs or (h := header(pt)) in named_s: continue
+        oid_s = was.decode("ascii", "replace")
+        if not HEX40_RE.fullmatch(oid_s): fail("paths_unread", f"unexpected deleted blob id: {oid_s}")
+        try: ps = pt.decode("utf-8")
+        except UnicodeDecodeError: continue
+        if ps.splitlines() != [ps] or "\0" in ps or ps in gate_s or is_test(ps): continue
+        cands.append((h, pt, ps, oid_s))
+    if not cands: return diff, {}
+    *del_pts, del_end = read_bytes([x for x in diff_git if x != "--no-renames"] + ["-M", "--diff-filter=D", "--name-only", "-z", *ends], "diff_failed").split(b"\0")
+    if del_end or not all(del_pts) or not set(del_pts) <= {pt for _, pt in listed}: fail("paths_unread", "the list of deleted paths is not of its form")
+    del_set = set(del_pts); kept = [c for c in cands if c[1] in del_set]
+    if not kept: return diff, {}
+    oids = list(dict.fromkeys(c[3] for c in kept))
+    raw = read_bytes(git + ["cat-file", "--batch-check"], "diff_failed", ("\n".join(oids) + "\n").encode())
+    rows = raw[:-1].split(b"\n") if raw.endswith(b"\n") else None
+    if rows is None or len(rows) != len(oids): fail("diff_failed", "unexpected git cat-file --batch-check output")
+    sizes = {}
+    for oid_s, row in zip(oids, rows):
+        fs = row.split(b" ")
+        if len(fs) != 3 or fs[0] != oid_s.encode() or fs[1] != b"blob" or not fs[2].isdigit(): fail("diff_failed", f"unexpected git cat-file --batch-check entry: {row!r}")
+        sizes[oid_s] = int(fs[2])
+    secs = dict(sections); d_hdrs, d_lines, d_map = {c[0] for c in kept}, [], {}
+    for h, _, ps, oid_s in kept:
+        sec = secs[h]; at = sec.find(b"\n@@ ")
+        n_lines = 0 if at < 0 else sum(ln.startswith(b"-") for ln in sec[at + 1:].split(b"\n")[1:])
+        if (sizes[oid_s] > 0) != (n_lines > 0): fail("diff_failed", f"unexpected deleted file section for {ps}")
+        ln = f"- {ps} ({sizes[oid_s]} bytes, {n_lines} lines, blob {oid_s})"
+        d_lines.append(ln); d_map[ln] = ps
+    shown = f"## Deleted files ({len(kept)} deleted; `git show {ends[0]}:<path>` gives the text)\n" + "\n".join(d_lines) + "\n" + b"".join(x for first, x in sections if first not in named_s and first not in d_hdrs).decode("utf-8", "replace").replace("\0", "\u2400").replace("\r", "\u240d") + "".join(f"{h.decode()}\nBinary files differ (a picture or a font, not shown)\n" for h in named)
     return shown, d_map
-diff_shown, deleted_line_to_path = summarize_deleted_files()
+diff_shown, deleted_line_to_path = summarize_deleted()
 def diff_files_in_part(part):
     seen, out = set(), []
     for ln in part.splitlines():
-        dpath = deleted_line_to_path.get(ln)
-        if dpath is not None:
-            if dpath not in seen: seen.add(dpath); out.append(dpath)
+        if (n := deleted_line_to_path.get(ln)) is not None:
+            if n not in seen: seen.add(n); out.append(n)
             continue
         if not ln.startswith("diff --git "): continue
         hdr = ln.strip()
