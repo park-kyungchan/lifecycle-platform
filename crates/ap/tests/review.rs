@@ -4627,6 +4627,68 @@ fn r18_weakened_gate_owner_word_checks_target_and_head() {
         );
         h.finish();
     }
+
+    let (lp, cl) = ("owner/lifecycle-platform", h.clone.to_str().unwrap());
+    let g = "gate 변경 포함";
+    let pol = json!({"repositories": {"owner/repo": {"clone": cl}, lp: {"clone": cl}}});
+    std::fs::write(&h.policy, serde_json::to_vec(&pol).unwrap()).unwrap();
+    let (h1, h2, up) = (&head[..8], &other_head[..8], head.to_ascii_uppercase());
+    assert_ne!(up, head);
+    let k = hash(format!("review\n{weak_sha}").as_bytes());
+    let rid = format!("rv-close-{}", &k[..40]);
+    let b = json!({"review":id("review"),"verdict":"accept","report":kept(&weak_sha),"report_sha256":weak_sha});
+    let act = || apply("close_unit_review", rid.clone(), b.clone());
+    let req = json!({"review": id("review"), "report": rep, "owner_word": "w-g"});
+    let mut run = |r: &str, p: u64, d: &str, tgt: &str, rq: Option<Value>, want: Option<&str>| {
+        let v =
+            json!({"status":"running","kind":"packet","repository":r,"head":d,"pull_request":p});
+        let w = gate_word(tgt.into(), "granted", "bypass_merge");
+        h.steps.extend([get("review", v), word_get("w-g", w, NOW)]);
+        h.steps.extend(rq.map(|q| get_of("request", "rq-1", q)));
+        h.steps.extend(want.is_none().then(act));
+        match (want, execute(&mut h, "close", &req)) {
+            (None, Ok((_, 0))) => {}
+            (Some(c), Err(e)) => assert_eq!((e.code, e.field.as_str()), (c, "owner_word"), "{tgt}"),
+            (w, r) => panic!("{tgt}: want {w:?}, got {r:?}"),
+        }
+        h.finish();
+    };
+    let lp2 = format!("{lp}#12@{head},13@{other_head}:weakened_gate");
+    let both = format!("{lp}#12@{head};owner/repo#13@{other_head}:weakened_gate");
+    let (l1, l2) = (format!("12 ({h1}) 승인, {g}"), format!("13 승인 {h2}, {g}"));
+    let ok = format!("{l1}\n{l2}");
+    let s1 = format!("owner/repo#12@{head}:weakened_gate");
+    let rq = |w: &str, t: bool| Some(json!({"words_verified": true, "words": w, "truncated": t}));
+    run("owner/repo", 12, &head, &s1, rq("nothing here", true), None);
+    let w2 = rq(&format!("\n \"{l1}.\" \n\n- `{l2}`\n"), false);
+    run(lp, 12, &head, &lp2, w2.clone(), None);
+    run(lp, 13, &other_head, &lp2, w2, None);
+    let wb = rq(&format!("{l1}\n- repo 13 승인 {h2}, {g}"), false);
+    run("owner/repo", 13, &other_head, &both, wb, None);
+    let bad = Some("word_does_not_name_it");
+    for w in [
+        format!("12 {h1}, 13 {h2} 둘 다 안돼"),
+        l1.clone(),
+        format!("{ok}\n14 ({h1}) 승인, {g}"),
+        format!("{ok}\n괜찮나요?"),
+        format!("{l1}\n13 ({h2}) 승인"),
+        format!("12 ({h2}) 승인, {g}\n13 승인 {h1}, {g}"),
+        format!("12 ({}) 승인, {g}\n{l2}", &head[..7]),
+        format!("12 ({up}) 승인, {g}\n{l2}"),
+    ] {
+        run(lp, 12, &head, &lp2, rq(&w, false), bad);
+    }
+    run(lp, 12, &head, &both, rq(&ok, false), bad);
+    run(lp, 12, &head, &lp2, rq(&ok, true), bad);
+    for tgt in [
+        format!("{lp}#13@{head},14@{other_head}:weakened_gate"),
+        format!("{lp}#12@{other_head},13@{head}:weakened_gate"),
+        format!("{lp}#12@{head};{lp}#13@{other_head}:weakened_gate"),
+        format!("{lp}#12@{head},12@{other_head}:weakened_gate"),
+        format!("{lp}#12@{head},:weakened_gate"),
+    ] {
+        run(lp, 12, &head, &tgt, None, Some("word_other_target"));
+    }
 }
 
 // spec: specs/ap/review.md#R15

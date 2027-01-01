@@ -669,7 +669,7 @@ pub(crate) fn check_owner_word(
     store: Option<&str>,
     word: &str,
     target: impl Fn(&str) -> bool,
-) -> Result<(), Failure> {
+) -> Result<(Value, Value), Failure> {
     let refuse = |code: &'static str, detail: Value| Err(fail(code, "owner_word", detail));
     let Some((_, w, now)) = crate::store::head_now(s, store, "owner_word", word)? else {
         return refuse("word_not_granted", json!("unknown"));
@@ -684,12 +684,11 @@ pub(crate) fn check_owner_word(
         return refuse("word_other_target", Value::Null);
     }
     let request = w["request"]["native_key"].as_str().unwrap_or_default();
-    let verified = match request {
-        "" => false,
-        key => crate::store::get(s, store, "request", key)?
-            .is_some_and(|q| q["words_verified"] == true),
+    let req = match request {
+        "" => None,
+        key => crate::store::get(s, store, "request", key)?.filter(|q| q["words_verified"] == true),
     };
-    if !verified {
+    if req.is_none() {
         return refuse("word_not_verified", Value::Null);
     }
     let now = now.ok_or_else(|| error("store_answer_unreadable", "owner_word"))?;
@@ -697,7 +696,7 @@ pub(crate) fn check_owner_word(
     if granted.is_none_or(|g| now > g + WORD_SECONDS) {
         return refuse("word_expired", json!(w["granted_at"]));
     }
-    Ok(())
+    Ok((w, req.unwrap_or_default()))
 }
 /// Whether `target` is `<repository>#<n>[,<n>...][;<repository>#<n>[,<n>...]...]:same_family_review`: groups
 /// joined by `;`, each repository `owner/name` and named once, 1 to 10 numbers in all (each without a sign or a
