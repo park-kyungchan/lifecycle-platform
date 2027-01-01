@@ -31,6 +31,7 @@
  *   example     what `interview form` prints for it.
  *
  * WHAT A FIELD CANNOT DO HERE
+ *   What is expected of an answer and what came of it have no row: they stand on the criterion that rests on it (criterion.questions).
  *   A field with fill "round" needs no other line. One with another fill also needs its line in `rows_of` of
  *   content/skills/interview/scripts/interview, which is where the answer is read; build.ts cannot invent that.
  *   A state, a criterion of an action or a new action is a change of build.ts itself, and needs a reviewed design.
@@ -81,9 +82,9 @@ export const FIELDS: Row[] = [
   { on: ["question"], name: "first", property: null, label: null, fill: "round",
     description: "He answers before he sees the default; unanswered it stays open.", since: 66 },
   { on: ITEMS, name: "asked", property: "asked", type: "string", max: 64, restricted: true, label: null, fill: "round",
-    description: "Who decides this item: a key of `people` of the round, or user where the round names nobody. An item for two people is two rows.", since: 66 },
+    description: "Who decides this item: a key of `people` of the round, or user where the round names nobody. An item for two people is two rows; of an old page on which nobody said who answers, one row that names both.", since: 66 },
   { on: ITEMS, name: "again_of", property: "again_of", type: { ref: "question" }, restricted: "a reference", label: null, fill: "round",
-    description: "The question of an earlier round that this one asks again; once this one is answered, that one is replaced.", since: 66 },
+    description: "The question of an earlier round that this one asks again; once he answered this one, that one is replaced. Our default, left alone here, replaces no decision of his.", since: 66 },
   { on: ["criterion"], name: "use_action", property: null, label: null, fill: "round",
     description: "The act that is its use, <store>:<action type>; goes to criterion.use_action.", since: 66 },
   // What came back.
@@ -96,25 +97,25 @@ export const FIELDS: Row[] = [
   { on: ALL, name: null, property: "seen", type: list, max: 12000, restricted: true, label: null, fill: "program",
     description: "What stood beside it on the page, one entry '<label>: <value>' for each labelled field without a property of its own.", since: 66 },
   { on: ALL, name: null, property: "choice", type: list, max: 12000, restricted: true, label: null, fill: "answer",
-    description: "What holds or was ticked: the texts of the options, the value he gave, or the word of the page. Whose it is says `pressed`; empty where nothing was chosen.", since: 66 },
+    description: "What holds or was ticked: the texts of the options, the value he gave, or the word of the page; where `pressed` is typed, what a reader took from his words. Empty where nothing was chosen: then `answer`, if there is one, is his own words, and none of the options was taken.", since: 66 },
   { on: ALL, name: null, property: "pressed", type: { value_type: "question_pressed" }, restricted: "a word of ours", label: null, fill: "answer",
-    description: "Whether he chose it himself: yes, no (our default stood), not_seen (our default stood and he never had the item on his screen), or not_known (a page that did not record the press).", since: 66 },
+    description: "Whether he chose it himself: yes, no (our default stood), not_seen (our default stood and he never had the item on his screen), typed (he pressed nothing: a reader took the answer from his words, see `reading` and `read_by`), or not_known (a page that did not record the press).", since: 66 },
   { on: ALL, name: null, property: "said_by", type: "string", max: 64, restricted: true, label: null, fill: "answer",
     description: "Who filled in the page: a key of `people` of the round, or 'not known'.", since: 66 },
   { on: ALL, name: null, property: "reason", type: "string", max: 24000, restricted: true, label: null, fill: "answer",
     description: "His own words beside it, or the part of his message that answers it, verbatim.", since: 66 },
   { on: ALL, name: null, property: "reading", type: "string", max: 1200, restricted: true, label: null, fill: "reading",
-    description: "How his words were understood where they agree with the choice or make the question pointless, in one sentence; where they differ, `differs` says it.", since: 66 },
+    description: "How his words were understood where they agree with the choice, are the answer themselves or make the question pointless, in one sentence; where they differ, `differs` says it.", since: 66 },
   { on: ALL, name: null, property: "read_by", type: "string", max: 200, restricted: true, label: null, fill: "reading",
     description: "Who read his words that way, and who confirmed it.", since: 66 },
   { on: ALL, name: null, property: "given", type: list, max: 2000, restricted: true, label: null, fill: "program",
-    description: "The page and the round file as he was given them, one entry '<path> sha256:<digest>' each; a round asked by message has the file alone.", since: 66 },
+    description: "The page and the round file as he was given them, one entry '<path> sha256:<digest>' each, that of the file with ' wording:<digest>', by which another round under the same number is refused; a round asked by message has the file alone.", since: 66 },
   { on: ALL, name: null, property: "differs", type: "string", max: 1200, restricted: true, label: null, fill: "reading",
-    description: "How his tick and his words differ, or how two people answered unlike. Not empty: nothing is decided, and it is asked again.", since: 66 },
+    description: "How his tick and his words differ, how two people answered unlike, or which decision of his stood before an answer that he took back. Not empty: nothing is decided, and it is asked again.", since: 66 },
   { on: ALL, name: null, property: "adds", type: { array: { ref: "request" } }, restricted: "references", label: null, fill: "reading",
     description: "The requests that his words opened: an order of its own beside the answer.", since: 66 },
   { on: ALL, name: null, property: "answer", type: "string", max: 1200, restricted: true, label: null, fill: "program",
-    description: "The answer given, or the reason the question was withdrawn. For an item of a round its choice as one text, cut to the bound; `choice` holds it whole.", since: 42 },
+    description: "The answer given, or the reason the question was withdrawn. For an item of a round its choice as one text, or his own words where he took none of the options, cut to the bound; `choice` and `reason` hold them whole.", since: 42 },
   { on: ALL, name: null, property: "answered_by_request", type: { ref: "request" }, restricted: "a reference", label: null, fill: "program", need: true,
     description: "The user's current verified request that answered (a question to the user). When he answered an item of a round is its said_at.", since: 42 },
 ];

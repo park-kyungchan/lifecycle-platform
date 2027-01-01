@@ -593,6 +593,7 @@
    "base": "string",
    "enum": [
     "yes",
+    "typed",
     "no",
     "not_seen",
     "not_known"
@@ -3577,7 +3578,7 @@
      "type": "string",
      "required": false,
      "max_bytes": 64,
-     "description": "Who decides this item: a key of `people` of the round, or user where the round names nobody. An item for two people is two rows.",
+     "description": "Who decides this item: a key of `people` of the round, or user where the round names nobody. An item for two people is two rows; of an old page on which nobody said who answers, one row that names both.",
      "restricted": true
     },
     "again_of": {
@@ -3585,7 +3586,7 @@
       "ref": "question"
      },
      "required": false,
-     "description": "The question of an earlier round that this one asks again; once this one is answered, that one is replaced."
+     "description": "The question of an earlier round that this one asks again; once he answered this one, that one is replaced. Our default, left alone here, replaces no decision of his."
     },
     "round": {
      "type": "integer",
@@ -3612,7 +3613,7 @@
       "array": "string"
      },
      "required": false,
-     "description": "What holds or was ticked: the texts of the options, the value he gave, or the word of the page. Whose it is says `pressed`; empty where nothing was chosen.",
+     "description": "What holds or was ticked: the texts of the options, the value he gave, or the word of the page; where `pressed` is typed, what a reader took from his words. Empty where nothing was chosen: then `answer`, if there is one, is his own words, and none of the options was taken.",
      "restricted": true
     },
     "pressed": {
@@ -3620,7 +3621,7 @@
       "value_type": "question_pressed"
      },
      "required": false,
-     "description": "Whether he chose it himself: yes, no (our default stood), not_seen (our default stood and he never had the item on his screen), or not_known (a page that did not record the press)."
+     "description": "Whether he chose it himself: yes, no (our default stood), not_seen (our default stood and he never had the item on his screen), typed (he pressed nothing: a reader took the answer from his words, see `reading` and `read_by`), or not_known (a page that did not record the press)."
     },
     "said_by": {
      "type": "string",
@@ -3640,7 +3641,7 @@
      "type": "string",
      "required": false,
      "max_bytes": 1200,
-     "description": "How his words were understood where they agree with the choice or make the question pointless, in one sentence; where they differ, `differs` says it.",
+     "description": "How his words were understood where they agree with the choice, are the answer themselves or make the question pointless, in one sentence; where they differ, `differs` says it.",
      "restricted": true
     },
     "read_by": {
@@ -3655,14 +3656,14 @@
       "array": "string"
      },
      "required": false,
-     "description": "The page and the round file as he was given them, one entry '<path> sha256:<digest>' each; a round asked by message has the file alone.",
+     "description": "The page and the round file as he was given them, one entry '<path> sha256:<digest>' each, that of the file with ' wording:<digest>', by which another round under the same number is refused; a round asked by message has the file alone.",
      "restricted": true
     },
     "differs": {
      "type": "string",
      "required": false,
      "max_bytes": 1200,
-     "description": "How his tick and his words differ, or how two people answered unlike. Not empty: nothing is decided, and it is asked again.",
+     "description": "How his tick and his words differ, how two people answered unlike, or which decision of his stood before an answer that he took back. Not empty: nothing is decided, and it is asked again.",
      "restricted": true
     },
     "adds": {
@@ -3678,7 +3679,7 @@
      "type": "string",
      "required": false,
      "max_bytes": 1200,
-     "description": "The answer given, or the reason the question was withdrawn. For an item of a round its choice as one text, cut to the bound; `choice` holds it whole.",
+     "description": "The answer given, or the reason the question was withdrawn. For an item of a round its choice as one text, or his own words where he took none of the options, cut to the bound; `choice` and `reason` hold them whole.",
      "restricted": true
     },
     "answered_by_request": {
@@ -7824,7 +7825,7 @@
     },
     {
      "code": "question_not_decided",
-     "message": "Name questions of this intent that are answered, or assumed and seen by him, and leave out none that the criterion holds.",
+     "message": "Name questions of this intent that are answered, or assumed, seen by him and not decided otherwise before, and leave out none that the criterion holds.",
      "none": [
       {
        "all": [
@@ -15903,6 +15904,28 @@
      ]
     },
     {
+     "code": "another_question",
+     "message": "This item stands with another question: a new round takes a number of its own.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$question"
+        },
+        {
+         "present": "$question.round"
+        },
+        {
+         "ne": [
+          "$question.text",
+          "$text"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
      "code": "state_not_settled",
      "message": "An item is settled as open, answered, assumed or withdrawn.",
      "all": [
@@ -16066,8 +16089,80 @@
      ]
     },
     {
+     "code": "typed_without_his_words",
+     "message": "A choice that a reader took from his words needs the words, and as an answer how they were read.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$pressed"
+        },
+        {
+         "eq": [
+          "$pressed",
+          "typed"
+         ]
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "present": "$reason"
+            },
+            {
+             "ne": [
+              "$reason",
+              ""
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "all": [
+        {
+         "present": "$pressed"
+        },
+        {
+         "eq": [
+          "$pressed",
+          "typed"
+         ]
+        },
+        {
+         "eq": [
+          "$state",
+          "answered"
+         ]
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "present": "$reading"
+            },
+            {
+             "ne": [
+              "$reading",
+              ""
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
      "code": "earlier_left_open",
-     "message": "An item asked again that he saw and that is not open closes the earlier one: use settle_question_again.",
+     "message": "An item asked again that he saw and that is not open closes the earlier one, unless he left it alone and had decided the earlier one: use settle_question_again.",
      "none": [
       {
        "all": [
@@ -16091,6 +16186,39 @@
              "eq": [
               "$pressed",
               "not_seen"
+             ]
+            }
+           ]
+          }
+         ]
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "eq": [
+              "$state",
+              "assumed"
+             ]
+            },
+            {
+             "all": [
+              {
+               "present": "$again_of"
+              },
+              {
+               "exists": "$again_of"
+              },
+              {
+               "in": [
+                "$again_of.state",
+                [
+                 "answered",
+                 "withdrawn"
+                ]
+               ]
+              }
              ]
             }
            ]
@@ -16136,7 +16264,7 @@
    ]
   },
   "settle_question_again": {
-   "description": "Settle one item of an interview round that asks an earlier one again and is no longer open: the earlier one is replaced in the same step.",
+   "description": "Settle one item of an interview round that asks an earlier one again and is no longer open: the earlier one is replaced in the same step. Not for a default that he left alone after he had decided the earlier one.",
    "parameters": {
     "question": {
      "type": {
@@ -16336,6 +16464,28 @@
      ]
     },
     {
+     "code": "another_question",
+     "message": "This item stands with another question: a new round takes a number of its own.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$question"
+        },
+        {
+         "present": "$question.round"
+        },
+        {
+         "ne": [
+          "$question.text",
+          "$text"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
      "code": "state_not_settled",
      "message": "An item is settled as open, answered, assumed or withdrawn.",
      "all": [
@@ -16499,6 +16649,113 @@
      ]
     },
     {
+     "code": "typed_without_his_words",
+     "message": "A choice that a reader took from his words needs the words, and as an answer how they were read.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$pressed"
+        },
+        {
+         "eq": [
+          "$pressed",
+          "typed"
+         ]
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "present": "$reason"
+            },
+            {
+             "ne": [
+              "$reason",
+              ""
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "all": [
+        {
+         "present": "$pressed"
+        },
+        {
+         "eq": [
+          "$pressed",
+          "typed"
+         ]
+        },
+        {
+         "eq": [
+          "$state",
+          "answered"
+         ]
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "present": "$reading"
+            },
+            {
+             "ne": [
+              "$reading",
+              ""
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "his_decision_stands",
+     "message": "What he left alone is our default and replaces no decision of his: use settle_question, which leaves the earlier item as it is.",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$state",
+          "assumed"
+         ]
+        },
+        {
+         "all": [
+          {
+           "present": "$again_of"
+          },
+          {
+           "exists": "$again_of"
+          },
+          {
+           "in": [
+            "$again_of.state",
+            [
+             "answered",
+             "withdrawn"
+            ]
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
      "code": "again_unknown",
      "message": "Name the earlier item of a round of the same intent; this one is not open, and he had it on his screen.",
      "all": [
@@ -16622,7 +16879,7 @@
     },
     {
      "code": "question_not_decided",
-     "message": "Name questions of this intent that are answered, or assumed and seen by him, and leave out none that the criterion holds.",
+     "message": "Name questions of this intent that are answered, or assumed, seen by him and not decided otherwise before, and leave out none that the criterion holds.",
      "all": [
       {
        "exists": "$criterion"
@@ -17376,7 +17633,7 @@
   },
   "sql_criterion_questions_unfit": {
    "kind": "sql",
-   "description": "How many questions of a list a criterion cannot rest on: those new to it that are not answered or assumed items of the intent that he saw, and those it holds that the list leaves out. 0: the list may be written.",
+   "description": "How many questions of a list a criterion cannot rest on: those new to it that are not answered or assumed items of the intent that he saw, or whose default he left alone although he had decided the matter before, and those it holds that the list leaves out. 0: the list may be written.",
    "parameters": {
     "intent": {
      "type": {
@@ -17402,7 +17659,7 @@
    },
    "returns": "integer",
    "answer_bytes": 64,
-   "sql": "SELECT (SELECT count(*) FROM json_each(:questions) AS e WHERE NOT EXISTS (SELECT 1 FROM object_criterion AS c, json_each(c.questions) AS o WHERE c._key = json_extract(:criterion, '$.native_key') AND json_extract(o.value, '$.native_key') = json_extract(e.value, '$.native_key')) AND NOT EXISTS (SELECT 1 FROM object_question AS q WHERE q._key = json_extract(e.value, '$.native_key') AND json_extract(q.intent, '$.native_key') = json_extract(:intent, '$.native_key') AND q.state IN ('answered', 'assumed') AND coalesce(q.pressed, '') != 'not_seen')) + (SELECT count(*) FROM object_criterion AS c, json_each(c.questions) AS o WHERE c._key = json_extract(:criterion, '$.native_key') AND NOT EXISTS (SELECT 1 FROM json_each(:questions) AS e WHERE json_extract(e.value, '$.native_key') = json_extract(o.value, '$.native_key'))) AS unfit"
+   "sql": "SELECT (SELECT count(*) FROM json_each(:questions) AS e WHERE NOT EXISTS (SELECT 1 FROM object_criterion AS c, json_each(c.questions) AS o WHERE c._key = json_extract(:criterion, '$.native_key') AND json_extract(o.value, '$.native_key') = json_extract(e.value, '$.native_key')) AND NOT EXISTS (SELECT 1 FROM object_question AS q WHERE q._key = json_extract(e.value, '$.native_key') AND json_extract(q.intent, '$.native_key') = json_extract(:intent, '$.native_key') AND q.state IN ('answered', 'assumed') AND coalesce(q.pressed, '') != 'not_seen' AND NOT (q.state = 'assumed' AND EXISTS (SELECT 1 FROM object_question AS b WHERE b._key = json_extract(q.again_of, '$.native_key') AND b.state IN ('answered', 'withdrawn'))))) + (SELECT count(*) FROM object_criterion AS c, json_each(c.questions) AS o WHERE c._key = json_extract(:criterion, '$.native_key') AND NOT EXISTS (SELECT 1 FROM json_each(:questions) AS e WHERE json_extract(e.value, '$.native_key') = json_extract(o.value, '$.native_key'))) AS unfit"
   }
  },
  "grants": [

@@ -29,6 +29,7 @@ ENV = {k: v for k, v in os.environ.items() if k not in ("ONT_AGENT", "ONT_ROLE",
 INTENT = "tea-room"
 SCRATCH = None
 WHOLE = {"id": INTENT, "title": "The tea room"}
+NONE = "이 중에 없음, 제 말이 답입니다"  # what the page copies when he takes none of the options
 
 
 def setUpModule():
@@ -96,12 +97,15 @@ class Settle(unittest.TestCase):
         made = self.apply("record_request", words=words, words_verified=True, reading=words, kind=kind, topic="tea", said_at=f"2026-06-01T10:{self.minute:02}:00Z")
         return made["edits"][0]["id"]["native_key"]
 
-    def settle(self, round_, text, readings=None, request=None, *options, env=None, fails=False, script=SCRIPT, page=True):
-        """Through the command, as the Lead runs it. Answers what it printed."""
+    def settle(self, round_, text, readings=None, request=None, *options, env=None, fails=False, script=SCRIPT, page=True, beside=None):
+        """Through the command, as the Lead runs it. Answers what it printed. page: False, or what the page holds beside its wording."""
         (self.dir / "r.json").write_text(json.dumps(round_), encoding="utf-8")
         (self.dir / "r.html").unlink(missing_ok=True)
         if page:
-            (self.dir / "r.html").write_text(f"the page of {MODULE.digest_of(round_)}", encoding="utf-8")
+            (self.dir / "r.html").write_text(f"the page of {MODULE.digest_of(round_)} {'' if page is True else page}", encoding="utf-8")
+        if beside is not None:
+            (self.dir / "b.json").write_text(json.dumps(beside), encoding="utf-8")
+            options = (*options, "--beside", self.dir / "b.json")
         (self.dir / "a.txt").write_text(text, encoding="utf-8")
         (self.dir / "f.json").write_text(json.dumps(readings or {}), encoding="utf-8")
         request = request or self.request("a pasted answer")
@@ -393,7 +397,7 @@ class Settle(unittest.TestCase):
         row, = self.rows("r1-Q1")
         self.assertEqual(row["given"], before["r1-Q1"]["given"])  # the page has moved since; the row still leads to it
         self.assertEqual((row["state"], row["choice"], row["answer"], row.get("differs"), row["pressed"], row["reason"], row["answered_by_request"]),
-                         ("answered", ["no"], "no", None, "yes", "leave the door bare", later), out)
+                         ("answered", ["no"], "no", None, "typed", "leave the door bare", later), out)
         self.assertEqual({k: v for k, v in self.rows().items() if k != "r1-Q1"}, {k: v for k, v in before.items() if k != "r1-Q1"})
         thread = self.command("thread", f"{INTENT}-r1-Q1")
         self.assertIn("choice: no\n", thread)
@@ -425,7 +429,8 @@ class Settle(unittest.TestCase):
         self.settle(round_, pasted(round_, ("Q1", "(2) the second picture")))
         row, = self.rows("r1-Q1")
         self.assertEqual(row["seen"], ["왜 묻나: why Q1", "고르면: a blue door / a red door", "추천하는 까닭: blue is seen from afar"])
-        self.assertEqual(row["given"], [f"{path} sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}" for path in (self.dir / "r.html", self.dir / "r.json")])
+        page, file = (f"{path} sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}" for path in (self.dir / "r.html", self.dir / "r.json"))
+        self.assertEqual(row["given"], [page, f"{file} wording:{MODULE.digest_of(round_)}"])
         other = self.dir / "other.html"
         other.write_text("a page of another wording", encoding="utf-8")
         self.assertIn("page_of_another_wording", self.settle(round_, pasted(round_), None, None, "--page", other, fails=True))
@@ -472,7 +477,7 @@ class Settle(unittest.TestCase):
         self.settle(tea_round(), pasted(tea_round(), ("Q1", "(2) no"), ("P1", "넣기"), tail=["[꼭 답할 것 중 남음] Q3"]))
         q1, q2, p1, q3 = (f"{INTENT}-r1-{item}" for item in ("Q1", "Q2", "P1", "Q3"))
         old = self.apply("add_criterion", intent=self.ref("intent", INTENT), statement="As R1-Q1 says, the door is bare", check="look at it")["edits"][0]["id"]["native_key"]
-        self.assertIn("criteria: none is linked to it", self.command("thread", q1))
+        self.assertIn("no criterion rests on this answer", self.command("thread", q1))
         self.command("criterion", q1, q2, "--add-to", old)
         self.command("criterion", p1, "--add-to", old)
         for key in (q1, q2, p1):
@@ -533,6 +538,175 @@ class Settle(unittest.TestCase):
         out = self.settle(tea_round(), text, {"Q1": "same: bare"}, word, "--read-by", "another", script=skill / "scripts/interview")
         self.assertIn("0 written, 7 stood already", out)
         self.assertEqual(self.changes(), before)
+
+    # What a second fresh look found on 2027-01-01 (DESIGN-B-4); each of these failed on the head before.
+    # spec: specs/ap/interview.md#R34
+    def test_another_round_under_a_number_that_stands_is_refused_and_the_same_one_is_not(self):
+        text, word = pasted(tea_round(), ("Q1", "(2) no"), whole="fine"), self.request("a pasted answer")
+        self.settle(tea_round(), text, {"all": "same: content"}, word)
+        rows, changes = self.rows(), self.changes()
+        other = {**tea_round(), "questions": [question("Q1", "Do we sell cakes?", ["yes", "no"], 0)]}
+        elsewhere = {**tea_round(), "questions": [question("K1", "Do we sell cakes?", ["yes", "no"], 0)], "proposals": [], "criteria": []}
+        for round_ in (other, elsewhere):
+            self.assertIn(f"round_of_another_wording@{INTENT}-r1", self.settle(round_, pasted(round_), None, word, fails=True))
+            self.assertIn(f"round_of_another_wording@{INTENT}-r1", self.settle(round_, "a pasted answer", {round_["questions"][0]["id"]: {"choice": "(2)", "reading": "same: no"}}, word, page=False, fails=True))
+        reworded = {**tea_round(), "title": "Our tea room", "settled": ["it is small"]}  # a field of the round itself is no wording of an item
+        self.assertIn("0 written, 8 stood already", self.settle(reworded, text, {"all": "same: content"}, word))
+        self.assertEqual((self.rows(), self.changes()), (rows, changes))
+        with self.assertRaises(MODULE.Refused) as refused:
+            self.apply("settle_question", question=self.ref("question", f"{INTENT}-r1-Q1"), intent=self.ref("intent", INTENT), **{"from": "interview"}, text="Do we sell cakes?", round=1,
+                       item_kind="question", state="assumed", asked_at="2026-06-01T10:00:00Z", answered_by_request=self.ref("request", word))
+        self.assertIn("another_question", str(refused.exception))
+        self.assertEqual(self.rows(), rows)
+
+    # spec: specs/ap/interview.md#R18
+    # spec: specs/ap/interview.md#R25
+    def test_a_default_that_he_left_alone_never_replaces_what_he_decided(self):
+        self.settle(tea_round(), pasted(tea_round(), ("Q1", "(2) no"), ("Q3", "아직 안 정함", "there is a tap"), ("C2", "이상함")), {"Q3": "drops: nobody pours"})
+        again = {**tea_round(2), "questions": [question("Q1", "Hours on the door after all?", ["yes, small", "no"], 0, again_of="r1-Q1"), question("Q3", "Who pours on feast days?", ["we", "the guest"], 0, again_of="r1-Q3")],
+                 "proposals": [], "criteria": [{"id": "C2", "text": "Hardly a cup is chipped", "pass": "one", "fail": "ten", "again_of": "r1-C2"}]}
+        out = self.settle(again, pasted(again))
+        self.assertEqual([row["state"] for row in self.rows("r1-Q1", "r1-Q3", "r1-C2", "r2-Q1", "r2-Q3", "r2-C2")], ["answered", "withdrawn", "answered", "assumed", "assumed", "assumed"], out)
+        self.assertEqual(self.rows("r2-Q1")[0]["again_of"], f"{INTENT}-r1-Q1")
+        self.assertIn(f"- {INTENT}-r1-Q1 stands: no; our default in {INTENT}-r2-Q1, which he left alone, differs: yes, small", out)
+        self.assertEqual(set(self.criteria()), {"r1-C1"})
+        self.assertIn("question_not_decided", self.command("criterion", f"{INTENT}-r2-Q1", "--statement", "The hours are on the door", "--check", "look", fails=True))
+        self.assertIn("applied", self.command("criterion", f"{INTENT}-r1-Q1", "--statement", "The door is bare", "--check", "look"))
+        kept = {name: value for name, value in self.rows("r2-Q1")[0].items() if name not in ("intent", "to", "class", "again_of", "answered_by_request", "adds")}
+        with self.assertRaises(MODULE.Refused) as refused:
+            self.apply("settle_question_again", **kept, question=self.ref("question", f"{INTENT}-r2-Q1"), intent=self.ref("intent", INTENT), again_of=self.ref("question", f"{INTENT}-r1-Q1"),
+                       answered_by_request=self.ref("request", self.first))
+        self.assertIn("his_decision_stands", str(refused.exception))
+        # What he presses later does replace it; taking that back does not make our default the state of the matter.
+        self.settle(again, pasted(again, ("Q1", "(1) yes, small")))
+        self.assertEqual([row["state"] for row in self.rows("r1-Q1", "r2-Q1")], ["replaced", "answered"])
+        for written in (1, 0):
+            self.assertIn(f"{written} written", self.settle(again, pasted(again)))
+            row, = self.rows("r2-Q1")
+            self.assertEqual((row["state"], row["differs"]), ("open", f"{MODULE.TAKEN_BACK}no"))
+        self.assertIn("r2-Q1", self.open())
+
+    # spec: specs/ap/interview.md#R35
+    def test_an_answer_outside_our_options_is_his_own_words_once_they_are_read_so(self):
+        text = pasted(tea_round(), ("Q1", NONE, "only on Sundays"), ("Q2", "안 누름, 추천은 (1,3) green / barley", "only coffee"), ("Q3", "아직 안 정함", "my aunt pours"), ("P1", NONE, "cups yes, a shelf no"),
+                      ("C1", NONE, "two guests, not one"))
+        err = self.settle(tea_round(), text, {"Q1": "same: as he chose"}, fails=True)
+        self.assertIn("reading_impossible@Q1", err)
+        self.assertIn("reading_missing@P1: → none of these (pressed: yes); his words: cups yes, a shelf no", err)
+        self.settle(tea_round(), text, {key: "own: trial" for key in ("Q1", "Q2", "Q3", "P1", "C1")})
+        rows = self.rows()
+        self.assertEqual({key: (row["state"], row["answer"], row.get("choice"), row["pressed"]) for key, row in rows.items() if row.get("reason")},
+                         {"r1-Q1": ("answered", "only on Sundays", None, "yes"), "r1-Q2": ("answered", "only coffee", None, "typed"), "r1-Q3": ("answered", "my aunt pours", None, "typed"),
+                          "r1-P1": ("answered", "cups yes, a shelf no", None, "yes"), "r1-C1": ("answered", "two guests, not one", None, "yes")})
+        self.assertEqual((rows["r1-Q1"]["options"], rows["r1-Q1"]["default_answer"], rows["r1-Q1"]["reading"]), (["yes, one line", "no"], "yes, one line", "trial"))
+        self.assertEqual((self.open(), set(self.criteria())), (set(), {"r1-C2"}))
+        self.assertIn("none of the options was taken; his own words: only on Sundays", self.command("thread", f"{INTENT}-r1-Q1"))
+        # A tick that says otherwise is his, or on an old page may be his: then his words decide nothing.
+        for tick, old in (("(2) no", False), ("(1) yes, one line", True)):
+            ticked = pasted(tea_round(), ("Q1", tick, "only on Sundays"), old=old)
+            self.assertIn("reading_impossible@Q1", self.settle(tea_round(), ticked, {"Q1": "own: on Sundays"}, fails=True))
+            self.settle(tea_round(), ticked, {"Q1": "differs: he says Sundays"})
+            self.assertEqual((self.rows("r1-Q1")[0]["state"], self.rows("r1-Q1")[0].get("answer")), ("open", None))
+        self.settle(tea_round(), "only on Sundays", {"Q1": {"reading": "own: on Sundays alone"}}, self.request("only on Sundays"), page=False)  # asked again, he types
+        row, = self.rows("r1-Q1")
+        self.assertEqual((row["state"], row["answer"], row.get("choice"), row["pressed"], row.get("differs")), ("answered", "only on Sundays", None, "typed", None))
+        # Nothing ticked out of several is a choice and no words; none of these without words is no answer.
+        self.settle(tea_round(), pasted(tea_round(), ("Q1", NONE), ("Q2", "() 없음")))
+        self.assertEqual([(row["state"], row.get("answer"), row["pressed"]) for row in self.rows("r1-Q1", "r1-Q2")], [("open", None, "yes"), ("answered", None, "yes")])
+
+    # What is expected of an answer and what came of it stand on the criterion that rests on it (DESIGN-B-5).
+    # spec: specs/ap/interview.md#R24
+    def test_the_thread_says_what_came_of_an_answer_or_that_nothing_rests_on_it(self):
+        self.settle(tea_round(), pasted(tea_round(), ("Q1", "(2) no"), ("C1", "맞음"), ("C2", "맞음")))
+        out = self.command("thread", f"{INTENT}-r1-Q1")
+        self.assertIn("no criterion rests on this answer", out)
+        found = {key: row["id"] for key, row in self.criteria().items()}
+        self.assertIn("  result: not checked yet", self.command("thread", f"{INTENT}-r1-C1"))
+        self.apply("check_criterion", criterion=found["r1-C1"], state="fail", evidence="she called us twice")
+        word = self.ref("request", self.request("let it go"))
+        self.apply("route_request", request=word, subject=self.ref("intent", INTENT))
+        self.apply("waive_criterion", criterion=found["r1-C2"], by=word, reason="cups do chip")
+        out = self.command("thread", f"{INTENT}-r1-C1")
+        self.assertRegex(out, r"  result: fail, checked 20\S+Z: she called us twice\n")
+        self.assertNotIn("no criterion rests on this answer", out)
+        self.assertRegex(self.command("thread", f"{INTENT}-r1-C2"), r"  result: waived by \S+: cups do chip\n")
+
+    # spec: specs/ap/interview.md#R19
+    # spec: specs/ap/interview.md#R35
+    def test_two_people_who_each_answer_in_their_own_words_are_not_taken_to_agree(self):
+        round_ = {**tea_round(), "people": {"me": "I", "sister": "my sister"}, "questions": [question("Q1", "Hours on the door?", ["yes", "no"], 0)], "proposals": [], "criteria": []}
+        for who, words in (("me", "on Sundays"), ("sister", "on Mondays")):
+            self.settle(round_, pasted(round_, ("Q1", NONE, words), who=who), {"Q1": "own: a day"})
+        mine, hers = self.rows("r1-Q1-me", "r1-Q1-sister")
+        self.assertEqual((mine["state"], hers["state"], hers["differs"]), ("answered", "open", "two people answered unlike: me: on Sundays; sister: on Mondays"))
+        self.settle(round_, pasted(round_, ("Q1", NONE, "on Mondays"), who="me"), {"Q1": "own: a day"})
+        self.assertEqual([(row["state"], row["answer"]) for row in self.rows("r1-Q1-me", "r1-Q1-sister")], [("answered", "on Mondays")] * 2)
+
+    # spec: specs/ap/interview.md#R9
+    # spec: specs/ap/interview.md#R27
+    def test_a_choice_that_a_reader_took_from_his_words_does_not_say_that_he_pressed_it(self):
+        word = self.request("1 no, the rest as recommended")
+        named = {"Q1": {"choice": "(2)", "words": "1 no", "reading": "same: no hours"}, **{key: {"choice": "추천", "words": "the rest as recommended", "reading": "same: as recommended"} for key in ("Q2", "Q4")}}
+        self.settle(tea_round(), "1 no, the rest as recommended", named, word, page=False)
+        self.assertEqual([(row["pressed"], row["choice"], row["default_answer"]) for row in self.rows("r1-Q1", "r1-Q2", "r1-Q4")],
+                         [("typed", ["no"], "yes, one line"), ("typed", ["green", "barley"], "green / barley"), ("typed", ["Tea Room"], "Tea Room")])
+        self.settle(tea_round(), pasted(tea_round(), ("Q1", "(2) no")))
+        self.assertEqual(self.rows("r1-Q1")[0]["pressed"], "yes")
+        item = {"intent": self.ref("intent", INTENT), "from": "interview", "text": "Who pours?", "round": 1, "item_kind": "question", "asked_at": "2026-06-01T10:00:00Z", "answered_by_request": self.ref("request", word)}
+        for more in ({"state": "assumed"}, {"state": "answered", "reason": "we do"}):
+            with self.assertRaises(MODULE.Refused) as refused:
+                self.apply("settle_question", question=self.ref("question", f"{INTENT}-r1-Q9"), pressed="typed", choice=["we"], **item, **more)
+            self.assertIn("typed_without_his_words", str(refused.exception))
+
+    # spec: specs/ap/interview.md#R36
+    def test_an_old_round_is_told_beside_its_file_who_was_asked_and_what_it_asked_again(self):
+        first, second = tea_round(), tea_round(2)
+        self.settle(first, pasted(first, ("Q1", "(2) no"), ("Q3", "아직 안 정함", "later"), old=True), {"Q3": "differs: not yet"})
+        text, word = pasted(second, ("Q3", "(1) we"), old=True), self.request("a pasted answer")
+        self.settle(second, text, None, word)
+        before = self.rows()
+        self.assertIn("r1-Q3", self.open())
+        beside = {"Q3": {"again_of": "r1-Q3", "asked": "sister"}, "Q1": {"asked": ["me", "sister"], "again_of": "r1-Q1"}}
+        self.assertIn("2 written", self.settle(second, text, None, word, beside=beside))
+        rows = self.rows()
+        self.assertEqual({key for key in rows if rows[key] != before[key]}, {"r1-Q3", "r2-Q1", "r2-Q3"})
+        self.assertEqual((rows["r1-Q3"]["state"], rows["r2-Q3"]["asked"], rows["r2-Q3"]["again_of"], rows["r2-Q1"]["asked"], rows["r2-Q1"]["said_by"]), ("replaced", "sister", f"{INTENT}-r1-Q3", "me, sister", "not known"))
+        self.assertNotIn("r1-Q3", self.open())
+        for again in (None, beside):  # said once, it stays, and the page he answered is still the same
+            self.assertIn("0 written", self.settle(second, text, None, word, beside=again))
+        self.assertEqual(self.rows(), rows)
+        self.settle(second, pasted(second, ("Q3", "(2) the guest"), ("Q1", "(2) no"), old=True))  # a correction that says nothing of it
+        self.assertEqual([(row["choice"], row["asked"], row["again_of"]) for row in self.rows("r2-Q3", "r2-Q1")], [(["the guest"], "sister", f"{INTENT}-r1-Q3"), (["no"], "me, sister", f"{INTENT}-r1-Q1")])
+        self.assertEqual((rows["r1-Q1"]["state"], self.rows("r1-Q1")[0]["state"]), ("answered", "replaced"))  # closed by his press, not by our default
+        word = self.request("a pasted answer")
+        for code, wrong in (("beside_unknown@Q9", {"Q9": {"asked": "me"}}), ("beside_malformed@Q1", {"Q1": {"ask": "me"}}), ("beside_malformed@Q1", {"Q1": {"asked": "My Sister"}}), ("beside_malformed@Q1", {"Q1": {"again_of": "r2-Q3"}})):
+            self.assertIn(code, self.settle(second, text, None, word, beside=wrong, fails=True))
+        told = {**tea_round(3), "people": {"me": "I"}}
+        told["questions"][0]["again_of"] = "r2-Q1"
+        err = self.settle(told, pasted(told), beside={"Q1": {"again_of": "r1-Q1", "asked": "me"}}, fails=True)
+        self.assertIn("beside_known@Q1: again_of", err)
+        self.assertIn("beside_known@Q1: asked", err)
+
+    # spec: specs/ap/interview.md#R11
+    # spec: specs/ap/interview.md#R20
+    def test_what_is_not_carried_of_the_round_and_a_line_of_the_page_alone_are_named(self):
+        round_ = {**tea_round(), "stage": "design", "decided": ["we paint the door"]}
+        text = pasted(round_, whole="make it warm", tail=["[꼭 답할 것 중 남음] Q3", "#warm colours please", "#look none · saw marble", "  덧붙임: bolder"])
+        out = self.settle(round_, text, {"all": "same: bolder"}, page="return '\\n#look ' + pick; \"#warmth\"")
+        self.assertEqual(self.rows("r1-all")[0]["reason"], "make it warm #warm colours please bolder")
+        self.assertIn("Not carried:\n- of the round itself, kept in its file alone: decided, stage\n- a line of the page, no words of his: #look none · saw marble", out)
+        out = self.settle(tea_round(2), pasted(tea_round(2)))
+        self.assertIn("kept in its file alone: title", out)
+
+    # spec: specs/ap/interview.md#R6
+    def test_what_check_lets_through_is_never_too_long_for_settle(self):
+        for number, size in enumerate((100, 3900, 4100), 1):
+            round_ = {**tea_round(number), "questions": [question("Q1", "Which?", ["a", "b"], 0, shows=["s" * size, "t" * size], because="b" * size)]}
+            checked = MODULE.length_faults(round_, "r.json")
+            settled = self.settle(round_, pasted(round_), fails=size == 4100)
+            self.assertEqual(bool(checked), size == 4100, checked)
+            if checked:
+                self.assertIn(checked[0], settled)
 
 
 if __name__ == "__main__":

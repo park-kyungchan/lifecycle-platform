@@ -14,6 +14,9 @@
 //                                    true once it is marked as odd; null for a question with "first" until he answers
 //   Interview.set(id, value)         he chose this: call it for an act of his alone, never while drawing, because the press
 //                                    itself is kept, also when he presses the recommendation. null takes his choice back
+//   Interview.none(id[, true])       true: he takes none of what you offer, and his words beside the item are the answer. Offer it with
+//                                    every item that has options, and lead him to the field for his words; `get` is null then, `set`
+//                                    takes it back, and until he has written something the item stands in `open`
 //   Interview.pressed(id)            whether he chose it himself; show the recommendation and his choice as two things
 //   Interview.note(id[, text])       reads or keeps his own words beside an item; the id "all" is the whole page
 //   Interview.changed(id)            he chose it or wrote beside it
@@ -23,7 +26,8 @@
 //   Interview.copy(field)            copies it; where the browser refuses, shows and selects it in that textarea
 //   Interview.saw(id)                he has had the item before his eyes. Elements that carry data-ask="<id>" are watched
 //                                    by themselves; call it only for what is drawn on a canvas
-//   Interview.open()                 the ids of questions with "first" that he has not answered
+//   Interview.open()                 the ids of questions with "first" that he has not answered, and of items where he took none of the
+//                                    options and has not written his own answer yet
 //   Interview.missing()              ids that no element of the page carries as data-ask="<id>"; must be empty
 //   Interview.people()               {key: words on the page} when more than one person answers this round, else null. Then ask
 //                                    once who is answering, before the first question
@@ -76,10 +80,15 @@ const Interview = ((round, fields) => {
     parts(id) {
       known(id);
       // The recommendation and our reason for it lean him: a question with "first" shows neither before his answer.
-      return shown(id).filter(f => !['default', 'because'].includes(f.name) || api.get(id) !== null)
+      return shown(id).filter(f => !['default', 'because'].includes(f.name) || byDefault(id) !== null || api.get(id) !== null)
         .map(f => ({ name: f.name, label: f.label, value: items[id].item[f.name], text: plain(id, f) }));
     },
-    get(id) { known(id); return api.pressed(id) ? kept.answers[id].value : byDefault(id); },
+    get(id) { known(id); return api.none(id) ? null : api.pressed(id) ? kept.answers[id].value : byDefault(id); },
+    none(id, yes) {
+      known(id);
+      if (yes) { kept.answers[id] = { none: true, wording: wording(id) }; keep(); }
+      return api.pressed(id) && !!kept.answers[id].none;
+    },
     pressed(id) { known(id); const a = kept.answers[id]; return !!a && a.wording === wording(id); },
     set(id, value) {
       known(id);
@@ -96,7 +105,7 @@ const Interview = ((round, fields) => {
     changes() { return mine().filter(api.changed); },
     saw(id) { known(id); if (kept.seen[id] !== wording(id)) { kept.seen[id] = wording(id); store(); } },
     unseen() { return mine().filter(id => kept.seen[id] !== wording(id) && !api.changed(id)); },
-    open() { return mine().filter(id => api.get(id) === null); },
+    open() { return mine().filter(id => api.get(id) === null && !(api.none(id) && api.note(id))); },
     people() { return people; },
     who(key) {
       if (key !== undefined) {
@@ -125,7 +134,7 @@ const Interview = ((round, fields) => {
       if (who) lines.push('[답한 사람] ' + who);
       for (const id of changes) {
         lines.push('#' + id + ' ' + name(id));
-        lines.push('  → ' + (api.pressed(id) ? words(id, api.get(id)) : byDefault(id) === null ? '아직 안 정함' : '안 누름, 추천은 ' + words(id, byDefault(id))));
+        lines.push('  → ' + (api.none(id) ? '이 중에 없음, 제 말이 답입니다' : api.pressed(id) ? words(id, api.get(id)) : byDefault(id) === null ? '아직 안 정함' : '안 누름, 추천은 ' + words(id, byDefault(id))));
         if (api.note(id)) lines.push('  덧붙임: ' + his(api.note(id)));
       }
       if (api.note('all')) lines.push('#all', '  덧붙임: ' + his(api.note('all')));

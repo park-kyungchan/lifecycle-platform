@@ -397,6 +397,10 @@ lead_refused("settle_question_again", "i-unseen", dict(settled, question=item("a
 lead_refused("settle_question", "i-left", dict(settled, question=item("a"), state="assumed", pressed="no", again_of=q_full), "earlier_left_open")
 lead_refused("answer_question", "i-pane", {"question": q_full, "answer": "Another.", "by": yes_word}, "item_of_a_round")
 lead_refused("withdraw_question", "i-withdraw", {"question": q_full, "reason": "Nobody asks.", "session": "s-1"}, "user_question_cannot_be_withdrawn")
+lead_refused("settle_question", "i-other-text", dict(settled, text="Another item?", question=q_full, state="open"), "another_question")
+lead_refused("settle_question", "i-typed-silent", dict(pressed, question=item("a"), pressed="typed", reading="He means one."), "typed_without_his_words")
+lead_refused("settle_question", "i-typed-unread", dict(pressed, question=item("a"), pressed="typed", reason="One."), "typed_without_his_words")
+apply("settle_question", "i-typed", dict(pressed, question=item("typed"), pressed="typed", reason="One.", reading="He means one."))
 apply("settle_question", "i-unseen-kept", dict(settled, question=item("unseen"), state="assumed", pressed="not_seen", choice=["one"]))
 apply("settle_question", "i-dropped", dict(settled, question=item("dropped"), state="withdrawn", pressed="no", reason="No such thing.", reading="It is pointless."))
 assert "rehearsal-v42-r1-dropped" not in [r["question"] for r in fn("sql_open_questions", {"to": "user"}, None)]
@@ -407,10 +411,15 @@ assert "rehearsal-v42-r1-old" in [r["question"] for r in fn("sql_open_questions"
 apply("settle_question_again", "i-again", dict(pressed, question=item("new"), round=2, again_of=item("old")))
 assert (fields(item("old"))["state"], fields(item("new"))["state"]) == ("replaced", "answered")
 assert "rehearsal-v42-r1-old" not in [r["question"] for r in fn("sql_open_questions", {"to": "user"}, None)]
+# Our default, left alone, closes nothing that he decided: the earlier item stays, and no criterion rests on the default.
+left = dict(settled, state="assumed", pressed="no", choice=["two"], round=2, again_of=item("typed"))
+lead_refused("settle_question_again", "i-over", dict(left, question=item("over")), "his_decision_stands")
+apply("settle_question", "i-beside", dict(left, question=item("over")))
+assert (fields(item("typed"))["state"], fields(item("over"))["again_of"]) == ("answered", item("typed"))
 lead_refused("settle_question", "i-closed", dict(pressed, question=item("old")), "question_closed")
 assert [g.get("role") for g in schema["grants"] for a in g["actions"] if a.startswith("settle_question")] == ["lead", "lead"]
 of_item = {"intent": intent_w, "statement": "It is so.", "check": "Look.", "use_action": "work:set_hold"}
-for name, unfit in (("open", q_full), ("gone", item("old")), ("unseen", item("unseen")), ("dropped", item("dropped")), ("absent", item("nobody"))):
+for name, unfit in (("open", q_full), ("gone", item("old")), ("unseen", item("unseen")), ("dropped", item("dropped")), ("default", item("over")), ("absent", item("nobody"))):
     lead_refused("add_criterion", "i-crit-" + name, dict(of_item, questions=[item("left"), unfit]), "question_not_decided")
 rests = created(apply("add_criterion", "i-crit", dict(of_item, questions=[item("left")])), "criterion")
 assert fields(rests)["questions"] == [item("left")]

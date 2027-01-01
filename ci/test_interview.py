@@ -85,6 +85,9 @@ class Check(Case):
             "again_malformed@questions/1-1": lambda r: r["questions"][0].update(again_of="1-1"),
             "use_malformed@criteria/C1": lambda r: r["criteria"][0].update(use_action="a button"),
             "round_empty@round": lambda r: r.update(questions=[], proposals=[], criteria=[]),
+            "too_long@1-1: seen has": lambda r: r["questions"][0].update(why="가" * 1400, because="나" * 1400, shows=["다" * 700, "라" * 700]),
+            "too_long@all: text has": lambda r: r.update(title="가" * 400),
+            "too_long@1-1: asked has": lambda r: r.update(people={"a" * 65: "one", "b": "two"}),
         }
         for code, change in faults.items():
             with self.subTest(code):
@@ -261,6 +264,29 @@ console.log(JSON.stringify([Interview.changes(), Interview.pressed('1-1'), Inter
         before = text.replace("누르거나", "고르거나").replace("안 누름, 추천은 ", "")  # the page before the press was kept
         paste = MODULE.Paste(self.form, before)
         self.assertEqual([paste.of(key)["pressed"] for key in ("1-1", "1-2", "1-3", "1-4")], ["not_known", "not_known", "not_seen", "no"])
+
+    # spec: specs/ap/interview.md#R35
+    def test_none_of_the_options_in_his_own_words_comes_back_as_such(self):
+        text = self.node("""Interview.none('1-1', true); Interview.note('1-1', 'only on Sundays'); Interview.none('1-2', true); Interview.set('1-4', 0); Interview.none('1-4', true); Interview.note('1-4', 'my aunt');
+Interview.none('P1', true); Interview.set('P1', false); Interview.none('C1', true); Interview.set('C1', null);
+console.log(JSON.stringify([Interview.text(), Interview.open(), Interview.none('1-1'), Interview.pressed('1-1'), Interview.get('1-1'), Interview.none('P1'), Interview.changed('C1'), Interview.parts('1-4').map(p => p.name)]));""")
+        text, left, none, pressed, value, out_, changed, parts = json.loads(text)
+        self.assertEqual((left, none, pressed, value, out_, changed), (["1-2"], True, True, None, False, False))
+        self.assertNotIn("default", parts)
+        self.assertIn("#1-1 a question with options?\n  → 이 중에 없음, 제 말이 답입니다\n  덧붙임: only on Sundays", text)
+        paste = MODULE.Paste(self.form, text)
+        self.assertEqual([(paste.of(key)["value"], paste.of(key)["pressed"], paste.of(key)["none"]) for key in ("1-1", "1-2", "1-4")], [(None, "yes", True)] * 3)
+        (self.dir / "a.txt").write_text(text, encoding="utf-8")
+        status, out, err = run("read", self.round(), self.dir / "a.txt")
+        self.assertEqual(status, 0, err)
+        self.assertIn("- 1-1 **his** a question with options? → none of these. His words: only on Sundays", out)
+        self.assertIn("Open: 1-2.", out)
+
+    # spec: specs/ap/interview.md#R35
+    def test_an_answer_of_his_own_survives_a_reload_and_ends_with_the_wording(self):
+        out = self.node("""Interview.none('1-1', true); const kept = JSON.parse(store['interview:the-key-of-the-intent:1']);
+Interview.round.questions[0].options[1] = 'new'; console.log(JSON.stringify([kept.answers['1-1'].none, Interview.none('1-1'), Interview.get('1-1')]));""")
+        self.assertEqual(json.loads(out), [True, False, 0])
 
     # spec: specs/ap/interview.md#R7
     # spec: specs/ap/interview.md#R8

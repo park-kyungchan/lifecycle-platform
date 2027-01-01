@@ -20,6 +20,7 @@ const SOURCES = ["ontology/contract/question.ts", "ontology/contract/build.ts"];
 const BY_HAND = ["intent", "wave", "unit", "from", "to", "class", "state", "answered_by_session", "command", "readback",
   "undo", "due_at", "asked_at", "answered_at"];
 const SETTLED = ["open", "answered", "assumed", "withdrawn"];
+const HIS = ["answered", "withdrawn"];  // decided by his press or his words
 const UNFIT = "sql_criterion_questions_unfit";
 
 const stop = (code: string): never => { console.error(code); process.exit(1); };
@@ -66,12 +67,15 @@ function settle(props: ReturnType<typeof properties>, again: boolean): Json {
   const not = (...conditions: Json[]): Json => ({ none: conditions });
   const filled = (name: string): Json => ({ all: [{ present: name }, { ne: [name, ""] }] });
   const seen = never({ present: "$pressed" }, { eq: ["$pressed", "not_seen"] });
+  const decided = { all: [{ present: "$again_of" }, { exists: "$again_of" }, { in: ["$again_of.state", HIS] }] };
   const criteria: Json[] = [
     { code: "intent_unknown", message: "Name an existing intent.", all: [{ exists: "$intent" }] },
     { code: "not_an_item_of_a_round", message: "This question was asked outside a round: answer it with answer_question.",
       ...never({ exists: "$question" }, not({ present: "$question.round" })) },
     { code: "question_closed", message: "The item was asked again, and the later one holds.",
       ...never({ exists: "$question" }, not({ in: ["$question.state", SETTLED] })) },
+    { code: "another_question", message: "This item stands with another question: a new round takes a number of its own.",
+      ...never({ exists: "$question" }, { present: "$question.round" }, { ne: ["$question.text", "$text"] }) },
     { code: "state_not_settled", message: "An item is settled as open, answered, assumed or withdrawn.", all: [{ in: ["$state", SETTLED] }] },
     { code: "by_not_the_users_word", message: "A round is settled by the user's current request whose words are verified.",
       all: [{ exists: "$answered_by_request" }, { eq: ["$answered_by_request.status", "current"] }, { eq: ["$answered_by_request.words_verified", true] }] },
@@ -81,12 +85,17 @@ function settle(props: ReturnType<typeof properties>, again: boolean): Json {
       ...never({ eq: ["$state", "withdrawn"] }, not({ all: [filled("$reason"), filled("$reading")] })) },
     { code: "answer_not_his", message: "Only what he chose or wrote is answered; a default that he left alone is assumed.",
       ...never({ eq: ["$state", "answered"] }, not({ all: [{ present: "$pressed" }, { eq: ["$pressed", "yes"] }] }, filled("$reason"))) },
+    { code: "typed_without_his_words", message: "A choice that a reader took from his words needs the words, and as an answer how they were read.",
+      none: [{ all: [{ present: "$pressed" }, { eq: ["$pressed", "typed"] }, not(filled("$reason"))] },
+        { all: [{ present: "$pressed" }, { eq: ["$pressed", "typed"] }, { eq: ["$state", "answered"] }, not(filled("$reading"))] }] },
+    ...(again ? [{ code: "his_decision_stands", message: "What he left alone is our default and replaces no decision of his: use settle_question, which leaves the earlier item as it is.",
+      ...never({ eq: ["$state", "assumed"] }, decided) }] : []),
     again
       ? { code: "again_unknown", message: "Name the earlier item of a round of the same intent; this one is not open, and he had it on his screen.",
           all: [{ present: "$again_of" }, { exists: "$again_of" }, { ne: ["$again_of", "$question"] }, { present: "$again_of.round" },
             { present: "$again_of.intent" }, { eq: ["$again_of.intent", "$intent"] }, { ne: ["$state", "open"] }, seen] }
-      : { code: "earlier_left_open", message: "An item asked again that he saw and that is not open closes the earlier one: use settle_question_again.",
-          ...never({ present: "$again_of" }, { ne: ["$state", "open"] }, seen) },
+      : { code: "earlier_left_open", message: "An item asked again that he saw and that is not open closes the earlier one, unless he left it alone and had decided the earlier one: use settle_question_again.",
+          ...never({ present: "$again_of" }, { ne: ["$state", "open"] }, seen, not({ all: [{ eq: ["$state", "assumed"] }, decided] })) },
   ];
   const set: Json = { intent: "$intent", from: "$from", to: "user", class: "decision", state: "$state", asked_at: "$asked_at" };
   for (const name of props.keys()) set[name] = `$${name}`;
@@ -94,7 +103,7 @@ function settle(props: ReturnType<typeof properties>, again: boolean): Json {
   if (again) rules.push({ modify_object: "question", target: "$again_of", set: { state: "replaced" } });
   return {
     description: again
-      ? "Settle one item of an interview round that asks an earlier one again and is no longer open: the earlier one is replaced in the same step."
+      ? "Settle one item of an interview round that asks an earlier one again and is no longer open: the earlier one is replaced in the same step. Not for a default that he left alone after he had decided the earlier one."
       : "Settle one item of an interview round as it came back: what he saw, what was ticked and by whom, his words and how they were read. A corrected paste or a typed answer settles it anew.",
     parameters, submission_criteria: criteria, rules,
   };
@@ -127,7 +136,7 @@ function schemaOf(source: Json, version: number, props: ReturnType<typeof proper
     question.properties[name] = { type: p.type, required: name === "text", ...bounded(p.type, p.max), description: p.description, ...(p.restricted ? { restricted: true } : {}) };
   s.value_types.question_state.enum = ["open", "answered", "withdrawn", "assumed", "replaced"];
   s.value_types.question_item_kind = { base: "string", enum: ["question", "proposal", "criterion", "whole"] };
-  s.value_types.question_pressed = { base: "string", enum: ["yes", "no", "not_seen", "not_known"] };
+  s.value_types.question_pressed = { base: "string", enum: ["yes", "typed", "no", "not_seen", "not_known"] };
   s.value_types.store_action = { base: "string", pattern: "^[a-z][a-z0-9_]*:[a-z][a-z0-9_]*$" };
   s.action_types.settle_question = settle(props, false);
   s.action_types.settle_question_again = settle(props, true);
@@ -148,14 +157,14 @@ function schemaOf(source: Json, version: number, props: ReturnType<typeof proper
   criterion.questions = reference("question", "The questions whose answers it rests on; add_criterion_questions adds more, and no action takes one out (version 66).", true);
   const inOld = (key: string): string => `SELECT 1 FROM object_criterion AS c, json_each(c.questions) AS o WHERE c._key = json_extract(:criterion, '$.native_key') AND json_extract(o.value, '$.native_key') = ${key}`;
   s.functions[UNFIT] = {
-    kind: "sql", description: "How many questions of a list a criterion cannot rest on: those new to it that are not answered or assumed items of the intent that he saw, and those it holds that the list leaves out. 0: the list may be written.",
+    kind: "sql", description: "How many questions of a list a criterion cannot rest on: those new to it that are not answered or assumed items of the intent that he saw, or whose default he left alone although he had decided the matter before, and those it holds that the list leaves out. 0: the list may be written.",
     parameters: { intent: { type: { ref: "intent" }, required: true }, questions: { ...questions, required: true },
       criterion: { type: { ref: "criterion" }, required: false, description: "The criterion that holds questions already; absent for a new one." } },
     returns: "integer", answer_bytes: 64,
-    sql: `SELECT (SELECT count(*) FROM json_each(:questions) AS e WHERE NOT EXISTS (${inOld("json_extract(e.value, '$.native_key')")}) AND NOT EXISTS (SELECT 1 FROM object_question AS q WHERE q._key = json_extract(e.value, '$.native_key') AND json_extract(q.intent, '$.native_key') = json_extract(:intent, '$.native_key') AND q.state IN ('answered', 'assumed') AND coalesce(q.pressed, '') != 'not_seen')) + (SELECT count(*) FROM object_criterion AS c, json_each(c.questions) AS o WHERE c._key = json_extract(:criterion, '$.native_key') AND NOT EXISTS (SELECT 1 FROM json_each(:questions) AS e WHERE json_extract(e.value, '$.native_key') = json_extract(o.value, '$.native_key'))) AS unfit`,
+    sql: `SELECT (SELECT count(*) FROM json_each(:questions) AS e WHERE NOT EXISTS (${inOld("json_extract(e.value, '$.native_key')")}) AND NOT EXISTS (SELECT 1 FROM object_question AS q WHERE q._key = json_extract(e.value, '$.native_key') AND json_extract(q.intent, '$.native_key') = json_extract(:intent, '$.native_key') AND q.state IN ('answered', 'assumed') AND coalesce(q.pressed, '') != 'not_seen' AND NOT (q.state = 'assumed' AND EXISTS (SELECT 1 FROM object_question AS b WHERE b._key = json_extract(q.again_of, '$.native_key') AND b.state IN ('${HIS.join("', '")}'))))) + (SELECT count(*) FROM object_criterion AS c, json_each(c.questions) AS o WHERE c._key = json_extract(:criterion, '$.native_key') AND NOT EXISTS (SELECT 1 FROM json_each(:questions) AS e WHERE json_extract(e.value, '$.native_key') = json_extract(o.value, '$.native_key'))) AS unfit`,
   };
   const fit = (intent: string, more: Json = {}): Json => ({ eq: [{ fn: UNFIT, args: { intent, questions: "$questions", ...more } }, 0] });
-  const undecided = { code: "question_not_decided", message: "Name questions of this intent that are answered, or assumed and seen by him, and leave out none that the criterion holds." };
+  const undecided = { code: "question_not_decided", message: "Name questions of this intent that are answered, or assumed, seen by him and not decided otherwise before, and leave out none that the criterion holds." };
   s.action_types.add_criterion_questions = {
     description: "Name more questions that a criterion rests on: the whole list, those it holds and the new ones. It changes nothing else.",
     parameters: { criterion: { type: { ref: "criterion" }, required: true }, questions: { ...questions, required: true } },

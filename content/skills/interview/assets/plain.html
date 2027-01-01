@@ -33,6 +33,7 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; } legend { padding: 0
 .choice:has(input:checked) { background: var(--his-bg); border-color: var(--his); }
 .choice input { width: 1.25rem; height: 1.25rem; margin: .25rem 0 0; flex: none; accent-color: var(--his); }
 .choice span { flex: 1; } .choice small { display: block; color: var(--soft); font-size: var(--small); }
+.choice.own { border-style: dashed; margin-top: .625rem; } .item.own label.words { background: var(--his-bg); border: 1px solid var(--his); border-radius: var(--round); padding: .625rem .75rem .75rem; }
 .tag { flex: none; font-style: normal; font-size: var(--small); color: var(--ours); background: var(--ours-bg); border-radius: 1rem; padding: 0 .625rem; }
 .state { font-size: var(--small); margin: .5rem 0 0; display: flex; flex-wrap: wrap; gap: .25rem .75rem; align-items: center; color: var(--soft); }
 .his .state b { color: var(--his); } .must { color: var(--must); font-weight: 600; }
@@ -83,18 +84,26 @@ button.main { background: var(--ink); color: var(--paper); }
       input.onchange = () => {
         if (!many) return Interview.set(id, value);
         // The first press starts from nothing: what he ticks is his, never our default with his tick beside it.
-        const now = Interview.pressed(id) ? Interview.get(id) : [];
+        const now = Interview.pressed(id) ? list(Interview.get(id)) : [];
         Interview.set(id, input.checked ? [...now, i] : now.filter(n => n !== i));
       };
       const tag = el('em', { className: 'tag' }, '추천');
       redraw.push(() => {
         const now = Interview.get(id);
-        input.checked = Interview.pressed(id) && (many ? now.includes(i) : now === value);
-        tag.hidden = now === null || !recommended.is(i);
+        input.checked = Interview.pressed(id) && (many ? list(now).includes(i) : now === value);
+        tag.hidden = now === null && !!recommended.first || !recommended.is(i);
       });
       box.append(el('label', { className: 'choice' }, input, el('span', {}, text, follows[i] ? el('small', {}, follows[i]) : null), tag));
     });
     return box;
+  }
+
+  // The last choice of every item that offers any: none of them, his own words are the answer. It leads him to the field for them.
+  function none(id, text, many, field) {
+    const input = el('input', { type: many ? 'checkbox' : 'radio', name: 'c-' + id });
+    input.onchange = () => { input.checked ? Interview.none(id, true) : Interview.set(id, null); if (input.checked) field.focus(); };
+    redraw.push(() => { input.checked = Interview.none(id); });
+    return el('label', { className: 'choice own' }, input, el('span', {}, text));
   }
 
   function free(id, start) {
@@ -109,32 +118,40 @@ button.main { background: var(--ink); color: var(--paper); }
     return el('fieldset', {}, el('legend', {}, number ? '숫자로 답하기' : '글로 답하기'), input);
   }
 
+  const NONE = { proposals: '둘 다 아닙니다. 제 말로 답하겠습니다', criteria: '둘 다 아닙니다. 제 말로 답하겠습니다', questions: '이 중에 없습니다. 제 말로 답하겠습니다' };
   function control(kind, item) {
     if (kind === 'proposals') return choices(item.id, ['넣기', '빼기'], { values: [true, false], is: i => i === 0 }, false, '넣을까요?');
     if (kind === 'criteria') return choices(item.id, ['맞음', '이상함'], { values: [false, true], is: i => i === 0 }, false, '이 기준이 맞나요?');
     if (!item.options) return free(item.id, item.default);
-    return choices(item.id, item.options, { is: i => list(item.default).includes(i) }, item.many, undefined, list(item.shows));
+    return choices(item.id, item.options, { is: i => list(item.default).includes(i), first: item.first }, item.many, undefined, list(item.shows));
   }
 
   function words(id, label) {
-    const box = el('textarea', { rows: 2, oninput: () => Interview.note(id, box.value) });
-    redraw.push(() => { if (document.activeElement !== box) box.value = Interview.note(id); });
-    return el('label', { className: 'words' }, label, box);
+    const box = el('textarea', { rows: 2, oninput: () => Interview.note(id, box.value) }), name = el('span', {}, label);
+    redraw.push(() => {
+      if (document.activeElement !== box) box.value = Interview.note(id);
+      if (id !== 'all') name.textContent = Interview.none(id) ? '제 답 (여기에 적으신 말이 답이 됩니다)' : label;
+    });
+    return el('label', { className: 'words' }, name, box);
   }
 
   function card(kind, item) {
-    const id = item.id, parts = el('dl'), state = el('span'), back = el('button', { type: 'button', className: 'back', onclick: () => Interview.set(id, null) }, '고른 것 지우기');
-    const box = el('article', { className: 'item' }, el('h3', {}, el('span', { className: 'number' }, id), Interview.title(id)), parts, control(kind, item),
-      el('p', { className: 'state' }, state, back), words(id, '덧붙일 말 (없으면 비워 두세요)'));
+    const id = item.id, parts = el('dl'), state = el('span'), his = words(id, '덧붙일 말 (없으면 비워 두세요)'), picks = control(kind, item), back = el('button', { type: 'button', className: 'back', onclick: () => Interview.set(id, null) }, '고른 것 지우기');
+    const box = el('article', { className: 'item' }, el('h3', {}, el('span', { className: 'number' }, id), Interview.title(id)), parts, picks,
+      his, el('p', { className: 'state' }, state, back));
+    const number = !item.options && kind === 'questions' && typeof item.default === 'number';  // a free text is his own words already
+    const offers = item.options || kind !== 'questions' || number;
+    if (offers) picks.append(none(id, number ? '숫자로는 답하기 어렵습니다. 제 말로 답하겠습니다' : NONE[kind], !!item.many || number, his.querySelector('textarea')));
     box.dataset.ask = id;
     redraw.push(() => {
-      const pressed = Interview.pressed(id), open = Interview.get(id) === null, note = Interview.note(id);
+      const pressed = Interview.pressed(id), own = Interview.none(id), open = Interview.get(id) === null, note = Interview.note(id);
       box.hidden = !Interview.asks(id);
       box.classList.toggle('his', pressed || !!note);
+      box.classList.toggle('own', own);
       parts.replaceChildren(...Interview.parts(id).filter(p => !(item.options && ['options', 'shows', 'default'].includes(p.name))).flatMap(p => [el('dt', {}, p.label), el('dd', {}, p.text)]));
       const none = pressed && Array.isArray(Interview.get(id)) && !Interview.get(id).length;
-      state.replaceChildren(pressed ? el('b', {}, none ? '✔ 아무것도 고르지 않은 것으로 답하셨습니다. 추천대로 하시려면 ‘고른 것 지우기’를 눌러 주세요.' : '✔ 직접 고르셨습니다.') : open ? el('span', { className: 'must' }, '꼭 답해 주세요. 답하시면 저희 추천을 보여 드립니다.')
-        : note ? '고르지는 않으셨습니다. 적어 주신 말이 추천과 다르면 추천대로 하지 않고 다시 여쭙겠습니다.' : '그대로 두면 추천대로 합니다.');
+      state.replaceChildren(own ? note ? el('b', {}, '✔ 적어 주신 말이 답입니다.') : el('span', { className: 'must' }, '위 칸에 답을 적어 주세요. 비워 두시면 답하지 않으신 것으로 남습니다.') : pressed ? el('b', {}, none ? '✔ 아무것도 고르지 않은 것으로 답하셨습니다. 추천대로 하시려면 ‘고른 것 지우기’를 눌러 주세요.' : '✔ 직접 고르셨습니다.') : open ? el('span', { className: 'must' }, '꼭 답해 주세요. 답하시면 저희 추천을 보여 드립니다.')
+        : note ? '고르지는 않으셨습니다. ' + (offers ? '이 말이 답이라면 ‘제 말로 답하겠습니다’를 눌러 주세요. 그대로 두시면, 추천과 다를 때 다시 여쭙니다.' : '적어 주신 말이 추천과 다르면 추천대로 하지 않고 다시 여쭙겠습니다.') : '그대로 두면 추천대로 합니다.');
       back.hidden = !pressed;
     });
     return box;
