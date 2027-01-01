@@ -11130,6 +11130,8 @@ const PC_TAILSCALE: &str = r#"#!/bin/bash
 set -o pipefail
 st=@T@/ts
 n=$(( $(cat "$st/count" 2>/dev/null || echo 0) + 1 )); echo $n > "$st/count"
+# The options of `ssh` stand between the login and its text; the calls are kept without them.
+if [ "$1" = ssh ]; then a=("$1" "$2"); shift 2; while [ "${1-}" = -o ]; do printf '%s\n' "$2" >> "$st/options.$n"; shift 2; done; set -- "${a[@]}" "$@"; fi
 printf '%s\n' "$*" > "$st/args.$n"
 tr '\0' '\n' < /proc/$$/environ | sort > "$st/env.$n"
 case $1 in
@@ -12685,9 +12687,22 @@ fn pc_r59_the_launch_words_and_the_payload_parts() {
     let at = argv.iter().position(|a| a == "--").unwrap();
     assert!(argv[..at].iter().any(|a| a == "RuntimeMaxSec=3310s"));
     assert_eq!(&argv[at + 1..at + 4], ["tailscale", "ssh", "stage@pc-1"]);
-    assert_eq!(argv.len(), at + 5);
+    // The launch alone asks whether the other side lives.
+    assert_eq!(
+        &argv[at + 4..at + 8],
+        [
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=6"
+        ]
+    );
+    assert_eq!(argv.len(), at + 9);
     assert!(!argv.iter().any(|a| a == BWRAP));
     let n = f.ts_launches()[0].0;
+    for (i, _) in f.ts_calls() {
+        assert_eq!(f.t.join(format!("ts/options.{i}")).exists(), i == n, "{i}");
+    }
     let w = f.launch_words(n);
     let script = include_str!("../src/check/stage.sh");
     assert_eq!(&w[..3], ["bash", "-c", script]);

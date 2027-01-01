@@ -5791,6 +5791,13 @@ fn attempt(
         None
     };
     record["cause"] = ended_cause.map_or(Value::Null, Cause::value);
+    if pc.is_some() && pc::author(&q.role) && matches!(end, End::Exit) && exit_code == Some(255) {
+        let last = std::fs::metadata(format!("{}.stream.jsonl", q.out)).ok();
+        let last = last.filter(|m| m.len() > 0).and_then(|m| m.modified().ok());
+        let (name, last) = (record_path(&q.out), last.map(stamp));
+        let line = pc::lost_line(&name, &q.out, last.as_deref(), &record["patch"]);
+        eprintln!("{line}");
+    }
     mirror(&mut record, seen.worked);
     let saved = persist(&q.out, &record);
     let may_settle = saved || !bytes_not_held;
