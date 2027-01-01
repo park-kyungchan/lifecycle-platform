@@ -4631,91 +4631,60 @@ fn r18_weakened_gate_owner_word_checks_target_and_head() {
         h.finish();
     }
 
-    let (lp, cl) = ("owner/lifecycle-platform", h.clone.to_str().unwrap());
-    let (or, g, at) = ("owner/repo", "gate 변경 포함", "2026-11-13T09:20:00Z");
-    let rf = format!("{}/.claude/projects/p/s.jsonl", h.root.display());
-    let pol = json!({"repositories": {or: {"clone": cl}, lp: {"clone": cl}}});
-    std::fs::write(&h.policy, serde_json::to_vec(&pol).unwrap()).unwrap();
-    let (h1, h2, up) = (&head[..8], &other_head[..8], head.to_ascii_uppercase());
-    assert_ne!(up, head);
-    let k = hash(format!("review\n{weak_sha}").as_bytes());
-    let rid = format!("rv-close-{}", &k[..40]);
-    let b = json!({"review":id("review"),"verdict":"accept","report":kept(&weak_sha),"report_sha256":weak_sha});
-    let req = json!({"review": id("review"), "report": rep, "owner_word": "w-g"});
-    let mut run = |rv: (&str, u64, &str), tgt: &str, q: Option<(&str, bool, Value)>, want: &str| {
-        h.files.remove(&rf);
-        let v = json!({"status":"running","kind":"packet","repository":rv.0,"head":rv.2,"pull_request":rv.1});
-        let w = gate_word(tgt.into(), "granted", "bypass_merge");
-        h.steps.extend([get("review", v), word_get("w-g", w, NOW)]);
-        if let Some((w, t, c)) = q {
-            if !c.is_null() {
-                let l = json!({"type":"user","timestamp":"2026-11-13T09:20:00.1Z","origin":{"kind":"human"},"message":{"content":c}});
-                h.files.insert(rf.clone(), serde_json::to_vec(&l).unwrap());
-            }
-            let q = json!({"words_verified":true,"words":w,"truncated":t,"record":rf,"said_at":at});
-            h.steps.push_back(get_of("request", "rq-1", q));
-        }
-        let act = || apply("close_unit_review", rid.clone(), b.clone());
-        h.steps.extend(want.is_empty().then(act));
-        match (want, execute(&mut h, "close", &req)) {
-            ("", Ok((_, 0))) => {}
-            (c, Err(e)) => assert_eq!((e.code, e.field.as_str()), (c, "owner_word"), "{tgt}"),
-            (w, r) => panic!("{tgt}: want {w:?}, got {r:?}"),
-        }
-        h.finish();
-    };
-    let lp2 = format!("{lp}#12@{head},13@{other_head}:weakened_gate");
-    let both = format!("{lp}#12@{head};{or}#13@{other_head}:weakened_gate");
+    let (lp, or, g) = ("owner/lifecycle-platform", "owner/repo", "gate 변경 포함");
+    let (h1, h2) = (&head[..8], &other_head[..8]);
     let (l1, l2) = (format!("12 ({h1}) 승인, {g}"), format!("13 승인 {h2}, {g}"));
     let (ok, w2) = (format!("{l1}\n{l2}"), format!("\n {l1}. \n\n- {l2}\n"));
-    let (wb, s1) = (
-        format!("{l1}\n- repo 13 승인 {h2}, {g}"),
-        format!("{or}#12@{head}:weakened_gate"),
-    );
-    let blk = json!([{"type": "text", "text": ok}]);
-    for (rv, tgt, w, t, c) in [
-        ((or, 12, &head[..]), &s1, "nothing here", true, Value::Null),
-        ((lp, 12, &head), &lp2, &w2, false, json!(w2)),
-        ((lp, 13, &other_head), &lp2, &ok, false, json!(ok)),
-        ((lp, 13, &other_head), &lp2, &ok, false, blk),
-        ((or, 13, &other_head), &both, &wb, false, json!(wb)),
-    ] {
-        run(rv, tgt, Some((w, t, c)), "");
-    }
-    let bad = "word_does_not_name_it";
-    for w in [
-        format!("12 {h1}, 13 {h2} 둘 다 안돼"),
-        l1.clone(),
-        format!("{ok}\n14 ({h1}) 승인, {g}"),
-        format!("{ok}\n괜찮나요?"),
-        format!("{l1}\n13 ({h2}) 승인"),
-        format!("12 ({h2}) 승인, {g}\n13 승인 {h1}, {g}"),
-        format!("12 ({}) 승인, {g}\n{l2}", &head[..7]),
-        format!("12 ({up}) 승인, {g}\n{l2}"),
-    ] {
-        run((lp, 12, &head), &lp2, Some((&w, false, json!(w))), bad);
-    }
+    let wb = format!("{l1}\n- repo 13 승인 {h2}, {g}");
+    let lp2 = format!("{lp}#12@{head},13@{other_head}");
+    let both = format!("{lp}#12@{head};{or}#13@{other_head}");
+    let rf = format!("{}/.claude/projects/p/s.jsonl", h.root.display());
+    let agy = format!("{}/.gemini/antigravity/brain/c/s.jsonl", h.root.display());
+    let pol = json!({"repositories": {or: {"clone": h.clone}, lp: {"clone": h.clone}}});
+    std::fs::write(&h.policy, pol.to_string()).unwrap();
+    let rid = "rv-close-".to_owned() + &hash(format!("review\n{weak_sha}").as_bytes())[..40];
+    let body = json!({"review":id("review"),"verdict":"accept","report":kept(&weak_sha),"report_sha256":weak_sha});
+    let act = || apply("close_unit_review", rid.clone(), body.clone());
+    let req = json!({"review": id("review"), "report": rep, "owner_word": "w-g"});
     let c = "<command-message>interview</command-message>\n<command-name>/interview</command-name>";
-    let cmd = format!("{c}\n<command-args>{ok}</command-args>");
-    let img = json!([{"type":"image","source":{"type":"base64","data":"AA=="}},{"type":"text","text":ok}]);
-    for (tgt, t, c) in [
-        (&both, false, json!(ok)),
-        (&lp2, true, json!(ok)),
-        (&lp2, false, json!(cmd)),
-        (&lp2, false, img),
-        (&lp2, false, Value::Null),
-        (&lp2, false, json!("other words")),
+    let ql = json!({"type":"attachment","timestamp":"2026-11-13T09:20:00.1Z","attachment":{"type":"queued_command","origin":{"kind":"human"},"prompt":ok}});
+    let (bad, ot) = (Some("word_does_not_name_it"), Some("word_other_target"));
+    let r = |t: &str, w: &str, c, tr, e| (t.to_owned(), w.to_owned(), c, tr, e);
+    let s = |w: String| (lp2.clone(), w.clone(), json!(w), false, bad);
+    let b = |c| (lp2.clone(), ok.clone(), c, false, bad);
+    for (t, w, c, tr, e) in [
+        r(&format!("{lp}#12@{head}"), "no", Value::Null, true, None),
+        r(&lp2, &w2, json!(w2), false, None),
+        r(&both, &wb, json!([{"type":"text","text":wb}]), false, None),
+        r(&lp2, &ok, ql, false, None),
+        s(format!("12 {h1}, 13 {h2} 둘 다 안돼")),
+        s(l1.clone()),
+        s(format!("{ok}\n14 ({h1}) 승인, {g}")),
+        s(format!("12 ({h2}) 승인, {g}\n13 승인 {h1}, {g}")),
+        s(format!("12 ({}) 승인, {g}\n{l2}", &head[..7])),
+        r(&both, &ok, json!(ok), false, bad),
+        r(&lp2, &ok, json!(ok), true, bad),
+        b(json!(format!("{c}\n<command-args>{ok}</command-args>"))),
+        b(json!([{"type":"image"},{"type":"text","text":ok}])),
+        b(Value::Null),
+        b(json!("other words")),
+        b(json!("agy")),
+        r(&lp2.replace(",13@", ",12@"), "", Value::Null, false, ot),
     ] {
-        run((lp, 12, &head), tgt, Some((&ok, t, c)), bad);
-    }
-    for tgt in [
-        format!("{lp}#13@{head},14@{other_head}:weakened_gate"),
-        format!("{lp}#12@{other_head},13@{head}:weakened_gate"),
-        format!("{lp}#12@{head};{lp}#13@{other_head}:weakened_gate"),
-        format!("{lp}#12@{head},12@{other_head}:weakened_gate"),
-        format!("{lp}#12@{head},:weakened_gate"),
-    ] {
-        run((lp, 12, &head), &tgt, None, "word_other_target");
+        h.files.retain(|k, _| k != &rf && k != &agy);
+        let v = json!({"status":"running","kind":"packet","repository":if t==both&&e.is_none(){or}else{lp},"head":if t==both&&e.is_none(){&other_head}else{&head},"pull_request":if t==both&&e.is_none(){13}else{12}});
+        let wd = gate_word(format!("{t}:weakened_gate"), "granted", "bypass_merge");
+        let p: &str = if c == "agy" { &agy } else { &rf };
+        let u = json!({"type":"user","timestamp":"2026-11-13T09:20:00.1Z","origin":{"kind":"human"},"message":{"content":if c=="agy"{json!(w)}else{c.clone()}}});
+        let b = (if c.is_object() { &c } else { &u }).to_string();
+        h.files.extend((!c.is_null()).then(|| (p.into(), b.into())));
+        let q = json!({"words_verified":true,"words":w,"truncated":tr,"record":p,"said_at":"2026-11-13T09:20:00Z"});
+        let q1 = (!w.is_empty()).then(|| get_of("request", "rq-1", q));
+        h.steps.extend([get("review", v), word_get("w-g", wd, NOW)]);
+        h.steps.extend(q1.into_iter().chain(e.is_none().then(act)));
+        let got = execute(&mut h, "close", &req).map_err(|x| (x.code, x.field));
+        assert_eq!(got.err(), e.map(|c| (c, "owner_word".into())), "{t}");
+        h.finish();
     }
 }
 

@@ -503,55 +503,31 @@ fn said_text(said: &Value, allow_list: bool) -> Option<&str> {
     }
     text
 }
-/// Whether `req`'s record holds `words` at `said_at`'s second as plain user text (R7).
+/// Whether `req`'s Claude Code record holds `words` at `said_at`'s second as plain text (R7).
 pub(crate) fn plain_record_words(s: &impl System, req: &Value, words: &str) -> Option<()> {
-    let rec = req["record"].as_str().filter(|p| admitted(s, p))?;
-    let at = req["said_at"].as_str()?.strip_suffix('Z')?;
-    let bytes = utc(at, false).then(|| s.read(rec).ok())??;
-    let read = |p: &str| s.read(p);
-    let agy = agy_brain_target(s, rec).map(|t| AgySidecars::new(t, rec, &read));
-    let (mut seen, mut ok) = (AgySeen::new(), false);
-    let sec = |v: &Value, k| v[k].as_str().is_some_and(|t| t.starts_with(at));
-    let meta = ["isMeta", "isCompactSummary", "isSidechain"];
-    for v in bytes
-        .split(|b| *b == b'\n')
-        .filter_map(|l| serde_json::from_slice::<Value>(l).ok())
-        .filter(|v| !meta.iter().any(|k| v[*k] == true))
-    {
-        if let Some(a) = agy.as_ref() {
-            if let Some((_, w)) = agy_verified_line(Some(a), &v, &mut seen, Some(at)) {
-                (w == words).then_some(())?;
-                ok = true;
-            } else if let Some(r) = (v["type"] == "USER_INPUT").then(|| a.resolve(&v)).flatten() {
-                let own = r["source"].is_null() || r["source"] == "USER_EXPLICIT";
-                (!(own && sec(r, "created_at") && !r["content"].is_string())).then_some(())?;
-            }
-            continue;
-        }
-        if !sec(&v, "timestamp") {
-            continue;
-        }
+    let (rec, at) = (req["record"].as_str()?, req["said_at"].as_str()?);
+    let ok = admitted(s, rec) && agy_brain_target(s, rec).is_none() && utc(at, true);
+    let (bytes, at) = (ok.then(|| s.read(rec).ok())??, &at[..19]);
+    let (mut found, meta) = (false, ["isMeta", "isCompactSummary", "isSidechain"]);
+    let lines = bytes.split(|b| *b == b'\n');
+    for v in lines.flat_map(serde_json::from_slice::<Value>) {
+        let ts = v["timestamp"].as_str().is_some_and(|t| t.starts_with(at));
         let (oh, a) = (v["origin"]["kind"] == "human", &v["attachment"]);
         let c = &v["message"]["content"];
-        let usr = (v["origin"].is_null() || oh)
-            && !matches!(v["rowSource"].as_str(), Some("harness" | "local" | "hook"));
-        let enq = v["operation"] == "enqueue" && !v["content"].is_null();
+        let row = !matches!(v["rowSource"].as_str(), Some("harness" | "local" | "hook"));
         let qc = a["type"] == "queued_command" && a["origin"]["kind"] == "human";
-        let (val, list, by_user) = match v["type"].as_str() {
-            Some("user") if usr && (oh || c.is_string()) => (c, oh, true),
-            Some("queue-operation") if enq => (&v["content"], false, false),
-            Some("attachment") if qc => (&a["prompt"], true, false),
+        let (val, by_user) = match v["type"].as_str() {
+            _ if !ts || meta.iter().any(|k| v[*k] == true) => continue,
+            Some("user") if row && (oh || (v["origin"].is_null() && c.is_string())) => (c, true),
+            Some("attachment") if qc => (&a["prompt"], false),
             _ => continue,
         };
-        let one = list && val.as_array().is_some_and(|a| a.len() == 1);
-        let t = (val.is_string() || one).then(|| said_text(val, list))??;
-        if peer(t) || (!by_user && envelope(t)) {
-            continue;
+        let t = said_text(val, val.as_array().is_some_and(|a| a.len() == 1))?;
+        if !peer(t) && (by_user || !envelope(t)) {
+            found = ((!by_user || line_said(t).0.is_none()) && t == words).then_some(true)?;
         }
-        ((!by_user || line_said(t).0.is_none()) && t == words).then_some(())?;
-        ok = true;
     }
-    ok.then_some(())
+    found.then_some(())
 }
 /// Whether `w` has the form `/name words` matching a marked command `(name, words)`.
 fn matches_command(w: &str, commands: &[(String, String)]) -> bool {

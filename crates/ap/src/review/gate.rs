@@ -845,10 +845,7 @@ pub(crate) fn parse_answers(files: &[String], report: &[u8]) -> GateAnswers {
     out
 }
 
-fn pr_num(n: &str) -> Option<u64> {
-    (!n.starts_with('0') && n.bytes().all(|c| c.is_ascii_digit())).then(|| n.parse().ok())?
-}
-fn parse_weakened_target(target: &str) -> Option<Vec<(&str, u64, &str)>> {
+fn parse_weakened_target(target: &str) -> Option<Vec<(&str, &str, &str)>> {
     let body = (target.len() <= 300).then(|| target.strip_suffix(":weakened_gate"))??;
     let ch = |c: u8| c.is_ascii_alphanumeric() || b"-_.".contains(&c);
     let ok = |p: &str| !p.is_empty() && p.bytes().all(ch);
@@ -859,9 +856,9 @@ fn parse_weakened_target(target: &str) -> Option<Vec<(&str, u64, &str)>> {
         (ok(o) && ok(n) && !out.iter().any(|&(r, _, _)| r == repo)).then_some(())?;
         for item in list.split(',') {
             let (n, h) = item.split_once('@')?;
-            let num = pr_num(n)?;
-            (hex40(h) && !out.iter().any(|&(r, m, _)| r == repo && m == num)).then_some(())?;
-            out.push((repo, num, h));
+            let num = n.parse::<u64>().is_ok_and(|x| x > 0 && x.to_string() == n);
+            (num && hex40(h) && !out.iter().any(|&(r, m, _)| r == repo && m == n)).then_some(())?;
+            out.push((repo, n, h));
         }
     }
     Some(out)
@@ -876,34 +873,24 @@ pub(crate) fn weakened_target(
     pull_request > 0
         && hex40(head)
         && parse_weakened_target(target)
-            .is_some_and(|es| es.contains(&(repository, pull_request, head)))
+            .is_some_and(|es| es.contains(&(repository, &pull_request.to_string(), head)))
 }
-fn words_match(s: &impl System, w: &Value, req: &Value) -> Option<()> {
-    let es = parse_weakened_target(w["target"].as_str()?)?;
-    if es.len() <= 1 {
-        return Some(());
-    }
+fn words_match(s: &impl System, (w, req): &(Value, Value)) -> Option<()> {
+    let mut es = parse_weakened_target(w["target"].as_str()?)?;
     let words = req["words"].as_str().filter(|_| req["truncated"] != true)?;
-    let mut ls = vec![];
     for raw in words.lines().filter(|l| !l.trim().is_empty()) {
         let t = raw.trim().strip_prefix("- ").unwrap_or(raw.trim()).trim();
         let t = t.strip_suffix('.').unwrap_or(t).trim();
-        let rest = t.strip_suffix(", gate 변경 포함")?;
-        let (p, h) = rest
-            .strip_suffix(") 승인")
-            .and_then(|r| r.rsplit_once(" ("))
-            .or_else(|| rest.rsplit_once(" 승인 "))?;
-        let ok = (8..=40).contains(&h.len()) && h.bytes().all(|b| b"0123456789abcdef".contains(&b));
+        let r = t.strip_suffix(", gate 변경 포함")?;
+        let a = r.strip_suffix(") 승인").and_then(|s| s.rsplit_once(" ("));
+        let (p, h) = a.or_else(|| r.rsplit_once(" 승인 "))?;
         let (repo, n) = p.split_once(' ').unwrap_or(("lifecycle-platform", p));
-        ls.push(ok.then_some((repo, pr_num(n)?, h))?);
+        es.swap_remove(es.iter().position(|&(er, en, eh)| {
+            en == n && h.len() >= 8 && eh.starts_with(h) && er.ends_with(&format!("/{repo}"))
+        })?);
     }
-    (ls.len() == es.len()).then_some(())?;
-    for (er, en, eh) in &es {
-        let r = er.split_once('/')?.1;
-        let m = |x: &(&str, u64, &str)| x.0 == r && x.1 == *en && eh.starts_with(x.2);
-        ls.swap_remove(ls.iter().position(m)?);
-    }
-    crate::request::plain_record_words(s, req, words)
+    es.is_empty()
+        .then(|| crate::request::plain_record_words(s, req, words))?
 }
 
 /// Validates optional `owner_word` on `ap review close` (`specs/ap/review.md` R18).
@@ -1020,9 +1007,9 @@ pub(super) fn check_accept(
         };
         let pr = review_fields["pull_request"].as_u64().unwrap_or(0);
         let store = r.get("store").and_then(Value::as_str);
-        let (w, req) =
-            check_owner_word(s, store, word, |t| weakened_target(t, repository, pr, head))?;
-        require!(words_match(s, &w, &req).is_some() => "word_does_not_name_it", "owner_word");
+        let wr = check_owner_word(s, store, word, |t| weakened_target(t, repository, pr, head))?;
+        let s1 = !wr.0["target"].to_string().contains([',', ';']);
+        require!(s1 || words_match(s, &wr).is_some() => "word_does_not_name_it", "owner_word");
     }
     Ok(AcceptGates {
         less: answers.less,
