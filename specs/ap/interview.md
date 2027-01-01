@@ -97,7 +97,7 @@ Each rule is one behaviour. The words of the skill are in `content/skills/interv
   Of a `first` question that he left open or answered in his own words, `seen` names the recommendation, our reason and the counter-argument as not shown.
 - R40: A round asked by message is written by the program.
   `interview message r<N>.json` checks what `interview check` checks, but lets `because`, `against` and `now` be null, which says that it is not shown to him.
-  It writes who proposes as R37 says, or whom `--by` names: a key of `people`, or a session, of which it reads the model.
+  It writes who proposes as R37 says, or whom `--by` names: a key of `people`, or a session, of which it reads the model. An item for which a program wrote another session is refused then (`proposer_known`).
   It writes `r<N>.message.md` and prints the same text: every text that the rows will say he saw, word for word, and nothing of what is null. A `first` question is refused (`first_needs_a_page`), for a message cannot show a thing after his answer.
   `seen` names what is null apart, as not shown, and `interview thread` prints that on a line of its own.
   On a page all is shown: `interview check`, `interview page`, and `interview settle` of a round that has a page refuse null (`not_shown_on_a_page`).
