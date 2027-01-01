@@ -3,7 +3,7 @@
  *   bun ontology/contract/build.ts          writes the built files and names those that changed
  *   bun ontology/contract/build.ts --check  writes nothing; exit 1 when a built file is not what the definition gives
  * What a row cannot say stands here: the states, the two actions and their criteria, and the links from a question to its
- * criterion and on to a review and a merge.
+ * criterion.
  */
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -101,15 +101,12 @@ const reference = (type: string, description: string, many = false): Json =>
   ({ type: many ? { array: { ref: type } } : { ref: type }, required: false, description });
 const link = (from: string, via: string, to: string, reverse: string, many = false): Json =>
   ({ from, via, to, cardinality: many ? "many_to_many" : "many_to_one", names: { forward: `${from}_${via}`, reverse } });
-const CRITERIA = { description: "The criteria that the change serves (version 66)." };
 
 /** The parts of the schema that are written here, whole; the digest covers each of them. */
 function owned(props: ReturnType<typeof properties>): string[] {
   return ["/object_types/question", "/value_types/question_state", "/value_types/question_item_kind", "/value_types/question_pressed", "/value_types/store_action",
     "/action_types/settle_question", "/action_types/settle_question_again", "/object_types/criterion/properties/question",
-    "/object_types/criterion/properties/use_action", "/action_types/add_criterion", "/object_types/review/properties/criteria",
-    "/object_types/merge/properties/criteria", "/link_types/question_again_of", "/link_types/question_adds", "/link_types/criterion_question",
-    "/link_types/review_criteria", "/link_types/merge_criteria"];
+    "/object_types/criterion/properties/use_action", "/action_types/add_criterion", "/link_types/question_again_of", "/link_types/question_adds", "/link_types/criterion_question"];
 }
 
 function schemaOf(source: Json, version: number, props: ReturnType<typeof properties>): Json {
@@ -142,14 +139,10 @@ function schemaOf(source: Json, version: number, props: ReturnType<typeof proper
       none: [{ all: [{ present: "$question" }, { none: [{ all: [{ exists: "$question" }, { in: ["$question.state", ["answered", "assumed"]] },
         { present: "$question.intent" }, { eq: ["$question.intent", "$intent"] }] }] }] }] }];
   Object.assign(add.rules[0].set, { question: "$question", use_action: "$use_action" });
-  s.object_types.review.properties.criteria = reference("criterion", CRITERIA.description, true);
-  s.object_types.merge.properties.criteria = reference("criterion", CRITERIA.description, true);
 
   s.link_types.question_again_of = link("question", "again_of", "question", "question_asked_again");
   s.link_types.question_adds = link("question", "adds", "request", "request_added_by_questions", true);
   s.link_types.criterion_question = link("criterion", "question", "question", "question_criteria");
-  s.link_types.review_criteria = link("review", "criteria", "criterion", "criterion_reviews", true);
-  s.link_types.merge_criteria = link("merge", "criteria", "criterion", "criterion_merges", true);
   for (const grant of s.grants)
     if (grant.role === "lead") grant.actions = [...new Set([...grant.actions, "settle_question", "settle_question_again"])].sort();
   return s;

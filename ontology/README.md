@@ -974,6 +974,5 @@ Additive and not breaking.
 - `question` gains the optional properties `options`, `asked`, `again_of`, `round`, `item_kind`, `seen`, `choice`, `pressed`, `said_by`, `reason`, `differs` and `adds`; those that can hold text of a round or a person are restricted, as `text` and `answer` are. `question_state` gains `assumed` and `replaced`. Value types `question_item_kind`, `question_pressed` and `store_action` are new.
 - `settle_question` (role `lead`) creates or corrects one item by the user's current verified request: `differs` keeps it `open`, and `answered` needs his press or his words. `settle_question_again` does the same for an answered item with `again_of` and sets the earlier one `replaced` in the same step. Neither edits a question asked with `ask_question`, nor one that is replaced or withdrawn.
 - `criterion` and `add_criterion` gain `question` (answered or assumed, of the same intent) and `use_action` (`<store>:<action type>`).
-- `review` and `merge` gain `criteria`, which no action sets yet.
-- Link types `question_again_of`, `question_adds`, `criterion_question`, `review_criteria` and `merge_criteria` are new.
+- Link types `question_again_of`, `question_adds` and `criterion_question` are new. Which change serves a criterion is not recorded: that comes with the review side, in a version of its own.
 - `ontology/migrate` carries nothing for the pair `65 66`.

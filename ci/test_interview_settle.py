@@ -1,13 +1,14 @@
 """Tests of the way of an interview round into the store: `interview settle`, `criterion` and `thread` of
 content/skills/interview/scripts/interview, on a scratch directory store with ontology/work.schema.json as it is.
 Everybody and everything in the rounds is invented: two people who open a tea room.
-They need an `ont` (ONT_BIN, else on PATH) and uid 0, which alone it admits; elsewhere they are a declared skip (ci/skips.json).
-Run: python3 -I -B -m unittest discover -s ci -p 'test_interview_settle.py'
+They need the `ont` that `check` found or built (ONT_BIN, else the one on PATH), so `check` runs them after the build, in its tail.
+Run: ONT_BIN=<ont> python3 -I -B -m unittest discover -s ci -p 'test_interview_settle.py'
 """
 import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -31,13 +32,11 @@ WHOLE = {"id": INTENT, "title": "The tea room"}
 
 def setUpModule():
     global SCRATCH
-    if not ONT or os.geteuid() != 0:
-        with open(os.environ.get("CHECK_SKIPS") or os.devnull, "a", encoding="utf-8") as skips: skips.write("interview-settle-store\n")
-        raise unittest.SkipTest("no ont that admits this user")
+    assert ONT and os.access(ONT, os.X_OK), "ONT_BIN names no executable `ont`, and none is on PATH"
     SCRATCH = Path(tempfile.mkdtemp(prefix="interview-settle."))
     empty = SCRATCH / "empty"
     empty.mkdir(mode=0o700)
-    (empty / "roles.json").write_text(json.dumps({"principals": {"uid:0": ["lead"]}}), encoding="utf-8")
+    (empty / "roles.json").write_text(json.dumps({"principals": {"uid:0": ["lead"], f"uid:{os.geteuid()}": ["lead"]}}), encoding="utf-8")
     done = subprocess.run([ONT, "--sql-store", str(empty), "schema", "install", str(SCHEMA)], capture_output=True, text=True, env=ENV, timeout=120)
     assert done.returncode == 0, done.stdout
 
@@ -72,17 +71,6 @@ def pasted(round_, *changed, whole="", who=None, tail=(), old=False, before="", 
         lines += [f"#{key} the title", f"  → {value}"] + [f"  덧붙임: {words}" for words in note]
     lines += ["#all", f"  덧붙임: {whole}"] if whole else []
     return "\n".join([*lines, *tail, "[답 끝]" + after])
-
-
-def insert_head(path, object_type, key, fields):
-    wrapped = json.dumps({name: {"kind": "value", "value": value} for name, value in fields.items()})
-    version = json.loads(SCHEMA.read_text(encoding="utf-8"))["version"]
-    with sqlite3.connect(path) as db:
-        row = db.execute("INSERT INTO history(type, key, revision, source_revision, observed_at, fresh_until, change, coverage, fields, lineage, ingested_at, schema_version) "
-                         "VALUES (?, ?, 'r1', 'r1', 1, 253402300799, 'initial', 'complete', ?, ?, 1, ?)",
-                         (object_type, key, wrapped, json.dumps({"artifact_sha256": "0" * 64, "pointer": "/edits/0"}), version))
-        db.execute("INSERT INTO heads(type, key, fields, revision, sequence, scope, retracted) VALUES (?, ?, ?, 'r1', ?, ?, 0)",
-                   (object_type, key, wrapped, row.lastrowid, json.dumps({"namespace": {"account": "root", "instance": "vps://palantirkc"}, "domain": "work", "keys": {}})))
 
 
 class Settle(unittest.TestCase):
@@ -344,23 +332,23 @@ class Settle(unittest.TestCase):
         self.assertIn("use_malformed", self.command(*words, "--use", "the door", fails=True))
 
     # Decision 8: from the criterion to its use, read from the log and never stored.
-    def test_the_thread_shows_answer_criterion_change_and_use_after_the_installation(self):
+    def test_the_thread_shows_answer_criterion_and_use_and_says_that_changes_are_not_recorded(self):
         self.settle(tea_round(), pasted(tea_round(), ("C1", "맞음", "yes please")), {"C1": "same"})
         key = self.criteria()["r1-C1"]["id"]["native_key"]
-        out = self.command("thread", f"{INTENT}-r1-C1")
-        for line in (f"{INTENT}-r1-C1: answered", "choice: 맞음", "reason: yes please", f"criterion {key}: open", "change: none names it", "use: work:record_request, not counted before an installation"):
-            self.assertIn(line, out)
-        self.merge(key, "2026-01-01T00:00:00Z")
         before = self.changes()
         out = self.command("thread", f"{INTENT}-r1-C1")
-        self.assertRegex(out, r"change: owner/tea#7 landed, installed 2026-01-01T00:00:00Z\n  use: work:record_request, 2 times since 2026-01-01T00:00:00Z: first 20\S+Z, last 20\S+Z")
         self.assertEqual(self.changes(), before)
+        for line in (f"{INTENT}-r1-C1: answered", "choice: 맞음", "reason: yes please", f"criterion {key}: open", "change: not recorded yet; changes and their installation are shown here once a review names the criteria"):
+            self.assertIn(line, out)
+        self.assertRegex(out, r"use: work:record_request, (never|\d+ times) since the criterion was added \(20\S+Z\)")
+        self.request("one act of use more")
+        later = self.command("thread", f"{INTENT}-r1-C1")
+        self.assertEqual(self.times(later), self.times(out) + 1)
+        self.assertRegex(later, r" times since the criterion was added \(20\S+Z\): first 20\S+Z, last 20\S+Z")
 
-    def merge(self, criterion, installed):
-        """A landed and installed merge that names the criterion. No action writes merge.criteria yet, so the row is put there."""
-        fields = {"trunk": self.ref("trunk", "t"), "repository": "owner/tea", "pull_request": 7, "head": "a" * 40, "review": self.ref("review", "r"), "head_branch": "b",
-                  "requested_by": "a test", "status": "closed", "outcome": "landed", "queued_at": installed, "installed_at": installed, "criteria": [self.ref("criterion", criterion)]}
-        insert_head(self.place / "work.sqlite", "merge", "m-1", fields)
+    def times(self, thread):
+        found = re.search(r"use: \S+, (never|\d+) ", thread)[1]
+        return 0 if found == "never" else int(found)
 
 
 if __name__ == "__main__":

@@ -933,15 +933,6 @@
      "type": "boolean",
      "required": false,
      "description": "The look ran on the judged work's own model family because, at its start, the policy admitted it (routing.cross_family false, or every other family under quota_routing.min_remaining_percent) (version 37)."
-    },
-    "criteria": {
-     "type": {
-      "array": {
-       "ref": "criterion"
-      }
-     },
-     "required": false,
-     "description": "The criteria that the change serves (version 66)."
     }
    }
   },
@@ -3249,15 +3240,6 @@
       "value_type": "utc_time"
      },
      "required": false
-    },
-    "criteria": {
-     "type": {
-      "array": {
-       "ref": "criterion"
-      }
-     },
-     "required": false,
-     "description": "The criteria that the change serves (version 66)."
     }
    }
   },
@@ -5181,26 +5163,6 @@
    "names": {
     "forward": "criterion_question",
     "reverse": "question_criteria"
-   }
-  },
-  "review_criteria": {
-   "from": "review",
-   "via": "criteria",
-   "to": "criterion",
-   "cardinality": "many_to_many",
-   "names": {
-    "forward": "review_criteria",
-    "reverse": "criterion_reviews"
-   }
-  },
-  "merge_criteria": {
-   "from": "merge",
-   "via": "criteria",
-   "to": "criterion",
-   "cardinality": "many_to_many",
-   "names": {
-    "forward": "merge_criteria",
-    "reverse": "criterion_merges"
    }
   }
  },

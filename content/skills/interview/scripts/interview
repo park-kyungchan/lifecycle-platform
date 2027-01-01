@@ -11,7 +11,7 @@
                                           each item with words or a free answer, and "all" for his words on the whole
   interview criterion QUESTION --statement TEXT --check TEXT [--use STORE:ACTION]
                                           draws a criterion from any other answer
-  interview thread QUESTION               prints what became of an answer: options, choice, words, criteria, changes, installation and use
+  interview thread QUESTION               prints what became of an answer: options, choice, words, criteria and use (changes: once a review names criteria)
 
 The fields of an item stand in assets/fields.json, built from ontology/contract/question.ts; no field is named here that is only carried.
 settle, criterion and thread take --store DIR (the work store; default: the live one). A refusal prints `<code>@<place>: <detail>` lines and exits 1.
@@ -795,23 +795,20 @@ def thread(store, question, stores):
     for key, one_ in found.items():
         c = {name: plain(value) for name, value in one_["fields"].items()}
         out += ["", f"criterion {key}: {c['state']}", f"  {c['statement']}", *[f"  {line}" for line in c["check"].splitlines()]]
-        merges = [m["fields"] for m in store.linked("criterion", key, "criterion_merges").values()]
-        out += [f"  change: {m['repository']}#{m['pull_request']} {m.get('outcome', m['status'])}" + (f", installed {m['installed_at']}" if m.get("installed_at") else ", not installed") for m in merges] or ["  change: none names it"]
-        installed = min((m["installed_at"] for m in merges if m.get("installed_at")), default=None)
-        out.append("  use: " + use_of(c.get("use_action"), installed, store, stores))
+        out += ["  change: not recorded yet; changes and their installation are shown here once a review names the criteria that its change serves",
+                "  use: " + use_of(c.get("use_action"), c["added_at"], store, stores)]
     return "\n".join(out)
 
 
-def use_of(act, installed, store, stores):
+def use_of(act, added, store, stores):
+    """Counted from the time the criterion was added: no installation is known to count from (see thread)."""
     if not act:
         return "no act is named for it"
-    if not installed:
-        return f"{act}, not counted before an installation"
     where, _, name = act.partition(":")
     if where not in stores and where != "work":
         return f"{act}, the store {where} is not known here (--use-store {where}=DIR)"
     log_of = store if where == "work" else Store(*stores[where])
-    times, withheld, query = [], 0, {"action_type": name, "outcome": "applied", "since": installed, "limit": 1000}
+    times, withheld, query = [], 0, {"action_type": name, "outcome": "applied", "since": added, "limit": 1000}
     while True:
         result = log_of.call(["log"], query)
         times += [row["submitted_at"] for row in result["rows"]]
@@ -820,7 +817,7 @@ def use_of(act, installed, store, stores):
             break
         query["continuation"] = result["continuation"]
     hidden = f"; {withheld} more this role may not read" if withheld else ""
-    return f"{act}, " + (f"{len(times)} times since {installed}: first {min(times)}, last {max(times)}" if times else f"never since {installed}") + hidden
+    return f"{act}, " + (f"{len(times)} times since the criterion was added ({added}): first {min(times)}, last {max(times)}" if times else f"never since the criterion was added ({added})") + hidden
 
 
 def arguments(argv):
