@@ -724,9 +724,147 @@ if narrow and gate_files:
 hdr_to_path = {header(pt).decode("utf-8", "replace"): pt.decode("utf-8", "replace") for _, pt in listed}
 if narrow and gate_files:
     hdr_to_path.update({header(pt).decode("utf-8", "replace"): pt.decode("utf-8", "replace") for _, pt in g_listed})
+def is_test_path(path_str):
+    segs = path_str.split("/")
+    name = segs[-1]
+    return (
+        "tests" in segs
+        or (name.startswith("test_") and name.endswith(".py"))
+        or name.endswith("_test.py")
+        or (name.startswith("test-") and name.endswith(".sh"))
+        or (name.endswith(".rs") and "tests" in segs[:-1])
+    )
+def find_renamed_old_paths(src_ref, head_ref):
+    raw = read_bytes(
+        git + [
+            "-c", "core.quotePath=true",
+            f"--attr-source={base}",
+            "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+            "-M", "--ignore-submodules=none", "--raw", "-z", "--no-abbrev",
+            src_ref, head_ref,
+        ],
+        "diff_failed",
+    )
+    if not raw:
+        return set()
+    tokens = raw.split(b"\0")
+    if tokens[-1] != b"":
+        fail("paths_unread", "the list of renamed paths is not of its form")
+    tokens.pop()
+    renamed, idx = set(), 0
+    while idx < len(tokens):
+        meta = tokens[idx]
+        if not meta.startswith(b":"):
+            fail("paths_unread", "the list of renamed paths is not of its form")
+        mparts = meta.split(b" ")
+        if len(mparts) != 5:
+            fail("paths_unread", "the list of renamed paths is not of its form")
+        status = mparts[4]
+        if status.startswith((b"R", b"C")):
+            if idx + 2 >= len(tokens):
+                fail("paths_unread", "the list of renamed paths is not of its form")
+            if status.startswith(b"R"):
+                renamed.add(tokens[idx + 1])
+            idx += 3
+        else:
+            if idx + 1 >= len(tokens):
+                fail("paths_unread", "the list of renamed paths is not of its form")
+            idx += 2
+    return renamed
+def read_blob_stats(blob_ids):
+    if not blob_ids:
+        return {}
+    unique = list(dict.fromkeys(blob_ids))
+    inp = ("\n".join(unique) + "\n").encode("ascii")
+    try:
+        r = subprocess.run(git + ["cat-file", "--batch"], input=inp, capture_output=True, timeout=60)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        fail("diff_failed", str(exc))
+    if r.returncode != 0:
+        fail("diff_failed", os.fsdecode(r.stderr).strip() or "git cat-file --batch failed")
+    out, buf, pos = {}, r.stdout, 0
+    for oid_str in unique:
+        nl = buf.find(b"\n", pos)
+        if nl == -1:
+            fail("diff_failed", f"truncated git cat-file --batch header for {oid_str}")
+        hdr_line = buf[pos:nl].decode("ascii", "replace")
+        pos = nl + 1
+        fields = hdr_line.split(" ")
+        if len(fields) != 3 or fields[1] != "blob":
+            fail("diff_failed", f"unexpected git cat-file --batch entry: {hdr_line}")
+        try:
+            size = int(fields[2])
+        except ValueError:
+            fail("diff_failed", f"invalid blob size in git cat-file --batch: {hdr_line}")
+        if size < 0:
+            fail("diff_failed", f"negative blob size in git cat-file --batch: {hdr_line}")
+        end = pos + size
+        if end >= len(buf) or buf[end:end + 1] != b"\n":
+            fail("diff_failed", f"truncated git cat-file --batch body for {oid_str}")
+        data = buf[pos:end]
+        pos = end + 1
+        line_count = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+        out[oid_str] = (size, line_count)
+    return out
+def summarize_deleted_files():
+    named_set = set(named)
+    gate_set = set(gate_files) | {"ci/gate-files.json"}
+    dir_prefixes = {
+        b"/".join(segs[:i])
+        for _, pt in listed
+        for segs in (pt.split(b"/"),)
+        for i in range(1, len(segs))
+    }
+    candidates = []
+    for (old, new, was, now, status), pt in listed:
+        if status != b"D" or old[1:] != b"100644" or new != b"000000":
+            continue
+        blob_id = was.decode("ascii", "replace")
+        if not HEX40_RE.fullmatch(blob_id):
+            continue
+        h = header(pt)
+        if h in named_set or pt in dir_prefixes:
+            continue
+        try:
+            path_str = pt.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if any(ch in path_str for ch in ("\n", "\r", "\0")):
+            continue
+        if path_str in gate_set or is_test_path(path_str):
+            continue
+        candidates.append((h, pt, path_str, blob_id))
+    if not candidates:
+        return diff, {}
+    renamed_old = find_renamed_old_paths(ends[0], head)
+    kept = [c for c in candidates if c[1] not in renamed_old]
+    if not kept:
+        return diff, {}
+    stats = read_blob_stats([c[3] for c in kept])
+    d_hdrs = {c[0] for c in kept}
+    d_lines, d_map = [], {}
+    for h, _, path_str, blob_id in kept:
+        size, line_count = stats[blob_id]
+        line = f"- {path_str} ({size} bytes, {line_count} lines, blob {blob_id})"
+        d_lines.append(line)
+        d_map[line] = path_str
+    heading = f"## Deleted files ({len(kept)} deleted; `git show {ends[0]}:<path>` gives the text)\n"
+    shown = (
+        heading
+        + "\n".join(d_lines)
+        + "\n"
+        + b"".join(x for first, x in sections if first not in named_set and first not in d_hdrs).decode("utf-8", "replace").replace("\0", "\u2400").replace("\r", "\u240d")
+        + "".join(f"{h.decode()}\nBinary files differ (a picture or a font, not shown)\n" for h in named if h not in d_hdrs)
+    )
+    return shown, d_map
+diff_shown, deleted_line_to_path = summarize_deleted_files()
 def diff_files_in_part(part):
     seen, out = set(), []
     for ln in part.splitlines():
+        dpath = deleted_line_to_path.get(ln)
+        if dpath is not None:
+            if dpath not in seen: seen.add(dpath); out.append(dpath)
+            continue
         if not ln.startswith("diff --git "): continue
         hdr = ln.strip()
         if hdr.endswith(" (continued)"): hdr = hdr[:-12]
@@ -736,7 +874,7 @@ def diff_files_in_part(part):
             name = m.group(1) if m else hdr
         if name not in seen: seen.add(name); out.append(name)
     return out
-parts = split_diff(diff, max(a.part, 400000) if narrow else a.part)
+parts = split_diff(diff_shown, max(a.part, 400000) if narrow else a.part)
 if not parts: fail("empty_diff", "diff split produced no parts")
 def check_series_limit(trace_id, num_parts):
     if a.lead_decision:
