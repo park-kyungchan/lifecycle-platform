@@ -4630,12 +4630,10 @@ fn r18_weakened_gate_owner_word_checks_target_and_head() {
         );
         h.finish();
     }
-
     let (lp, or, g) = ("owner/lifecycle-platform", "owner/repo", "gate 변경 포함");
-    let (h1, h2) = (&head[..8], &other_head[..8]);
+    let (h1, h2, bad) = (&head[..8], &other_head[..8], Some("word_does_not_name_it"));
     let (l1, l2) = (format!("12 ({h1}) 승인, {g}"), format!("13 승인 {h2}, {g}"));
-    let (ok, w2) = (format!("{l1}\n{l2}"), format!("\n {l1}. \n\n- {l2}\n"));
-    let wb = format!("{l1}\n- repo 13 승인 {h2}, {g}");
+    let (ok, wb) = (format!("{l1}\n{l2}"), format!("{l1}\n- repo {l2}"));
     let lp2 = format!("{lp}#12@{head},13@{other_head}");
     let both = format!("{lp}#12@{head};{or}#13@{other_head}");
     let rf = format!("{}/.claude/projects/p/s.jsonl", h.root.display());
@@ -4645,44 +4643,45 @@ fn r18_weakened_gate_owner_word_checks_target_and_head() {
     let rid = "rv-close-".to_owned() + &hash(format!("review\n{weak_sha}").as_bytes())[..40];
     let body = json!({"review":id("review"),"verdict":"accept","report":kept(&weak_sha),"report_sha256":weak_sha});
     let act = || apply("close_unit_review", rid.clone(), body.clone());
-    let req = json!({"review": id("review"), "report": rep, "owner_word": "w-g"});
     let c = "<command-message>interview</command-message>\n<command-name>/interview</command-name>";
-    let ql = json!({"type":"attachment","timestamp":"2026-11-13T09:20:00.1Z","attachment":{"type":"queued_command","origin":{"kind":"human"},"prompt":ok}});
-    let (bad, ot) = (Some("word_does_not_name_it"), Some("word_other_target"));
-    let r = |t: &str, w: &str, c, tr, e| (t.to_owned(), w.to_owned(), c, tr, e);
-    let s = |w: String| (lp2.clone(), w.clone(), json!(w), false, bad);
-    let b = |c| (lp2.clone(), ok.clone(), c, false, bad);
+    let cmd = format!("{c}\n<command-args>{ok}</command-args>");
+    let ul = |t: &str, c: Value| json!({"type":"user","timestamp":format!("2026-11-13T09:19:{t}Z"),"origin":{"kind":"human"},"message":{"content":c}});
+    let two = |a: Value, b: Value| json!(format!("{a}\n{b}"));
+    let s = |w: &str, e| (lp2.clone(), w.to_owned(), json!(w), false, e);
+    let o = |c, e| (lp2.clone(), ok.clone(), c, false, e);
     for (t, w, c, tr, e) in [
-        r(&format!("{lp}#12@{head}"), "no", Value::Null, true, None),
-        r(&lp2, &w2, json!(w2), false, None),
-        r(&both, &wb, json!([{"type":"text","text":wb}]), false, None),
-        r(&lp2, &ok, ql, false, None),
-        s(format!("12 {h1}, 13 {h2} 둘 다 안돼")),
-        s(l1.clone()),
-        s(format!("{ok}\n14 ({h1}) 승인, {g}")),
-        s(format!("12 ({h2}) 승인, {g}\n13 승인 {h1}, {g}")),
-        s(format!("12 ({}) 승인, {g}\n{l2}", &head[..7])),
-        r(&both, &ok, json!(ok), false, bad),
-        r(&lp2, &ok, json!(ok), true, bad),
-        b(json!(format!("{c}\n<command-args>{ok}</command-args>"))),
-        b(json!([{"type":"image"},{"type":"text","text":ok}])),
-        b(Value::Null),
-        b(json!("other words")),
-        b(json!("agy")),
-        r(&lp2.replace(",13@", ",12@"), "", Value::Null, false, ot),
+        (format!("{lp}#12@{head}"), "no".into(), Value::Null, true, None),
+        s(&format!("\n {l1}. \n\n- {l2}\n"), None),
+        (both.clone(), wb.clone(), json!([{"type":"text","text":wb}]), false, None),
+        o(json!(json!({"type":"attachment","timestamp":"2026-11-13T09:19:55.1Z","attachment":{"type":"queued_command","origin":{"kind":"human"},"prompt":ok}}).to_string()), None),
+        o(two(ul("53.1", json!("hi")), ul("57.1", json!(ok))), None),
+        s(&format!("12 {h1}, 13 {h2} 둘 다 안돼"), bad),
+        s(&l1, bad),
+        s(&format!("{ok}\n14 ({h1}) 승인, {g}"), bad),
+        s(&format!("12 ({h2}) 승인, {g}\n13 승인 {h1}, {g}"), bad),
+        s(&format!("12 ({}) 승인, {g}\n{l2}", &head[..7]), bad),
+        (both.clone(), ok.clone(), json!(ok), false, bad),
+        (lp2.clone(), ok.clone(), json!(ok), true, bad),
+        o(json!(cmd), bad),
+        o(json!([{"type":"image"},{"type":"text","text":ok}]), bad),
+        o(Value::Null, bad),
+        o(json!("other words"), bad),
+        o(json!("agy"), bad),
+        o(json!(ul("49.9", json!(ok)).to_string()), bad),
+        o(two(ul("56.1", json!(ok)), ul("57.1", json!(cmd))), bad),
+        (lp2.replace(",13@", ",12@"), "".into(), Value::Null, false, Some("word_other_target")),
     ] {
         h.files.retain(|k, _| k != &rf && k != &agy);
         let v = json!({"status":"running","kind":"packet","repository":if t==both&&e.is_none(){or}else{lp},"head":if t==both&&e.is_none(){&other_head}else{&head},"pull_request":if t==both&&e.is_none(){13}else{12}});
         let wd = gate_word(format!("{t}:weakened_gate"), "granted", "bypass_merge");
         let p: &str = if c == "agy" { &agy } else { &rf };
-        let u = json!({"type":"user","timestamp":"2026-11-13T09:20:00.1Z","origin":{"kind":"human"},"message":{"content":if c=="agy"{json!(w)}else{c.clone()}}});
-        let b = (if c.is_object() { &c } else { &u }).to_string();
+        let u = ul("57.1", if c == "agy" { json!(w) } else { c.clone() }).to_string();
+        let b = c.as_str().filter(|s| s.starts_with('{')).unwrap_or(&u);
         h.files.extend((!c.is_null()).then(|| (p.into(), b.into())));
-        let q = json!({"words_verified":true,"words":w,"truncated":tr,"record":p,"said_at":"2026-11-13T09:20:00Z"});
-        let q1 = (!w.is_empty()).then(|| get_of("request", "rq-1", q));
+        let q1 = (!w.is_empty()).then(|| get_of("request", "rq-1", json!({"words_verified":true,"words":w,"truncated":tr,"record":p,"said_at":"2026-11-13T09:20:00Z"})));
         h.steps.extend([get("review", v), word_get("w-g", wd, NOW)]);
         h.steps.extend(q1.into_iter().chain(e.is_none().then(act)));
-        let got = execute(&mut h, "close", &req).map_err(|x| (x.code, x.field));
+        let got = execute(&mut h, "close", &json!({"review":id("review"),"report":rep,"owner_word":"w-g"})).map_err(|x| (x.code, x.field));
         assert_eq!(got.err(), e.map(|c| (c, "owner_word".into())), "{t}");
         h.finish();
     }

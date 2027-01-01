@@ -503,31 +503,32 @@ fn said_text(said: &Value, allow_list: bool) -> Option<&str> {
     }
     text
 }
-/// Whether `req`'s Claude Code record holds `words` at `said_at`'s second as plain text (R7).
+/// Whether `req`'s last Claude Code user line within 10 s up to `said_at` is plain `words` (R7).
 pub(crate) fn plain_record_words(s: &impl System, req: &Value, words: &str) -> Option<()> {
-    let (rec, at) = (req["record"].as_str()?, req["said_at"].as_str()?);
-    let ok = admitted(s, rec) && agy_brain_target(s, rec).is_none() && utc(at, true);
-    let (bytes, at) = (ok.then(|| s.read(rec).ok())??, &at[..19]);
-    let (mut found, meta) = (false, ["isMeta", "isCompactSummary", "isSidechain"]);
-    let lines = bytes.split(|b| *b == b'\n');
-    for v in lines.flat_map(serde_json::from_slice::<Value>) {
-        let ts = v["timestamp"].as_str().is_some_and(|t| t.starts_with(at));
-        let (oh, a) = (v["origin"]["kind"] == "human", &v["attachment"]);
+    let p = |v: &Value| crate::run::parse_rfc3339(v.as_str()?);
+    let (r, at) = (req["record"].as_str()?, p(&req["said_at"])?);
+    let bytes = (admitted(s, r) && agy_brain_target(s, r).is_none()).then(|| s.read(r).ok())??;
+    let (mut ok, m) = (false, ["isMeta", "isCompactSummary", "isSidechain"]);
+    let ls = bytes.split(|b| *b == b'\n');
+    for v in ls.flat_map(serde_json::from_slice::<Value>) {
+        let win = p(&v["timestamp"]).is_some_and(|t| t <= at && at - t <= 10);
+        let (h, a) = (v["origin"]["kind"] == "human", &v["attachment"]);
         let c = &v["message"]["content"];
         let row = !matches!(v["rowSource"].as_str(), Some("harness" | "local" | "hook"));
         let qc = a["type"] == "queued_command" && a["origin"]["kind"] == "human";
         let (val, by_user) = match v["type"].as_str() {
-            _ if !ts || meta.iter().any(|k| v[*k] == true) => continue,
-            Some("user") if row && (oh || (v["origin"].is_null() && c.is_string())) => (c, true),
+            _ if !win || m.iter().any(|k| v[*k] == true) => continue,
+            Some("user") if row && (h || (v["origin"].is_null() && c.is_string())) => (c, true),
             Some("attachment") if qc => (&a["prompt"], false),
             _ => continue,
         };
-        let t = said_text(val, val.as_array().is_some_and(|a| a.len() == 1))?;
-        if !peer(t) && (by_user || !envelope(t)) {
-            found = ((!by_user || line_said(t).0.is_none()) && t == words).then_some(true)?;
-        }
+        ok = match said_text(val, val.as_array().is_some_and(|a| a.len() == 1)) {
+            Some(t) if peer(t) || (!by_user && envelope(t)) => continue,
+            Some(t) => (!by_user || line_said(t).0.is_none()) && t == words,
+            None => false,
+        };
     }
-    found.then_some(())
+    ok.then_some(())
 }
 /// Whether `w` has the form `/name words` matching a marked command `(name, words)`.
 fn matches_command(w: &str, commands: &[(String, String)]) -> bool {
