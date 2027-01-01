@@ -163,7 +163,7 @@ def load_config(path: str) -> tuple[dict[str, tuple[list[str], list[str]]], dict
         raise CopyError("config_invalid")
     copy_sets: dict[str, tuple[list[str], list[str]]] = {}
     for name, spec in raw_copy.items():
-        if not (isinstance(name, str) and SET_NAME_RE.fullmatch(name) and isinstance(spec, dict) and set(spec) == {"trees", "databases"}):
+        if not (isinstance(name, str) and SET_NAME_RE.fullmatch(name) and name != "open-refused" and isinstance(spec, dict) and set(spec) == {"trees", "databases"}):
             raise CopyError("config_invalid")
         if not (isinstance(spec["trees"], list) and isinstance(spec["databases"], list)) or not (spec["trees"] or spec["databases"]):
             raise CopyError("config_invalid")
@@ -493,7 +493,8 @@ def _refused_dir_has_gap(path: str, cutoff: float, copied: frozenset[str]) -> bo
     for d, ds, fs in os.walk(path, followlinks=False, onerror=on_err):
         if unreadable:
             return True
-        ds[:] = [x for x in ds if not _skip_refused_dir(x, os.path.join(d, x))]
+        # real/ is in no copy, also here: what is young in it keeps the alarm
+        ds[:] = [x for x in ds if x.lower() == "real" and not os.path.islink(os.path.join(d, x)) or not _skip_refused_dir(x, os.path.join(d, x))]
         for n in fs:
             p = os.path.join(d, n)
             if p in copied:
@@ -509,7 +510,7 @@ def _refused_dir_has_gap(path: str, cutoff: float, copied: frozenset[str]) -> bo
 
 def _refused_inside(home: str, live_copy, cutoff: float, copied: frozenset[str] = frozenset()) -> list[str]:
     """What changed since `cutoff` in a home the open copy takes and what that copy refuses there by name, skipping
-    paths already in `copied`. Not looked at: real/ (find_gaps names it), __pycache__/, a build's or Git's own directories, and links."""
+    paths already in `copied`. Not looked at: real/ outside a refused directory (find_gaps names it), __pycache__/, a build's or Git's own directories, and links."""
     out: list[str] = []
     for d, ds, fs in os.walk(home, followlinks=False, onerror=lambda exc: out.append(exc.filename or home)):
         stay = []
@@ -680,7 +681,8 @@ def main(argv: list[str] | None = None) -> int:
                 for h in p.homes
                 if os.path.isdir(h) and not os.path.islink(h) and h not in skip and os.path.join(work_norm, os.path.basename(h)) not in skip
             ]
-            if open_homes and _open_refused_scan(open_homes, live_copy)[0]:
+            found, _, unread = _open_refused_scan(open_homes, live_copy) if open_homes else ([], 0, False)
+            if found or unread:
                 run_one("open-refused", open_refused=(open_homes, live_copy), copied_out=copied_refused)
             for name in real_sets:
                 run_one(name)

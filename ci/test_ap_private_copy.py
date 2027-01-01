@@ -453,7 +453,7 @@ class PrivateCopyTest(unittest.TestCase):
         self.assertIn("1 files directly in " + str(self.work), res.stdout)
 
     # spec: specs/ap/archive.md#R66
-    def test_what_the_open_copy_refuses_by_name_inside_a_home_is_a_gap(self) -> None:
+    def test_what_the_open_copy_refuses_by_name_inside_a_home_is_a_gap_unless_copied(self) -> None:
         self.write_programs(host="open", studio="open")
         old = time.time() - 15 * 86400
         for rel in ("work/host/try/a/data/rows.csv", "work/host/try/a/run.sqlite", "work/host/wt/a.rs", "work/host/real/a.json",
@@ -1008,11 +1008,17 @@ class PrivateCopyTest(unittest.TestCase):
         (host / "data" / "file-link").symlink_to(outside_file)
 
         res = self.run_copy()
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertRegex(res.stdout, r"open-refused: sent .* 1 of 1 files equal; 0 credential-like files left out")
         folder = self.remote / "fake" / "vps-private-copy-enc"
         enc = next(p for p in folder.iterdir() if p.name.startswith("open-refused-"))
         self.assertEqual({"/" + k: v for k, v in self.decrypt_members(enc).items()}, {str(keep): b"keep-me"})
+        # What lies in real/ inside a refused directory is in no copy, so it keeps the alarm while it is young.
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn(f"gap 1 uncovered: {host} (1 refused by name inside: data)\n", res.stderr)
+        old = time.time() - 15 * 86400
+        os.utime(host / "data" / "real" / "no2.csv", (old, old)); shutil.rmtree(self.remote)
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
     # spec: specs/ap/archive.md#R66
     def test_open_refused_above_bound_refused_red_and_names_three_largest(self) -> None:
