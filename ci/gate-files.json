@@ -21,6 +21,7 @@
     "crates/ap/build.rs",
     "crates/ap/src/**",
     "deploy/**",
+    "docs/designs/lifecycle.md",
     "engine/**",
     "evals/**",
     "github/**",

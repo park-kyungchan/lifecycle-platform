@@ -1,6 +1,6 @@
 # Working in lifecycle-platform
 
-Start at `map.json` (components, entries, specs, tests) and `README.md`. This repo holds `ap`, shared CLI instructions (`content/`), `ap` contracts (`specs/ap/`), the Ontology engine (`engine/`), host config (`host/`), and their checks.
+The whole and the table of facts (who alone decides each fact, and where it lives): `docs/designs/lifecycle.md`; read it before a change that reaches beyond one component. Then start at `map.json` (components, entries, specs, tests) and `README.md`. This repo holds `ap`, shared CLI instructions (`content/`), `ap` contracts (`specs/ap/`), the Ontology engine (`engine/`), host config (`host/`), and their checks.
 
 ## The check
 
