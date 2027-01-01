@@ -3918,11 +3918,17 @@ fn ap_pg_backup_and_verify_wait(
     pg_schema: &str,
     lock_wait_sec: Option<u64>,
 ) -> Step<(String, String)> {
+    let checkout_err = || {
+        No(
+            "pg_ddl_failed",
+            json!({"step": "checkout", "schema": pg_schema}),
+        )
+    };
     let tip = c.rec["tip"]
         .as_str()
         .filter(|t| hex40(t))
-        .ok_or(No("fetch_failed", Value::Null))?;
-    judged(s, c, tip)?;
+        .ok_or_else(checkout_err)?;
+    judged(s, c, tip).map_err(|_| checkout_err())?;
     let script = format!("{}/scripts/ap-pg", c.clone);
     let mut argv = vec![
         "-I".to_owned(),
@@ -8559,7 +8565,8 @@ mod pg_ddl_tests {
                 calls: vec![],
             };
             let err = pg_ddl_step(&mut s, &mut c, PgDdlStage::Activate).expect_err("refused");
-            assert_eq!((err.0, &err.1), ("fetch_failed", &Value::Null));
+            let want = json!({"step": "checkout", "schema": "work"});
+            assert_eq!((err.0, &err.1), ("pg_ddl_failed", &want));
             assert_eq!(s.calls.iter().any(|(p, _)| p == "git"), expect_co);
             assert!(!s.calls.iter().any(|(p, _)| p == "/usr/bin/python3"));
         }
@@ -8618,6 +8625,11 @@ mod pg_ddl_tests {
         };
         let out = pg_ddl_step(&mut s, &mut c, PgDdlStage::Activate).expect("current ok");
         assert_eq!(out, PgDdlOutcome::Current);
+        assert!(
+            !s.calls
+                .iter()
+                .any(|(p, a)| p == "git" && a.iter().any(|t| t == "checkout"))
+        );
         assert_eq!(c.rec["pg_ddl"]["domains"][0]["result"], "current");
         assert_eq!(
             c.rec["pg_ddl"]["domains"][0]["engine_indexes"]["result"],
@@ -9444,6 +9456,19 @@ mod pg_ddl_tests {
         assert_eq!(
             (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
             ("failed", "pg_ddl_failed", "domains=1,failed=1")
+        );
+
+        // 10b. Checkout failure with prior PreSchema result emits pg_ddl_failed, step=checkout.
+        let mut rec = record();
+        rec["end"] = json!("refused");
+        rec["code"] = json!("pg_ddl_failed");
+        rec["detail"] = json!({"step": "checkout", "schema": "work"});
+        rec["pg_ddl_pre_schema"] = json!([{"domain": "work", "result": "activated"}]);
+        let ms = collect_pass_members(&rec, false);
+        let p = find(&ms, "pg_ddl").unwrap();
+        assert_eq!(
+            (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
+            ("failed", "pg_ddl_failed", "step=checkout")
         );
 
         // 11. Absent (SQLite) and failure-diagnostic `pg_ddl_readback` emit no `pg_ddl` member.
