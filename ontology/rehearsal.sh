@@ -418,8 +418,9 @@ apply("settle_question", "i-beside", dict(left, question=item("over")))
 assert (fields(item("typed"))["state"], fields(item("over"))["again_of"]) == ("answered", item("typed"))
 # What is expected of an answer: a decision that names it.
 of_answer = {"kind": "owner_choice", "intent": intent_w, "statement": "His choice.", "reason": "He gave none.", "basis": "The question.", "session": "s-1", "expected": "3 of 5.", "due_at": utc(NOW + 100)}
-for name, unfit in (("open", q_full), ("unseen", item("unseen")), ("dropped", item("dropped")), ("absent", item("nobody")), ("elsewhere", q_user)):
+for name, unfit in (("open", q_full), ("unseen", item("unseen")), ("dropped", item("dropped")), ("absent", item("nobody"))):
     lead_refused("record_decision", "i-expect-" + name, dict(of_answer, decision=oid("decision", "i-expect"), question=unfit), "question_not_decided")
+lead_refused("record_decision", "i-expect-elsewhere", dict(of_answer, decision=oid("decision", "i-expect"), intent=intent_id, question=item("typed")), "question_not_decided")
 apply("record_decision", "i-expect", dict(of_answer, decision=oid("decision", "i-expect"), question=item("typed")))
 assert fields(oid("decision", "i-expect"))["question"] == item("typed")
 lead_refused("settle_question", "i-closed", dict(pressed, question=item("old")), "question_closed")
