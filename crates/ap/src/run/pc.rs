@@ -2394,9 +2394,11 @@ pub(super) fn screened<'a>(
     }
     Ok(patch)
 }
-/// What no patch of a second run here shows, for Git ignores it (R97 (e)): `pc_patch_unsafe` with the first
-/// path that the screen guards and that was written since `start`. A `.gitignore` counts where the order's
-/// commit `head` has files beside it; that of a cache in its own directory hides nothing else.
+/// What no patch of a second run here shows (R97 (e)): `pc_patch_unsafe` with the first path below `top`
+/// that the screen guards, that was written since `start` and that the order's commit `head` does not
+/// hold (what it holds the patch has shown). The file system is read, not Git's lists: they leave out
+/// every `.git`, what lies in a repository below, and a name in other letters. A `.gitignore` counts where
+/// `head` has files beside it; that of a cache in its own directory hides nothing else.
 pub(super) fn unseen(
     s: &mut impl System,
     top: &str,
@@ -2405,36 +2407,53 @@ pub(super) fn unseen(
     start: std::time::SystemTime,
 ) -> Result<(), PatchErr> {
     use std::os::unix::fs::MetadataExt;
-    let refused = || PatchErr::of("pc_patch_refused");
     let clean = super::base_env(s, &[]);
-    let names = GUARDED.iter().skip(1).chain(&INSTRUCTION_FILES);
-    let specs: Vec<String> = names
-        .flat_map(|n| [format!(":(glob)**/{n}"), format!(":(glob)**/{n}/**")])
-        .collect();
-    let mut words = vec!["ls-files", "-o", "-i", "--exclude-standard", "-z", "--"];
-    words.extend(specs.iter().map(String::as_str));
-    let listed = super::git(s, &clean, top, &words).map_err(|_| refused())?;
-    if !listed.success {
-        return Err(refused());
-    }
+    let is = |list: &[&str], name: &str| list.iter().any(|g| name.eq_ignore_ascii_case(g));
     // The file system's clock may lag a little behind the one `start` was read from.
     let start = start.duration_since(std::time::UNIX_EPOCH);
     let start = start.map_or(0, |d| d.as_secs().saturating_sub(1)) as i64;
-    for path in listed.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-        let path = String::from_utf8_lossy(path).into_owned();
-        // One that cannot be read counts as written.
-        let meta = Path::new(top).join(&path).symlink_metadata();
-        if meta.is_ok_and(|m| m.ctime() < start) || instruction_files.contains(&path) {
-            continue;
-        }
-        if let Some(beside) = path.strip_suffix("/.gitignore") {
-            let tree = super::git(s, &clean, top, &["ls-tree", "-z", head, "--", beside]);
-            let tree = tree.ok().filter(|r| r.success).ok_or_else(refused)?;
-            if tree.stdout.is_empty() {
-                continue;
+    // Each directory with whether a name on the way to it is guarded.
+    let mut dirs = vec![(String::new(), false)];
+    while let Some((dir, within)) = dirs.pop() {
+        let unsafe_ = |path: &str| PatchErr::path("pc_patch_unsafe", path);
+        let list = match std::fs::read_dir(Path::new(top).join(&dir)) {
+            Ok(list) => list,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(unsafe_(&dir)),
+        };
+        for entry in list {
+            let entry = entry.map_err(|_| unsafe_(&dir))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = format!("{dir}{name}");
+            if path == ".git" {
+                continue; // bound read only while the second run worked
+            }
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(unsafe_(&path)),
+            };
+            let guarded = within || is(&GUARDED, &name) || is(&INSTRUCTION_FILES, &name);
+            if guarded && meta.ctime() >= start && !instruction_files.contains(&path) {
+                let mut held = |path: &str| {
+                    let tree = super::git(s, &clean, top, &["ls-tree", "-z", head, "--", path]);
+                    let tree = tree.ok().filter(|r| r.success);
+                    tree.map(|r| !r.stdout.is_empty())
+                        .ok_or_else(|| PatchErr::of("pc_patch_refused"))
+                };
+                if !held(&path)?
+                    && match path.strip_suffix("/.gitignore") {
+                        Some(beside) => held(beside)?,
+                        None => true,
+                    }
+                {
+                    return Err(unsafe_(&path));
+                }
+            }
+            if meta.is_dir() {
+                dirs.push((format!("{path}/"), guarded));
             }
         }
-        return Err(PatchErr::path("pc_patch_unsafe", &path));
     }
     Ok(())
 }

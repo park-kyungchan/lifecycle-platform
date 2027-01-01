@@ -25473,8 +25473,34 @@ fn pc_r97_a_second_run_here_passes_the_screen_of_a_patch_from_the_pc() {
             Value::Null,
             None,
         ),
+        // So is a name in other letters, and a repository of its own, which Git passes over.
+        (
+            "mkdir d; echo '*' > d/.gitignore; echo x > d/claude.md",
+            Value::Null,
+            Some("d/claude.md"),
+        ),
+        (
+            "mkdir d; echo '*' > d/.gitignore; mkdir d/.Claude",
+            Value::Null,
+            Some("d/.Claude"),
+        ),
+        ("git init -q held", Value::Null, Some("held/.git")),
+        (
+            "mkdir d; echo '*' > d/.gitignore; git init -q d/r; echo x > d/r/a",
+            Value::Null,
+            Some("d/r/.git"),
+        ),
+        // What the order's commit holds and the run leaves as it was is no change.
+        ("touch held/AGENTS.md held/.gitignore", Value::Null, None),
     ] {
         let mut f = Fake::losing(&format!("{script}; echo done"));
+        let cwd = f.p("cwd");
+        std::fs::create_dir(f.p("cwd/held")).unwrap();
+        for name in ["AGENTS.md", ".gitignore"] {
+            std::fs::write(f.t.join("cwd/held").join(name), "x\n").unwrap();
+        }
+        git_in(&cwd, &["add", "-A"]);
+        git_in(&cwd, &["commit", "-qm", "held"]);
         let mut r = f.lost_author();
         if !instruction_files.is_null() {
             r["instruction_files"] = instruction_files;

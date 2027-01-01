@@ -383,7 +383,9 @@ Purpose: one stage of work (an implementer, a reviewer or a fixer) runs as ONE h
   R92's comparison is opened before it and closes at the end of the call, so a front-end file changed by a model that may not is `front_end_not_yours`.
   Then its whole change since the order's commit, made into a patch as the PC's side makes one, passes the screen of R84 (4) with the request's `instruction_files`: what that refuses ends the call `failed` with the screen's reason (`pc_patch_unsafe`, or `pc_patch_refused` when Git cannot say) as `unmet` and `patch_reason` and the path in `patch_detail`.
   The change stands in `cwd`, and standard error says so.
-  A file that Git ignores is in no patch, but here it stays in `cwd`: one whose path the screen guards and that was written since the second run started is refused likewise, a `.gitignore` only where the order's commit has files in its directory (a tool's cache brings its own).
+  Some of it is in no patch, but here it stays in `cwd`: what Git ignores, every `.git` below the top, and what lies in a repository there.
+  So the file system is read too, without following a link: a path that the screen guards (by its name alone, ASCII case aside, at any depth), that was written since the second run started and that the order's commit does not hold is refused likewise, a `.gitignore` only where the order's commit has files in its directory (a tool's cache brings its own).
+  Any other file that Git ignores, a link among them, passes and stays.
   (f) The time.
   The call keeps its one deadline; the clock only stands still from the last sign of life of the first launch (its last byte, `lives` or `done`) to the start of the second run, for at most 900 seconds.
   An order that waits for the lock waits within the same time.
