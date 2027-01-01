@@ -60,7 +60,7 @@ Each rule is one behaviour. The words of the skill are in `content/skills/interv
 - R25 [draft]: The store holds the same rules against every caller.
   `settle_question` and `settle_question_again` belong to the role `lead` and refuse an item that is not settled by a current request of the user with verified words, one that is decided although `differs` is filled, one that is `answered` without his press or his words, one that is `withdrawn` without his words and their reading, one that was asked outside a round, and one that is replaced.
   `answered_at` of an item is `said_at` of the request by which its state stands, never the time of writing; an open item has it too, because the engine clears no value.
-  `answer_question` refuses an item of a round (`item_of_a_round`), and `withdraw_question` refuses every question to the user.
+  `answer_question` refuses an item of a round (`item_of_a_round`), for which `sql_decisions_due` names `settle_question`, and `withdraw_question` refuses every question to the user.
 - R26 [draft]: `interview page` puts the questions at the one marker of a design, where no text of a question can end the script element; without a design it prints the plain page, and refuses a question whose answer that page has no control for (`design_needed`).
 - R27 [draft]: What he types is settled like what he pastes.
   For a message of his, `interview settle` takes from the readings file, for each item that it names, the choice (`추천` takes the recommendation as it stands in the file), his words for it and their reading, and touches no other item;
@@ -68,7 +68,7 @@ Each rule is one behaviour. The words of the skill are in `content/skills/interv
   Words that do not stand in the stored words of the request are refused (`words_not_his`).
 - R28 [draft]: A row says among what he chose.
   It keeps what follows from each option (`shows`) and why we recommended (`because`), and in `given` the path and the SHA-256 digest of the page and of the round file as he was given them, with the digest of the wording.
-  A page that is missing, or that does not hold the wording of the round file, is refused (`page_missing`, `page_of_another_wording`); a round asked by message has the file alone.
+  A page that is missing, or that does not hold the wording of the round file, is refused (`page_missing`, `page_of_another_wording`); a round asked by message has the message, where one is known, and the file (R39).
 - R29 [draft]: What he never had on his screen is no answer of his. The item is stored with `pressed` `not_seen` and the state that our default gives it, `interview settle` names it, `interview thread` says so, and no criterion can rest on it.
 - R30 [draft]: Words of his can make a question pointless. The reading `drops: <how>` stores the item as `withdrawn` by his request, so that it is asked no more; without words of his it is refused (`dropped_without_his_words`), and a later reading can put it right.
 - R31 [draft]: A criterion names every question it rests on.
@@ -90,26 +90,38 @@ Each rule is one behaviour. The words of the skill are in `content/skills/interv
   `interview check` and `interview page` write who proposes into each item that does not say it, from the record of the session that asks: its last model and its id; a key of `people` names a person instead. Said once, it stays.
   `interview check` refuses a round without a session's record (`proposer_unknown`), a question that names neither an option as today's way nor `none` (`now_missing`, `now_malformed`), and one that leaves out what speaks against its recommendation (`against_missing`).
   Rounds from before stay readable.
-  A maker who found nothing leaves `against` empty or writes nothing, none or 없음. The page, what is kept and `thread` then say in words that nobody found anything against it, never the bare word; no other wording is judged or changed.
-  In a round asked by message `because`, `against` and `now` may be null, which says that it was not shown to him. `seen` then names it apart, as not shown, and `thread` prints that on a line of its own.
-  On a page all is shown: `interview check`, `interview page`, and `interview settle` of a round that has a page refuse null (`not_shown_on_a_page`). A member that is left out is not null, and an empty one is not either.
+  `against` is never empty: `interview check` and `interview message` refuse an empty one and a bare "nothing", "none" or "없음" (`against_missing`).
+  It says what speaks against the recommendation, or `none found in <where one looked>`, and he reads that nobody found anything and where it was looked for; in a round asked by message it may be null.
+  `question.from` holds who proposed, of a person the key in `people` alone, because that property is not restricted; it is `interview` only where nobody is named.
+  Where one person alone is asked, `said_by` holds that one, for the words of the request are verified as his; on a page from before the press was kept, and where `--beside` names who was asked, it stays `not known`.
+  Of a `first` question that he left open or answered in his own words, `seen` names the recommendation, our reason and the counter-argument as not shown.
+- R40 [draft]: A round asked by message is written by the program.
+  `interview message r<N>.json` checks what `interview check` checks, but lets `because`, `against` and `now` be null, which says that it is not shown to him.
+  It writes who proposes as R37 says, or whom `--by` names: a key of `people`, or a session, of which it reads the model.
+  It writes `r<N>.message.md` and prints the same text: every text that the rows will say he saw, word for word, and nothing of what is null. A `first` question is refused (`first_needs_a_page`), for a message cannot show a thing after his answer.
+  `seen` names what is null apart, as not shown, and `interview thread` prints that on a line of its own.
+  On a page all is shown: `interview check`, `interview page`, and `interview settle` of a round that has a page refuse null (`not_shown_on_a_page`).
+  `interview settle` names every field that `interview check` asks for and the round file leaves out, and who proposed where nobody is named; it refuses nothing for it, so that old rounds stay readable.
 - R39 [draft]: Whether he was shown just these words is told by the program, never by the one who wrote the round.
   `given` ends with `shown: copied` or `shown: retold by the one who wrote the round`, and `interview settle` and `interview thread` print it.
-  Copied is a round with its page, and a round asked by message whose message lies in a file that `--shown` names and in which every text that the rows say he saw stands word for word, but for who proposes; white space and the marks of Markdown do not count.
-  The file is kept in `given` with its digest, and `settle` names the items and fields that do not stand in it.
-  What is null is left out of this, and listed as not shown all the same.
-  That the file is the message itself, and no copy from memory, no program sees.
-- R38 [draft]: What is expected of an answer is made from its parts.
+  Copied is a page that holds every text which the rows say he saw, and a message that holds them and that stands in the record of the session that proposed the round, or of the one that settles it, before his answer.
+  Word for word, but for who proposes; white space and the marks of Markdown do not count.
+  A file alone, `r<N>.message.md` or the one that `--shown` names, is kept in `given` with its digest and proves nothing: the rows say retold, and `settle` says that it was not found in the session, or which items and fields the file lacks.
+  The round file itself is refused as `--shown` (`shown_is_the_round`).
+  What is null is left out of this, and listed as not shown all the same. Another CLI keeps no such record, and its rounds by message say retold.
+- R38 [draft]: What is expected of an answer is made from its parts, and belongs to that answer.
   `interview expect <question>` keeps a `decision` that names the question, with `expected` and `due_at` made from what is counted, its value until now, the first and the last day, the least number of cases looked at, and which result would show it right;
   a missing part, an end before the start and a least number below 1 are refused.
   The sentence leaves three outcomes and no fourth: not known below the least number of cases, else right, and otherwise wrong.
   An item that is open, that he never saw, or that is our default beside a decision of his is refused, by the store too but for the last (`question_not_decided`).
   No word of the round is copied into it, because the texts of a decision are not restricted.
+  When an answer changes, opens again or is replaced, `interview settle` names each expectation of it that is not judged yet, and `interview thread` says beside it that it was made for an earlier answer. The store refuses nothing for it.
+  `owner_choice` is the kind of a decision that names a question; the store refuses it without one (`owner_choice_without_question`).
   `interview settle` ends by naming the answers of the round of which nothing is expected yet.
 
 ## Interface
 
-`content/skills/interview/scripts/interview` with the verbs `form`, `check`, `page`, `read`, `settle`, `criterion`, `expect` and `thread`; its first lines give the arguments.
+`content/skills/interview/scripts/interview` with the verbs `form`, `check`, `page`, `message`, `read`, `settle`, `criterion`, `expect` and `thread`; its first lines give the arguments.
 A refusal prints lines `<code>@<place>: <detail>` on standard error and exits 1.
 
 ## Not included
