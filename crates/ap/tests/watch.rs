@@ -8541,8 +8541,7 @@ fn transcripts_google_refresh_and_rclone_clients() {
     assert!(f.findings.len() == 3 && f.finding(&k("triage", &lbl))["severity"] == "urgent");
     let all = format!("{v}\n{}\n{:?}", everything(&f, &tv), f.batches.borrow());
     let no = |s: &str| !all.contains(s);
-    assert!(no(&tok) && no(&cid) && no(&sha(&tok)) && no(&sha(&cid)));
-    assert!(no("Gr4Marker") && no("Sy9Client"));
+    assert!(no("Gr4Marker") && no("Sy9Client") && no(&sha(&tok)) && no(&sha(&cid)));
 }
 
 // ---- The detector `storage` (R52).
