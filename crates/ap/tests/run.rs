@@ -12687,22 +12687,9 @@ fn pc_r59_the_launch_words_and_the_payload_parts() {
     let at = argv.iter().position(|a| a == "--").unwrap();
     assert!(argv[..at].iter().any(|a| a == "RuntimeMaxSec=3310s"));
     assert_eq!(&argv[at + 1..at + 4], ["tailscale", "ssh", "stage@pc-1"]);
-    // The launch alone asks whether the other side lives.
-    assert_eq!(
-        &argv[at + 4..at + 8],
-        [
-            "-o",
-            "ServerAliveInterval=30",
-            "-o",
-            "ServerAliveCountMax=6"
-        ]
-    );
-    assert_eq!(argv.len(), at + 9);
+    assert_eq!(argv.len(), at + 5);
     assert!(!argv.iter().any(|a| a == BWRAP));
     let n = f.ts_launches()[0].0;
-    for (i, _) in f.ts_calls() {
-        assert_eq!(f.t.join(format!("ts/options.{i}")).exists(), i == n, "{i}");
-    }
     let w = f.launch_words(n);
     let script = include_str!("../src/check/stage.sh");
     assert_eq!(&w[..3], ["bash", "-c", script]);
@@ -23079,6 +23066,24 @@ fn r93_pc_ssh_255_is_connection_lost_and_unsafe_patch_keeps_patch_level() {
         "{v}"
     );
     assert_eq!(v["attempts"][0]["cause"], v["cause"]);
+    // R59: the author's launch asks whether the other side lives; its other calls do not.
+    let at = f.launches[0]
+        .iter()
+        .position(|a| a == "stage@pc-1")
+        .unwrap();
+    let asks = [
+        "-o",
+        "ServerAliveInterval=30",
+        "-o",
+        "ServerAliveCountMax=6",
+    ];
+    assert_eq!(&f.launches[0][at + 1..at + 5], asks);
+    assert_eq!(f.launches[0].len(), at + 6);
+    let n = f.ts_launches()[0].0;
+    assert!(f.ts_calls().len() > 1);
+    for (i, _) in f.ts_calls() {
+        assert_eq!(f.t.join(format!("ts/options.{i}")).exists(), i == n, "{i}");
+    }
 
     // ssh ends 255 AND fetched patch is unsafe => patch-level cause pc_patch_unsafe wins.
     let mut f = Fake::new();

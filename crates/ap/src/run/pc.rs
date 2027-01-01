@@ -1427,15 +1427,17 @@ pub(super) fn stage(
         _stage: guard,
     })
 }
-/// The words of a launch on the PC after `systemd-run … --` (R59). `ssh` asks the PC's side every 30
-/// seconds and ends with 255 after six questions without an answer: a link that went silent with
-/// words still on their way would otherwise hold the call to its bound.
-pub(super) fn launch_words(p: &Placed, staged: &Staged) -> Vec<String> {
+/// The words of a launch on the PC after `systemd-run … --` (R59). In an author's launch `ssh` asks
+/// the PC's side every 30 seconds and ends with 255 after six questions without an answer: a link
+/// that went silent with words still on their way would otherwise hold the call to its bound.
+pub(super) fn launch_words(p: &Placed, staged: &Staged, role: &str) -> Vec<String> {
     let remote: Vec<String> = staged.words.iter().map(|w| quote(w)).collect();
     let mut words: Vec<String> = ["tailscale", "ssh", &p.stages.ssh]
         .map(str::to_owned)
         .into();
-    words.extend(ALIVE.map(str::to_owned));
+    if author(role) {
+        words.extend(ALIVE.map(str::to_owned));
+    }
     words.push(remote.join(" "));
     words
 }
@@ -1445,21 +1447,33 @@ const ALIVE: [&str; 4] = [
     "-o",
     "ServerAliveCountMax=6",
 ];
-/// What the caller is told when the link of an author's launch ended (R93): the order, when its
-/// stream was last written, and where its patch is or will be.
-pub(super) fn lost_line(record: &str, out: &str, last: Option<&str>, patch: &Value) -> String {
+/// What the caller is told when `ssh` ended an author's launch with 255 and the order did not end
+/// well (R93): which one, when its stream was last written, and what became of its patch.
+pub(super) fn lost_line(
+    role: &str,
+    exit_code: Option<i32>,
+    name: &str,
+    last: Option<&str>,
+    record: &Value,
+) -> Option<String> {
+    if !author(role) || exit_code != Some(255) || record["state"] == "ok" {
+        return None;
+    }
     let last = last.map_or("it had said nothing".to_owned(), |t| {
         format!("its last word came at {t}")
     });
-    let patch = match patch["path"].as_str() {
-        Some(path) => format!("its patch is kept at {path}"),
-        None => format!(
-            "what it had changed comes as {out}.patch with the next `ap run` that the PC answers"
-        ),
+    let detail = record["patch_detail"].as_str().unwrap_or("its record");
+    let patch = match (record["patch"]["path"].as_str(), record["patch_reason"].as_str()) {
+        (Some(path), _) => format!("its patch is kept at {path} and is not applied"),
+        (None, Some("pc_patch_waiting")) => "what it had changed is still on the PC: the next `ap run` that the PC answers fetches it, names the file and does not apply it".to_owned(),
+        (None, Some("pc_patch_kept_on_pc")) => format!("its work stays on the PC: {detail}"),
+        (None, Some("launch")) => "it had changed nothing".to_owned(),
+        (None, Some(reason)) => format!("no patch of it came back ({reason})"),
+        (None, None) => "the record says what became of its patch".to_owned(),
     };
-    format!(
-        "ap run: {record}: the link to the PC ended, {last}; {patch}, and is not applied; nothing runs this order again by itself"
-    )
+    Some(format!(
+        "ap run: {name}: the link to the PC ended, {last}; {patch}; nothing runs this order again by itself"
+    ))
 }
 /// The fetch of the proxy's lines (R60), after a launch on the PC has ended: the lines it printed
 /// that carry the launch's nonce are appended to the egress log. The count, or None where the fetch
@@ -2659,20 +2673,60 @@ mod tests {
 
     // spec: specs/ap/run.md#R93
     #[test]
-    fn r93_a_lost_link_is_told_with_its_last_word_and_its_patch() {
-        let waits = lost_line("/o/a.md.run.json", "/o/a.md", None, &Value::Null);
+    fn r93_a_lost_link_is_told_with_its_last_word_and_what_became_of_its_patch() {
+        let say = |role: &str, exit: i32, last: Option<&str>, record: Value| {
+            lost_line(role, Some(exit), "/o/a.md.run.json", last, &record)
+        };
+        let waits = json!({"state": "failed", "patch": null, "patch_reason": "pc_patch_waiting"});
         assert_eq!(
-            waits,
-            "ap run: /o/a.md.run.json: the link to the PC ended, it had said nothing; what it had changed comes as /o/a.md.patch with the next `ap run` that the PC answers, and is not applied; nothing runs this order again by itself"
+            say("implementer", 255, None, waits.clone()).unwrap(),
+            "ap run: /o/a.md.run.json: the link to the PC ended, it had said nothing; what it had changed is still on the PC: the next `ap run` that the PC answers fetches it, names the file and does not apply it; nothing runs this order again by itself"
         );
-        let patch = json!({"path": "/o/a.md.patch"});
-        let kept = lost_line(
-            "/o/a.md.run.json",
-            "/o/a.md",
-            Some("2026-12-31T12:07:46Z"),
-            &patch,
-        );
-        assert!(kept.contains("its last word came at 2026-12-31T12:07:46Z; its patch is kept at /o/a.md.patch, and is not applied"), "{kept}");
+        for (patch, reason, detail, part) in [
+            (
+                json!({"path": "/o/a.md.patch"}),
+                "not_ok",
+                json!(null),
+                "; its patch is kept at /o/a.md.patch and is not applied;",
+            ),
+            (
+                json!(null),
+                "pc_patch_kept_on_pc",
+                json!("/w/kept/k.n"),
+                "; its work stays on the PC: /w/kept/k.n;",
+            ),
+            (
+                json!(null),
+                "launch",
+                json!(null),
+                "; it had changed nothing;",
+            ),
+            (
+                json!(null),
+                "pc_patch_lost",
+                json!(null),
+                "; no patch of it came back (pc_patch_lost);",
+            ),
+            (
+                json!(null),
+                "pc_patch_too_large",
+                json!(null),
+                "; no patch of it came back (pc_patch_too_large);",
+            ),
+        ] {
+            let record = json!({"state": "timeout", "patch": patch, "patch_reason": reason, "patch_detail": detail});
+            let line = say("fixer", 255, Some("2026-12-31T12:07:46Z"), record).unwrap();
+            assert!(
+                line.contains("its last word came at 2026-12-31T12:07:46Z; ")
+                    && line.contains(part),
+                "{line}"
+            );
+        }
+        // A result that came before the link ended is a good end, its patch applied: no line.
+        let ok = json!({"state": "ok", "patch": {"applied": null}});
+        assert_eq!(say("implementer", 255, None, ok), None);
+        assert_eq!(say("implementer", 1, None, waits.clone()), None);
+        assert_eq!(say("reviewer", 255, None, waits), None);
     }
 
     // spec: specs/ap/run.md#R88
