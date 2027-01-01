@@ -93,6 +93,12 @@ Each rule is one behaviour. The words of the skill are in `content/skills/interv
   A maker who found nothing leaves `against` empty or writes nothing, none or 없음. The page, what is kept and `thread` then say in words that nobody found anything against it, never the bare word; no other wording is judged or changed.
   In a round asked by message `because`, `against` and `now` may be null, which says that it was not shown to him. `seen` then names it apart, as not shown, and `thread` prints that on a line of its own.
   On a page all is shown: `interview check`, `interview page`, and `interview settle` of a round that has a page refuse null (`not_shown_on_a_page`). A member that is left out is not null, and an empty one is not either.
+- R39 [draft]: Whether he was shown just these words is told by the program, never by the one who wrote the round.
+  `given` ends with `shown: copied` or `shown: retold by the one who wrote the round`, and `interview settle` and `interview thread` print it.
+  Copied is a round with its page, and a round asked by message whose message lies in a file that `--shown` names and in which every text that the rows say he saw stands word for word, but for who proposes; white space and the marks of Markdown do not count.
+  The file is kept in `given` with its digest, and `settle` names the items and fields that do not stand in it.
+  What is null is left out of this, and listed as not shown all the same.
+  That the file is the message itself, and no copy from memory, no program sees.
 - R38 [draft]: What is expected of an answer is made from its parts.
   `interview expect <question>` keeps a `decision` that names the question, with `expected` and `due_at` made from what is counted, its value until now, the first and the last day, the least number of cases looked at, and which result would show it right;
   a missing part, an end before the start and a least number below 1 are refused.
