@@ -74,7 +74,13 @@ class Check(Case):
             "counsel_missing@claude": lambda r: r["counsel"].update(claude="absent.md"),
             "counsel_missing@agy": lambda r: r["counsel"].update(agy="none: "),
             "counsel_missing@round": lambda r: r["counsel"].update(claude="none: no quota"),
-            "show_missing@questions/1-2": lambda r: r.update(stage="design"),
+            "show_missing@questions/1-2": lambda r: (r.update(stage="design"), r["questions"][1].pop("show")),
+            "too_long@criteria/C1: pass and fail together": lambda r: r["criteria"][0].update({"pass": "가" * 200, "fail": "나" * 200}),
+            "too_long@questions/1-1: ask": lambda r: r["questions"][0].update(ask="가" * 401),
+            "people_malformed@round": lambda r: r.update(people={"The Owner": "the owner"}),
+            "asked_unknown@questions/1-1": lambda r: r["questions"][0].update(asked="owner"),
+            "again_malformed@questions/1-1": lambda r: r["questions"][0].update(again_of="1-1"),
+            "use_malformed@criteria/C1": lambda r: r["criteria"][0].update(use_action="a button"),
             "round_empty@round": lambda r: r.update(questions=[], proposals=[], criteria=[]),
         }
         for code, change in faults.items():
@@ -110,6 +116,15 @@ class Page(Case):
             self.assertEqual(status, 1)
             self.assertIn("marker_count@design", err)
 
+    def test_without_a_design_the_plain_page_is_printed(self):
+        status, out, err = run("page", self.round())
+        self.assertEqual(status, 0, err)
+        self.assertIn("window.Interview = Interview;", out)
+        self.assertNotIn("<!-- interview -->", out)
+        status, _, err = run("page", self.round(lambda r: r["questions"][2].update(default=["b", "a"])))
+        self.assertEqual(status, 1)
+        self.assertIn("design_needed@questions/1-3", err)
+
     def test_a_question_cannot_end_the_script_element(self):
         round_ = self.round(lambda r: r["questions"][0].update(ask="</script><b>?"))
         status, out, _ = run("page", round_, self.design("<body><!-- interview --></body>"))
@@ -130,6 +145,18 @@ class Read(Case):
         self.assertIn("- 1-2 *not seen* a question where several may hold? → a / c", out)
         self.assertIn("→ 10", out)
         self.assertNotIn("- 1-1 **his**", out)
+
+    def test_words_behind_the_line_of_open_items_are_his_words_on_the_whole(self):
+        status, out, err = run("read", self.round(), self.answer("[꼭 답할 것 중 남음] 1-4", "#look a mood", "  덧붙임: the second picture", count=0))
+        self.assertEqual(status, 0, err)
+        self.assertIn("**His words on the whole:** #look a mood the second picture", out)
+        status, out, err = run("read", self.round(), self.answer("#all", "  덧붙임: one thing", "[화면에서 보지 않음] 1-2", "and another", count=0))
+        self.assertIn("**His words on the whole:** one thing and another", out, err)
+        self.assertIn("- 1-2 *not seen*", out)
+
+    def test_a_note_that_begins_like_a_line_of_ours_loses_nothing(self):
+        out = run("read", self.round(), self.answer("#1-1 a question", "  → (2) other", "  덧붙임: see", "#1-1 again", "→ and there", "덧붙임: too"))[1]
+        self.assertIn("His words: see #1-1 again → and there 덧붙임: too", out)
 
     def test_a_line_that_the_terminal_broke_is_joined(self):
         status, out, _ = run("read", self.round(), self.answer("#1-1 a question", "with options?", "  → (2)", "other", "  덧붙임: first", "second"))
@@ -163,9 +190,9 @@ class Read(Case):
 @unittest.skipUnless(shutil.which("node"), "node is not installed here; the CI runner has it")
 class Script(Case):
     def node(self, body):
-        before, after = (SKILL / "assets/answers.js").read_text(encoding="utf-8").split("/*ROUND*/")
+        script = MODULE.page(self.form, MODULE.MARKER).removeprefix("<script>").removesuffix("</script>")
         path = self.dir / "page.cjs"
-        path.write_text(BROWSER + before + json.dumps({**self.form, "digest": MODULE.digest_of(self.form)}) + after + body, encoding="utf-8")
+        path.write_text(BROWSER + script + body, encoding="utf-8")
         done = subprocess.run(["node", str(path)], capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout
@@ -191,9 +218,44 @@ console.log(Interview.text());""")
         self.assertIn("Open: 1-4.", out)
         self.assertIn("His words: later", out)
 
-    def test_back_to_the_default_is_no_change_and_missing_names_what_is_not_drawn(self):
-        out = self.node("Interview.set('1-1', 1); Interview.set('1-1', 0); console.log(JSON.stringify([Interview.changes(), Interview.missing()]));")
-        self.assertEqual(json.loads(out), [[], ["1-2", "1-3", "1-4", "P1", "C1"]])
+    def test_the_press_itself_is_kept_and_missing_names_what_is_not_drawn(self):
+        out = self.node("""Interview.set('1-1', 1); Interview.set('1-1', 0); Interview.set('1-2', [0]); Interview.set('1-2', null);
+console.log(JSON.stringify([Interview.changes(), Interview.pressed('1-1'), Interview.pressed('1-2'), Interview.get('1-2'), Interview.missing()]));""")
+        self.assertEqual(json.loads(out), [["1-1"], True, False, [0, 2], ["1-2", "1-3", "1-4", "P1", "C1"]])
+
+    def test_words_beside_a_default_that_he_did_not_press_are_not_his_tick(self):
+        text = self.node("Interview.note('1-1', 'do not do that'); Interview.note('1-4', 'later'); Interview.set('1-2', [0, 2]); console.log(Interview.text());")
+        self.assertIn("  → 안 누름, 추천은 (1) one\n  덧붙임: do not do that", text)
+        paste = MODULE.Paste(self.form, text)
+        self.assertEqual([(key, paste.of(key)["pressed"]) for key in paste.items], [("1-1", "no"), ("1-2", "yes"), ("1-3", "no"), ("1-4", "no"), ("P1", "no"), ("C1", "no")])
+        (self.dir / "a.txt").write_text(text, encoding="utf-8")
+        self.assertIn("- 1-1 *our default, he only wrote* a question with options? → one. His words: do not do that", run("read", self.round(), self.dir / "a.txt")[1])
+        before = text.replace("누르거나", "고르거나").replace("안 누름, 추천은 ", "")  # the page before the press was kept
+        paste = MODULE.Paste(self.form, before)
+        self.assertEqual([paste.of(key)["pressed"] for key in ("1-1", "1-2", "1-3", "1-4")], ["not_known", "not_known", "not_known", "no"])
+
+    def test_every_field_with_a_label_comes_to_the_page_and_is_part_of_the_wording(self):
+        out = json.loads(self.node("""console.log(JSON.stringify([Interview.parts('1-1').map(p => [p.name, p.text]), Interview.parts('1-4').map(p => p.name),
+Interview.parts('C1').map(p => p.text), Interview.title('P1')]));"""))
+        named = [row["name"] for row in MODULE.FIELDS if row["label"] and "question" in row["on"]]
+        self.assertEqual([name for name, _ in out[0]], named)
+        self.assertEqual(dict(out[0])["default"], "one")
+        self.assertEqual(out[1:], [[name for name in named if name != "default"], ["a case that passes", "a case that fails"], "a function he did not ask for"])
+        for name in named:
+            value = {"options": "['one', 'new']", "default": "1"}.get(name, "'another'")
+            out = self.node(f"Interview.set('1-1', 1); Interview.round.questions[0].{name} = {value}; console.log(Interview.pressed('1-1'));")
+            self.assertEqual(out.strip(), "false", name)
+
+    def test_the_page_asks_who_answers_when_the_round_has_two_people(self):
+        self.form.update(people={"owner": "the owner", "second": "the sister"})
+        self.form["questions"][1]["asked"] = "owner"
+        text = self.node("""Interview.set('1-1', 1); Interview.who('owner'); const first = Interview.text(); Interview.who('second');
+console.log(JSON.stringify([first, Interview.text(), Interview.asks('1-2'), Interview.people()]));""")
+        owner, second, asks, people = json.loads(text)
+        self.assertIn("전체 6개 중 누르거나 덧붙인 것 1개. 나머지는 추천대로 두었습니다.\n[답한 사람] owner\n#1-1", owner)
+        self.assertIn("전체 5개 중 누르거나 덧붙인 것 0개. 나머지는 추천대로 두었습니다.\n[답한 사람] second\n[꼭", second)
+        self.assertEqual((asks, list(people)), (False, ["owner", "second"]))
+        self.assertEqual(MODULE.Paste(self.form, second).who, "second")
 
     def test_an_answer_to_an_older_wording_is_dropped(self):
         out = self.node("Interview.set('1-1', 1); Interview.round.questions[0].options[1] = 'new'; console.log(Interview.get('1-1'));")

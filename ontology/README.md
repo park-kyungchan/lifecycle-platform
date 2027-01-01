@@ -22,6 +22,10 @@ written only by actions. The version 1 file-indexed types, links, and
 Only a pull request to this repository, reviewed and merged like any source.
 Nothing here is installed by merging; installation is a separate, authorized step.
 
+## The definition of an interview item
+`question` and its settle actions are built: change `ontology/contract/question.ts`, whose head says how, and never the built
+parts of `ontology/work.schema.json`.
+
 ## Check
 `ont schema check ontology/work.schema.json` must exit 0, `"clean":true`.
 
@@ -961,3 +965,15 @@ Breaking (removals only; no object type, property, link or value type changes, s
 - **Probe (section 2.2):** on the question-set scratch store built under version 64, `ont log` for `start_unit`, `stop_unit` and `merge_unit` (`outcome: "applied"`, `limit: 1000`) returned identical exit status (0), row counts (2, 1, 1) and `withheld` (0) before and after installing version 65, so all three were removed (`KEEP = set()`).
 - **Existing objects and migration:** no object type, property, link or value type changes; existing `unit`, `wave` and `agent_session` objects remain readable. `ontology/migrate` carries nothing for the pair `64 65`.
 - **Fixtures (P1, P2):** `ci/question_set/history.json` holds the 10 retired unit actions and 2 supporting functions (`sql_wave_cap_room`, `sql_wave_paths_overlap`) copied from version 64; `ci/history_schema.py` merges them back at version `current - 1` so `ci/question_set/build` can seed units and then install `ontology/work.schema.json` before running questions.
+
+## Version 66: one definition of an item of an interview round
+
+Additive and not breaking.
+
+- `ontology/contract/question.ts` is the one place where a field of an item of an interview round is declared; `ontology/contract/build.ts` writes from it the properties of `question`, the parameters and the `set` of the settle actions, `content/skills/interview/assets/fields.json`, and the section here of a later version that only adds fields. `ci/test_interview_definition.py` refuses a built file or the definition that changed alone.
+- `question` gains the optional properties `options`, `asked`, `again_of`, `round`, `item_kind`, `seen`, `choice`, `pressed`, `said_by`, `reason`, `differs` and `adds`; those that can hold text of a round or a person are restricted, as `text` and `answer` are. `question_state` gains `assumed` and `replaced`. Value types `question_item_kind`, `question_pressed` and `store_action` are new.
+- `settle_question` (role `lead`) creates or corrects one item by the user's current verified request: `differs` keeps it `open`, and `answered` needs his press or his words. `settle_question_again` does the same for an answered item with `again_of` and sets the earlier one `replaced` in the same step. Neither edits a question asked with `ask_question`, nor one that is replaced or withdrawn.
+- `criterion` and `add_criterion` gain `question` (answered or assumed, of the same intent) and `use_action` (`<store>:<action type>`).
+- `review` and `merge` gain `criteria`, which no action sets yet.
+- Link types `question_again_of`, `question_adds`, `criterion_question`, `review_criteria` and `merge_criteria` are new.
+- `ontology/migrate` carries nothing for the pair `65 66`.

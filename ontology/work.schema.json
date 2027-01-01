@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 65,
+ "version": 66,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -397,7 +397,9 @@
    "enum": [
     "open",
     "answered",
-    "withdrawn"
+    "withdrawn",
+    "assumed",
+    "replaced"
    ]
   },
   "decision_kind": {
@@ -577,6 +579,27 @@
     "archive_v2",
     "key_canary"
    ]
+  },
+  "question_item_kind": {
+   "base": "string",
+   "enum": [
+    "question",
+    "proposal",
+    "criterion",
+    "whole"
+   ]
+  },
+  "question_pressed": {
+   "base": "string",
+   "enum": [
+    "yes",
+    "no",
+    "not_known"
+   ]
+  },
+  "store_action": {
+   "base": "string",
+   "pattern": "^[a-z][a-z0-9_]*:[a-z][a-z0-9_]*$"
   }
  },
  "sources": {
@@ -910,6 +933,15 @@
      "type": "boolean",
      "required": false,
      "description": "The look ran on the judged work's own model family because, at its start, the policy admitted it (routing.cross_family false, or every other family under quota_routing.min_remaining_percent) (version 37)."
+    },
+    "criteria": {
+     "type": {
+      "array": {
+       "ref": "criterion"
+      }
+     },
+     "required": false,
+     "description": "The criteria that the change serves (version 66)."
     }
    }
   },
@@ -1600,6 +1632,21 @@
      },
      "required": true,
      "description": "When the criterion was added."
+    },
+    "question": {
+     "type": {
+      "ref": "question"
+     },
+     "required": false,
+     "description": "The question whose answer it came from (version 66)."
+    },
+    "use_action": {
+     "type": {
+      "value_type": "store_action"
+     },
+     "required": false,
+     "max_bytes": 130,
+     "description": "The act that is its use, <store>:<action type>; its first and last application are read from the log of that store and never kept (version 66)."
     }
    }
   },
@@ -3202,6 +3249,15 @@
       "value_type": "utc_time"
      },
      "required": false
+    },
+    "criteria": {
+     "type": {
+      "array": {
+       "ref": "criterion"
+      }
+     },
+     "required": false,
+     "description": "The criteria that the change serves (version 66)."
     }
    }
   },
@@ -3403,7 +3459,7 @@
    }
   },
   "question": {
-   "description": "One question owed an answer: to the user or to the design Lead, about an intent, a wave or a unit, open until answered or withdrawn.",
+   "description": "One question owed an answer, to the user or to the design Lead, about an intent, a wave or a unit, open until answered or withdrawn; or one item of an interview round with what he saw, chose and wrote (ontology/contract/question.ts).",
    "owner": "ontology",
    "implements": [
     "subject"
@@ -3461,36 +3517,13 @@
       "value_type": "question_state"
      },
      "required": true,
-     "description": "open, answered or withdrawn."
-    },
-    "text": {
-     "type": {
-      "value_type": "nonempty_text"
-     },
-     "required": true,
-     "max_bytes": 1200,
-     "description": "The question in words.",
-     "restricted": true
+     "description": "open, answered, withdrawn; of an item of a round also assumed (he left it alone: our default holds) and replaced (asked again and answered there)."
     },
     "default_answer": {
      "type": "string",
      "required": false,
      "max_bytes": 600,
      "description": "The answer taken when none comes by due_at."
-    },
-    "answer": {
-     "type": "string",
-     "required": false,
-     "max_bytes": 1200,
-     "description": "The answer given, or the reason the question was withdrawn.",
-     "restricted": true
-    },
-    "answered_by_request": {
-     "type": {
-      "ref": "request"
-     },
-     "required": false,
-     "description": "The user's current verified request that answered (a question to the user)."
     },
     "answered_by_session": {
      "type": "string",
@@ -3528,14 +3561,124 @@
       "value_type": "utc_time"
      },
      "required": true,
-     "description": "When ask_question applied."
+     "description": "When ask_question applied; of an item of a round when his first answer came, for the page was given no later."
     },
     "answered_at": {
      "type": {
       "value_type": "utc_time"
      },
      "required": false,
-     "description": "When the question was answered or withdrawn."
+     "description": "When the question was answered or withdrawn. Not set for an item of a round: see said_at of answered_by_request."
+    },
+    "text": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 1200,
+     "description": "The question in words.",
+     "restricted": true
+    },
+    "options": {
+     "type": {
+      "array": "string"
+     },
+     "required": false,
+     "description": "The options as he saw them, in their order.",
+     "restricted": true
+    },
+    "asked": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 64,
+     "description": "Who decides this item: a key of `people` of the round, or user where the round names nobody. An item for two people is two rows.",
+     "restricted": true
+    },
+    "again_of": {
+     "type": {
+      "ref": "question"
+     },
+     "required": false,
+     "description": "The question of an earlier round that this one asks again; once this one is answered, that one is replaced."
+    },
+    "round": {
+     "type": "integer",
+     "required": false,
+     "description": "The number of the round of the interview it was an item of."
+    },
+    "item_kind": {
+     "type": {
+      "value_type": "question_item_kind"
+     },
+     "required": false,
+     "description": "question, proposal (in unless he takes it out), criterion (agreed unless it feels wrong to him) or whole (his words on the whole round)."
+    },
+    "seen": {
+     "type": {
+      "array": "string"
+     },
+     "required": false,
+     "description": "What stood beside it on the page, one entry '<label>: <value>' for each labelled field without a property of its own.",
+     "restricted": true
+    },
+    "choice": {
+     "type": {
+      "array": "string"
+     },
+     "required": false,
+     "description": "What holds or was ticked: the texts of the options, the value he gave, or the word of the page. Whose it is says `pressed`; empty where nothing was chosen.",
+     "restricted": true
+    },
+    "pressed": {
+     "type": {
+      "value_type": "question_pressed"
+     },
+     "required": false,
+     "description": "Whether he chose it himself: yes, no (the default of ours stood), or not_known (a page that did not record the press)."
+    },
+    "said_by": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 64,
+     "description": "Who filled in the page: a key of `people` of the round, or 'not known'.",
+     "restricted": true
+    },
+    "reason": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 24000,
+     "description": "His own words beside it, verbatim.",
+     "restricted": true
+    },
+    "differs": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1200,
+     "description": "How his tick and his words differ, or how two people answered unlike. Not empty: nothing is decided, and it is asked again.",
+     "restricted": true
+    },
+    "adds": {
+     "type": {
+      "array": {
+       "ref": "request"
+      }
+     },
+     "required": false,
+     "description": "The requests that his words opened: an order of its own beside the answer."
+    },
+    "answer": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1200,
+     "description": "The answer given, or the reason the question was withdrawn. For an item of a round its choice as one text, cut to the bound; `choice` holds it whole.",
+     "restricted": true
+    },
+    "answered_by_request": {
+     "type": {
+      "ref": "request"
+     },
+     "required": false,
+     "description": "The user's current verified request that answered (a question to the user). When he answered an item of a round is its said_at."
     }
    }
   },
@@ -5008,6 +5151,56 @@
    "names": {
     "forward": "service_pass_host",
     "reverse": "service_passes"
+   }
+  },
+  "question_again_of": {
+   "from": "question",
+   "via": "again_of",
+   "to": "question",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "question_again_of",
+    "reverse": "question_asked_again"
+   }
+  },
+  "question_adds": {
+   "from": "question",
+   "via": "adds",
+   "to": "request",
+   "cardinality": "many_to_many",
+   "names": {
+    "forward": "question_adds",
+    "reverse": "request_added_by_questions"
+   }
+  },
+  "criterion_question": {
+   "from": "criterion",
+   "via": "question",
+   "to": "question",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "criterion_question",
+    "reverse": "question_criteria"
+   }
+  },
+  "review_criteria": {
+   "from": "review",
+   "via": "criteria",
+   "to": "criterion",
+   "cardinality": "many_to_many",
+   "names": {
+    "forward": "review_criteria",
+    "reverse": "criterion_reviews"
+   }
+  },
+  "merge_criteria": {
+   "from": "merge",
+   "via": "criteria",
+   "to": "criterion",
+   "cardinality": "many_to_many",
+   "names": {
+    "forward": "merge_criteria",
+    "reverse": "criterion_merges"
    }
   }
  },
@@ -7577,6 +7770,19 @@
      "type": "string",
      "required": false,
      "max_bytes": 300
+    },
+    "question": {
+     "type": {
+      "ref": "question"
+     },
+     "required": false
+    },
+    "use_action": {
+     "type": {
+      "value_type": "store_action"
+     },
+     "required": false,
+     "max_bytes": 130
     }
    },
    "submission_criteria": [
@@ -7625,6 +7831,48 @@
        ]
       }
      ]
+    },
+    {
+     "code": "question_not_decided",
+     "message": "Name a question of this intent that is answered or assumed.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$question"
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "exists": "$question"
+            },
+            {
+             "in": [
+              "$question.state",
+              [
+               "answered",
+               "assumed"
+              ]
+             ]
+            },
+            {
+             "present": "$question.intent"
+            },
+            {
+             "eq": [
+              "$question.intent",
+              "$intent"
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
     }
    ],
    "rules": [
@@ -7636,7 +7884,9 @@
       "check": "$check",
       "baseline": "$baseline",
       "state": "open",
-      "added_at": "$now"
+      "added_at": "$now",
+      "question": "$question",
+      "use_action": "$use_action"
      }
     }
    ]
@@ -15458,6 +15708,714 @@
      }
     }
    ]
+  },
+  "settle_question": {
+   "description": "Settle one item of an interview round as it came back: what he saw, what was ticked and by whom, his words and how they were read. A corrected paste settles it anew.",
+   "parameters": {
+    "question": {
+     "type": {
+      "ref": "question"
+     },
+     "required": true
+    },
+    "intent": {
+     "type": {
+      "ref": "intent"
+     },
+     "required": true
+    },
+    "from": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 64
+    },
+    "state": {
+     "type": {
+      "value_type": "question_state"
+     },
+     "required": true
+    },
+    "asked_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true
+    },
+    "text": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 1200
+    },
+    "options": {
+     "type": {
+      "array": "string"
+     },
+     "required": false
+    },
+    "asked": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 64
+    },
+    "again_of": {
+     "type": {
+      "ref": "question"
+     },
+     "required": false
+    },
+    "round": {
+     "type": "integer",
+     "required": false
+    },
+    "item_kind": {
+     "type": {
+      "value_type": "question_item_kind"
+     },
+     "required": false
+    },
+    "seen": {
+     "type": {
+      "array": "string"
+     },
+     "required": false
+    },
+    "choice": {
+     "type": {
+      "array": "string"
+     },
+     "required": false
+    },
+    "pressed": {
+     "type": {
+      "value_type": "question_pressed"
+     },
+     "required": false
+    },
+    "said_by": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 64
+    },
+    "reason": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 24000
+    },
+    "differs": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1200
+    },
+    "adds": {
+     "type": {
+      "array": {
+       "ref": "request"
+      }
+     },
+     "required": false
+    },
+    "answer": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1200
+    },
+    "answered_by_request": {
+     "type": {
+      "ref": "request"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "intent_unknown",
+     "message": "Name an existing intent.",
+     "all": [
+      {
+       "exists": "$intent"
+      }
+     ]
+    },
+    {
+     "code": "not_an_item_of_a_round",
+     "message": "This question was asked outside a round: answer it with answer_question.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$question"
+        },
+        {
+         "none": [
+          {
+           "present": "$question.round"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "question_closed",
+     "message": "The item was asked again and answered there, or withdrawn.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$question"
+        },
+        {
+         "none": [
+          {
+           "in": [
+            "$question.state",
+            [
+             "open",
+             "answered",
+             "assumed"
+            ]
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "state_not_settled",
+     "message": "An item is settled as open, answered or assumed.",
+     "all": [
+      {
+       "in": [
+        "$state",
+        [
+         "open",
+         "answered",
+         "assumed"
+        ]
+       ]
+      }
+     ]
+    },
+    {
+     "code": "by_not_the_users_word",
+     "message": "A round is settled by the user's current request whose words are verified.",
+     "all": [
+      {
+       "exists": "$answered_by_request"
+      },
+      {
+       "eq": [
+        "$answered_by_request.status",
+        "current"
+       ]
+      },
+      {
+       "eq": [
+        "$answered_by_request.words_verified",
+        true
+       ]
+      }
+     ]
+    },
+    {
+     "code": "differs_and_decided",
+     "message": "Where tick and words differ nothing is decided: the state is open.",
+     "none": [
+      {
+       "all": [
+        {
+         "all": [
+          {
+           "present": "$differs"
+          },
+          {
+           "ne": [
+            "$differs",
+            ""
+           ]
+          }
+         ]
+        },
+        {
+         "ne": [
+          "$state",
+          "open"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "answer_not_his",
+     "message": "Only what he chose or wrote is answered; a default that he left alone is assumed.",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$state",
+          "answered"
+         ]
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "present": "$pressed"
+            },
+            {
+             "eq": [
+              "$pressed",
+              "yes"
+             ]
+            }
+           ]
+          },
+          {
+           "all": [
+            {
+             "present": "$reason"
+            },
+            {
+             "ne": [
+              "$reason",
+              ""
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "earlier_left_open",
+     "message": "An answer to an item asked again closes the earlier one: use settle_question_again.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$again_of"
+        },
+        {
+         "eq": [
+          "$state",
+          "answered"
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "create_or_modify_object": "question",
+     "set": {
+      "intent": "$intent",
+      "from": "$from",
+      "to": "user",
+      "class": "decision",
+      "state": "$state",
+      "asked_at": "$asked_at",
+      "text": "$text",
+      "options": "$options",
+      "asked": "$asked",
+      "again_of": "$again_of",
+      "round": "$round",
+      "item_kind": "$item_kind",
+      "seen": "$seen",
+      "choice": "$choice",
+      "pressed": "$pressed",
+      "said_by": "$said_by",
+      "reason": "$reason",
+      "differs": "$differs",
+      "adds": "$adds",
+      "answer": "$answer",
+      "answered_by_request": "$answered_by_request"
+     }
+    }
+   ]
+  },
+  "settle_question_again": {
+   "description": "Settle one item of an interview round that asks an earlier one again and was answered: the earlier one is replaced in the same step.",
+   "parameters": {
+    "question": {
+     "type": {
+      "ref": "question"
+     },
+     "required": true
+    },
+    "intent": {
+     "type": {
+      "ref": "intent"
+     },
+     "required": true
+    },
+    "from": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 64
+    },
+    "state": {
+     "type": {
+      "value_type": "question_state"
+     },
+     "required": true
+    },
+    "asked_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true
+    },
+    "text": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 1200
+    },
+    "options": {
+     "type": {
+      "array": "string"
+     },
+     "required": false
+    },
+    "asked": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 64
+    },
+    "again_of": {
+     "type": {
+      "ref": "question"
+     },
+     "required": false
+    },
+    "round": {
+     "type": "integer",
+     "required": false
+    },
+    "item_kind": {
+     "type": {
+      "value_type": "question_item_kind"
+     },
+     "required": false
+    },
+    "seen": {
+     "type": {
+      "array": "string"
+     },
+     "required": false
+    },
+    "choice": {
+     "type": {
+      "array": "string"
+     },
+     "required": false
+    },
+    "pressed": {
+     "type": {
+      "value_type": "question_pressed"
+     },
+     "required": false
+    },
+    "said_by": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 64
+    },
+    "reason": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 24000
+    },
+    "differs": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1200
+    },
+    "adds": {
+     "type": {
+      "array": {
+       "ref": "request"
+      }
+     },
+     "required": false
+    },
+    "answer": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1200
+    },
+    "answered_by_request": {
+     "type": {
+      "ref": "request"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "intent_unknown",
+     "message": "Name an existing intent.",
+     "all": [
+      {
+       "exists": "$intent"
+      }
+     ]
+    },
+    {
+     "code": "not_an_item_of_a_round",
+     "message": "This question was asked outside a round: answer it with answer_question.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$question"
+        },
+        {
+         "none": [
+          {
+           "present": "$question.round"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "question_closed",
+     "message": "The item was asked again and answered there, or withdrawn.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$question"
+        },
+        {
+         "none": [
+          {
+           "in": [
+            "$question.state",
+            [
+             "open",
+             "answered",
+             "assumed"
+            ]
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "state_not_settled",
+     "message": "An item is settled as open, answered or assumed.",
+     "all": [
+      {
+       "in": [
+        "$state",
+        [
+         "open",
+         "answered",
+         "assumed"
+        ]
+       ]
+      }
+     ]
+    },
+    {
+     "code": "by_not_the_users_word",
+     "message": "A round is settled by the user's current request whose words are verified.",
+     "all": [
+      {
+       "exists": "$answered_by_request"
+      },
+      {
+       "eq": [
+        "$answered_by_request.status",
+        "current"
+       ]
+      },
+      {
+       "eq": [
+        "$answered_by_request.words_verified",
+        true
+       ]
+      }
+     ]
+    },
+    {
+     "code": "differs_and_decided",
+     "message": "Where tick and words differ nothing is decided: the state is open.",
+     "none": [
+      {
+       "all": [
+        {
+         "all": [
+          {
+           "present": "$differs"
+          },
+          {
+           "ne": [
+            "$differs",
+            ""
+           ]
+          }
+         ]
+        },
+        {
+         "ne": [
+          "$state",
+          "open"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "answer_not_his",
+     "message": "Only what he chose or wrote is answered; a default that he left alone is assumed.",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$state",
+          "answered"
+         ]
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "present": "$pressed"
+            },
+            {
+             "eq": [
+              "$pressed",
+              "yes"
+             ]
+            }
+           ]
+          },
+          {
+           "all": [
+            {
+             "present": "$reason"
+            },
+            {
+             "ne": [
+              "$reason",
+              ""
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "again_unknown",
+     "message": "Name the earlier item of a round of the same intent, and answer this one.",
+     "all": [
+      {
+       "present": "$again_of"
+      },
+      {
+       "exists": "$again_of"
+      },
+      {
+       "ne": [
+        "$again_of",
+        "$question"
+       ]
+      },
+      {
+       "present": "$again_of.round"
+      },
+      {
+       "present": "$again_of.intent"
+      },
+      {
+       "eq": [
+        "$again_of.intent",
+        "$intent"
+       ]
+      },
+      {
+       "ne": [
+        "$again_of.state",
+        "withdrawn"
+       ]
+      },
+      {
+       "eq": [
+        "$state",
+        "answered"
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "create_or_modify_object": "question",
+     "set": {
+      "intent": "$intent",
+      "from": "$from",
+      "to": "user",
+      "class": "decision",
+      "state": "$state",
+      "asked_at": "$asked_at",
+      "text": "$text",
+      "options": "$options",
+      "asked": "$asked",
+      "again_of": "$again_of",
+      "round": "$round",
+      "item_kind": "$item_kind",
+      "seen": "$seen",
+      "choice": "$choice",
+      "pressed": "$pressed",
+      "said_by": "$said_by",
+      "reason": "$reason",
+      "differs": "$differs",
+      "adds": "$adds",
+      "answer": "$answer",
+      "answered_by_request": "$answered_by_request"
+     }
+    },
+    {
+     "modify_object": "question",
+     "target": "$again_of",
+     "set": {
+      "state": "replaced"
+     }
+    }
+   ]
   }
  },
  "functions": {
@@ -16377,6 +17335,8 @@
     "set_intent_principles",
     "set_request_aside",
     "set_suppression",
+    "settle_question",
+    "settle_question_again",
     "start_install",
     "start_merge",
     "start_run",

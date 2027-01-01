@@ -1,0 +1,106 @@
+/**
+ * The one definition of an item of an interview round: what the round file holds, what the page shows, what the store keeps.
+ * This head is all that you need to add, change or take out a field.
+ *
+ * ADD A FIELD
+ *   1. Write one row into FIELDS below; its place is its place on the page. `since` is the next free version of the work
+ *      schema (one more than `version` in ontology/work.schema.json), unless that version is not merged yet.
+ *   2. Run `bun ontology/contract/build.ts`. It writes, and you commit with the row:
+ *        ontology/work.schema.json                     the property, the parameter of both settle actions, its `set`, the version
+ *        content/skills/interview/assets/fields.json   the table that scripts/interview and the page read
+ *        ontology/README.md                            the section of the new version, when no hand wrote one
+ *        ontology/contract/built.json                  the digests by which ci/test_interview_definition.py sees a lone change
+ *   3. `./check quick`, then `ontology/try ontology/work.schema.json`; its table goes into the pull request.
+ *   Nothing else names a field: `interview form`, `check`, `settle` and `thread` and the plain page go through the table.
+ *   Take it out the same way: remove the row, build. Once a version is merged, its property stays (a removal is breaking).
+ *
+ * A ROW
+ *   on          the kinds of item that have it: question, proposal, criterion, whole (his words on the whole round).
+ *   name        its name in r<N>.json, when the round file holds it; else null.
+ *   property    its property of the object type `question`. "seen" is shared: every labelled row that has no property of its
+ *               own stands there as "label: value", so what he saw is kept whole. null: kept nowhere (a heading, a mark).
+ *   type, max   as ontology/work.schema.json writes them; max counts bytes, Korean three to a letter. The engine bounds no
+ *               list, so scripts/interview does. Both are left out with "seen" and null, but for a max of the text itself.
+ *   restricted  true for everything that can hold text of a round or a person. Else a reason why it cannot: build.ts refuses
+ *               a text that says neither.
+ *   label       the Korean words above it on the page, or null: then the page does not show it. A label is read by him: plain
+ *               words, as the skill report says. A labelled field is part of the wording an old answer is held against.
+ *   fill        who fills it: round (the round file), answer (the copied text), reading (the readings file), program.
+ *   need        true: `interview check` refuses a round without it. "design": only in a round of the stage design or plan.
+ *   example     what `interview form` prints for it.
+ *
+ * WHAT A FIELD CANNOT DO HERE
+ *   A field with fill "round" needs no other line. One with another fill also needs its line in `rows_of` of
+ *   content/skills/interview/scripts/interview, which is where the answer is read; build.ts cannot invent that.
+ *   A state, a criterion of an action or a new action is a change of build.ts itself, and needs a reviewed design.
+ */
+export type Kind = "question" | "proposal" | "criterion" | "whole";
+export type Row = {
+  on: Kind[]; name: string | null; property: string | null; type?: unknown; max?: number; restricted?: true | string;
+  label: string | null; fill: "round" | "answer" | "reading" | "program"; need?: true | "design"; example?: unknown;
+  description: string; since: number;
+};
+
+const ITEMS: Kind[] = ["question", "proposal", "criterion"];
+const ALL: Kind[] = [...ITEMS, "whole"];
+const text = { value_type: "nonempty_text" };
+const list = { array: "string" };
+
+export const FIELDS: Row[] = [
+  // What stands on the page. The title of an item is its `text`, which work@65 had already.
+  { on: ["question"], name: "ask", property: "text", type: text, max: 1200, restricted: true, label: null, fill: "round", need: true,
+    example: "a question?", description: "The question in words.", since: 42 },
+  { on: ["proposal"], name: "name", property: "text", type: text, max: 1200, restricted: true, label: null, fill: "round", need: true,
+    example: "a function he did not ask for", description: "The question in words.", since: 42 },
+  { on: ["criterion"], name: "text", property: "text", type: text, max: 600, restricted: true, label: null, fill: "round", need: true,
+    example: "one claim that can be checked", description: "The question in words.", since: 42 },
+  { on: ["question", "criterion"], name: "group", property: null, label: null, fill: "round", example: "a heading",
+    description: "The heading it stands under.", since: 66 },
+  { on: ["proposal"], name: "text", property: "seen", label: "얻는 것", fill: "round", need: true, example: "what he gets from it",
+    description: "What the proposal gives him.", since: 66 },
+  { on: ["question"], name: "why", property: "seen", label: "왜 묻나", fill: "round", need: true, example: "what hangs on the answer",
+    description: "What hangs on the answer.", since: 66 },
+  { on: ["question"], name: "show", property: "seen", label: "무엇이 달라지나", fill: "round", need: "design",
+    example: "in design and plan: what he does or sees differently", description: "What he does or sees differently.", since: 66 },
+  { on: ["criterion"], name: "pass", property: "seen", label: "맞는 경우", fill: "round", need: true, example: "a case that passes",
+    description: "A case that passes.", since: 66 },
+  { on: ["criterion"], name: "fail", property: "seen", label: "틀린 경우", fill: "round", need: true, example: "a case that fails",
+    description: "A case that fails.", since: 66 },
+  { on: ["question"], name: "options", property: "options", type: list, max: 6000, restricted: true, label: "고를 수 있는 것", fill: "round",
+    example: ["one", "other"], description: "The options as he saw them, in their order.", since: 66 },
+  { on: ["question"], name: "default", property: "seen", label: "추천", fill: "round", example: 0,
+    description: "What holds when he leaves it alone.", since: 66 },
+  // Marks of the round file that the page does not show.
+  { on: ["question"], name: "many", property: null, label: null, fill: "round", description: "Several options may hold.", since: 66 },
+  { on: ["question"], name: "first", property: null, label: null, fill: "round",
+    description: "He answers before he sees the default; unanswered it stays open.", since: 66 },
+  { on: ITEMS, name: "asked", property: "asked", type: "string", max: 64, restricted: true, label: null, fill: "round",
+    description: "Who decides this item: a key of `people` of the round, or user where the round names nobody. An item for two people is two rows.", since: 66 },
+  { on: ITEMS, name: "again_of", property: "again_of", type: { ref: "question" }, restricted: "a reference", label: null, fill: "round",
+    description: "The question of an earlier round that this one asks again; once this one is answered, that one is replaced.", since: 66 },
+  { on: ["criterion"], name: "use_action", property: null, label: null, fill: "round",
+    description: "The act that is its use, <store>:<action type>; goes to criterion.use_action.", since: 66 },
+  // What came back.
+  { on: ALL, name: null, property: "round", type: "integer", restricted: "a number", label: null, fill: "program",
+    description: "The number of the round of the interview it was an item of.", since: 66 },
+  { on: ALL, name: null, property: "item_kind", type: { value_type: "question_item_kind" }, restricted: "a word of ours", label: null, fill: "program",
+    description: "question, proposal (in unless he takes it out), criterion (agreed unless it feels wrong to him) or whole (his words on the whole round).", since: 66 },
+  { on: ALL, name: null, property: "seen", type: list, max: 12000, restricted: true, label: null, fill: "program",
+    description: "What stood beside it on the page, one entry '<label>: <value>' for each labelled field without a property of its own.", since: 66 },
+  { on: ALL, name: null, property: "choice", type: list, max: 12000, restricted: true, label: null, fill: "answer",
+    description: "What holds or was ticked: the texts of the options, the value he gave, or the word of the page. Whose it is says `pressed`; empty where nothing was chosen.", since: 66 },
+  { on: ALL, name: null, property: "pressed", type: { value_type: "question_pressed" }, restricted: "a word of ours", label: null, fill: "answer",
+    description: "Whether he chose it himself: yes, no (the default of ours stood), or not_known (a page that did not record the press).", since: 66 },
+  { on: ALL, name: null, property: "said_by", type: "string", max: 64, restricted: true, label: null, fill: "answer",
+    description: "Who filled in the page: a key of `people` of the round, or 'not known'.", since: 66 },
+  { on: ALL, name: null, property: "reason", type: "string", max: 24000, restricted: true, label: null, fill: "answer",
+    description: "His own words beside it, verbatim.", since: 66 },
+  { on: ALL, name: null, property: "differs", type: "string", max: 1200, restricted: true, label: null, fill: "reading",
+    description: "How his tick and his words differ, or how two people answered unlike. Not empty: nothing is decided, and it is asked again.", since: 66 },
+  { on: ALL, name: null, property: "adds", type: { array: { ref: "request" } }, restricted: "references", label: null, fill: "reading",
+    description: "The requests that his words opened: an order of its own beside the answer.", since: 66 },
+  { on: ALL, name: null, property: "answer", type: "string", max: 1200, restricted: true, label: null, fill: "program",
+    description: "The answer given, or the reason the question was withdrawn. For an item of a round its choice as one text, cut to the bound; `choice` holds it whole.", since: 42 },
+  { on: ALL, name: null, property: "answered_by_request", type: { ref: "request" }, restricted: "a reference", label: null, fill: "program", need: true,
+    description: "The user's current verified request that answered (a question to the user). When he answered an item of a round is its said_at.", since: 42 },
+];

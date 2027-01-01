@@ -360,11 +360,49 @@ else:
 # 20. work@44: nine properties carry restricted (engine specs/ont/schema-language.md R36). A search or get with
 # export: true answers none of the nine (engine specs/ont/read-sql.md R44) while one without it answers them as before;
 # a where on one of them under export and a log with export are refused.
-RESTRICTED = {"request": ["reading", "words"], "hold": ["effect", "lift_reason"], "question": ["answer", "text"],
+# Those of question stand in its definition, whose table ontology/contract/build.ts writes.
+TABLE = json.loads((REPO / "content/skills/interview/assets/fields.json").read_text(encoding="utf-8"))["fields"]
+RESTRICTED = {"request": ["reading", "words"], "hold": ["effect", "lift_reason"], "question": sorted({r["property"] for r in TABLE if r.get("restricted")}),
               "unit": ["notes", "stop_detail"], "intent": ["notes"]}
 marked = {t: sorted(p for p, d in o["properties"].items() if d.get("restricted") is True)
           for t, o in schema["object_types"].items()}
 assert {t: ps for t, ps in marked.items() if ps} == RESTRICTED, marked
+
+# work@66: settle_question and settle_question_again, by which an item of an interview round is kept (the program that calls them:
+# ci/test_interview_settle.py). One row holds every restricted property of the definition, for the reads below.
+item = lambda key: oid("question", "rehearsal-v42-r1-" + key)
+settled = {"intent": intent_w, "from": "interview", "asked_at": utc(NOW), "text": "An item?", "round": 1, "item_kind": "question",
+           "answered_by_request": yes_word}
+rq_unverified = created(apply("record_request", "i-unverified", dict(req_p, kind="answer", words="So they say.", words_verified=False)), "request")
+pressed = dict(settled, state="answered", pressed="yes", choice=["one"])
+q_full = item("full")
+every = {r["property"]: ["x"] if r["list"] else "x" for r in TABLE if r.get("restricted")}
+apply("settle_question", "i-full", dict(settled, **every, question=q_full, state="open", pressed="not_known"))
+lead_refused("settle_question", "i-word", dict(pressed, question=item("a"), answered_by_request=rq_unverified), "by_not_the_users_word")
+lead_refused("settle_question", "i-intent", dict(pressed, question=item("a"), intent=oid("intent", "absent")), "intent_unknown")
+lead_refused("settle_question", "i-differs", dict(pressed, question=item("a"), differs="His words say no."), "differs_and_decided")
+lead_refused("settle_question", "i-default", dict(pressed, question=item("a"), pressed="no"), "answer_not_his")
+lead_refused("settle_question", "i-silent", dict(settled, question=item("a"), state="answered"), "answer_not_his")
+lead_refused("settle_question", "i-state", dict(pressed, question=item("a"), state="withdrawn"), "state_not_settled")
+lead_refused("settle_question", "i-asked", dict(pressed, question=q_user), "not_an_item_of_a_round")
+lead_refused("settle_question", "i-early", dict(pressed, question=item("a"), again_of=q_full), "earlier_left_open")
+lead_refused("settle_question_again", "i-none", dict(pressed, question=item("a")), "again_unknown")
+lead_refused("settle_question_again", "i-open", dict(pressed, question=item("a"), state="open", again_of=q_full), "again_unknown")
+lead_refused("settle_question_again", "i-self", dict(pressed, question=q_full, again_of=q_full), "again_unknown")
+lead_refused("settle_question_again", "i-other", dict(pressed, question=item("a"), again_of=q_user), "again_unknown")
+apply("settle_question", "i-assumed", dict(settled, question=item("left"), state="assumed", pressed="no", choice=["one"]))
+apply("settle_question", "i-words", dict(pressed, question=item("words"), pressed="no", reason="Yes, that one."))
+apply("settle_question", "i-old", dict(settled, question=item("old"), state="open"))
+assert "rehearsal-v42-r1-old" in [r["question"] for r in fn("sql_open_questions", {"to": "user"}, None)]
+apply("settle_question_again", "i-again", dict(pressed, question=item("new"), round=2, again_of=item("old")))
+assert (fields(item("old"))["state"], fields(item("new"))["state"]) == ("replaced", "answered")
+assert "rehearsal-v42-r1-old" not in [r["question"] for r in fn("sql_open_questions", {"to": "user"}, None)]
+lead_refused("settle_question", "i-closed", dict(pressed, question=item("old")), "question_closed")
+assert [g.get("role") for g in schema["grants"] for a in g["actions"] if a.startswith("settle_question")] == ["lead", "lead"]
+of_item = {"intent": intent_w, "statement": "It is so.", "check": "Look.", "use_action": "work:set_hold"}
+lead_refused("add_criterion", "i-crit-open", dict(of_item, question=q_full), "question_not_decided")
+lead_refused("add_criterion", "i-crit-gone", dict(of_item, question=item("old")), "question_not_decided")
+assert fields(created(apply("add_criterion", "i-crit", dict(of_item, question=item("left"))), "criterion"))["question"] == item("left")
 
 hold_lifted = created(apply("set_hold", "hold-r20", {"subject": host_id, "effect": "rehearsal-r20", "until": "rehearsal"}), "hold")
 lift_said = utc(tick())
@@ -410,7 +448,7 @@ def fields_of_answer(value):
             yield from fields_of_answer(v)
 
 
-for t, id_ in (("request", req_id), ("hold", hold_lifted), ("question", q_user), ("intent", intent_w)):
+for t, id_ in (("request", req_id), ("hold", hold_lifted), ("question", q_full), ("intent", intent_w)):
     plain = list(fields_of_answer(ok(["get"], body={"id": id_})["result"]))
     exported = list(fields_of_answer(ok(["get"], body={"id": id_, "export": True})["result"]))
     assert plain and exported, (t, id_)

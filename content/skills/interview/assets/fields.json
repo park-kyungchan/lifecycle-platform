@@ -1,0 +1,369 @@
+{
+ "about": "Written by ontology/contract/build.ts from ontology/contract/question.ts; change that file, never this one.",
+ "kinds": {
+  "questions": "question",
+  "proposals": "proposal",
+  "criteria": "criterion"
+ },
+ "fields": [
+  {
+   "on": [
+    "question"
+   ],
+   "name": "ask",
+   "property": "text",
+   "list": false,
+   "max": 1200,
+   "label": null,
+   "fill": "round",
+   "need": true,
+   "example": "a question?",
+   "restricted": true
+  },
+  {
+   "on": [
+    "proposal"
+   ],
+   "name": "name",
+   "property": "text",
+   "list": false,
+   "max": 1200,
+   "label": null,
+   "fill": "round",
+   "need": true,
+   "example": "a function he did not ask for",
+   "restricted": true
+  },
+  {
+   "on": [
+    "criterion"
+   ],
+   "name": "text",
+   "property": "text",
+   "list": false,
+   "max": 600,
+   "label": null,
+   "fill": "round",
+   "need": true,
+   "example": "one claim that can be checked",
+   "restricted": true
+  },
+  {
+   "on": [
+    "question",
+    "criterion"
+   ],
+   "name": "group",
+   "property": null,
+   "list": false,
+   "label": null,
+   "fill": "round",
+   "example": "a heading"
+  },
+  {
+   "on": [
+    "proposal"
+   ],
+   "name": "text",
+   "property": "seen",
+   "list": false,
+   "label": "얻는 것",
+   "fill": "round",
+   "need": true,
+   "example": "what he gets from it"
+  },
+  {
+   "on": [
+    "question"
+   ],
+   "name": "why",
+   "property": "seen",
+   "list": false,
+   "label": "왜 묻나",
+   "fill": "round",
+   "need": true,
+   "example": "what hangs on the answer"
+  },
+  {
+   "on": [
+    "question"
+   ],
+   "name": "show",
+   "property": "seen",
+   "list": false,
+   "label": "무엇이 달라지나",
+   "fill": "round",
+   "need": "design",
+   "example": "in design and plan: what he does or sees differently"
+  },
+  {
+   "on": [
+    "criterion"
+   ],
+   "name": "pass",
+   "property": "seen",
+   "list": false,
+   "label": "맞는 경우",
+   "fill": "round",
+   "need": true,
+   "example": "a case that passes"
+  },
+  {
+   "on": [
+    "criterion"
+   ],
+   "name": "fail",
+   "property": "seen",
+   "list": false,
+   "label": "틀린 경우",
+   "fill": "round",
+   "need": true,
+   "example": "a case that fails"
+  },
+  {
+   "on": [
+    "question"
+   ],
+   "name": "options",
+   "property": "options",
+   "list": true,
+   "max": 6000,
+   "label": "고를 수 있는 것",
+   "fill": "round",
+   "example": [
+    "one",
+    "other"
+   ],
+   "restricted": true
+  },
+  {
+   "on": [
+    "question"
+   ],
+   "name": "default",
+   "property": "seen",
+   "list": false,
+   "label": "추천",
+   "fill": "round",
+   "example": 0
+  },
+  {
+   "on": [
+    "question"
+   ],
+   "name": "many",
+   "property": null,
+   "list": false,
+   "label": null,
+   "fill": "round"
+  },
+  {
+   "on": [
+    "question"
+   ],
+   "name": "first",
+   "property": null,
+   "list": false,
+   "label": null,
+   "fill": "round"
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion"
+   ],
+   "name": "asked",
+   "property": "asked",
+   "list": false,
+   "max": 64,
+   "label": null,
+   "fill": "round",
+   "restricted": true
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion"
+   ],
+   "name": "again_of",
+   "property": "again_of",
+   "list": false,
+   "label": null,
+   "fill": "round",
+   "restricted": false
+  },
+  {
+   "on": [
+    "criterion"
+   ],
+   "name": "use_action",
+   "property": null,
+   "list": false,
+   "label": null,
+   "fill": "round"
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion",
+    "whole"
+   ],
+   "name": null,
+   "property": "round",
+   "list": false,
+   "label": null,
+   "fill": "program",
+   "restricted": false
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion",
+    "whole"
+   ],
+   "name": null,
+   "property": "item_kind",
+   "list": false,
+   "label": null,
+   "fill": "program",
+   "restricted": false
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion",
+    "whole"
+   ],
+   "name": null,
+   "property": "seen",
+   "list": true,
+   "max": 12000,
+   "label": null,
+   "fill": "program",
+   "restricted": true
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion",
+    "whole"
+   ],
+   "name": null,
+   "property": "choice",
+   "list": true,
+   "max": 12000,
+   "label": null,
+   "fill": "answer",
+   "restricted": true
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion",
+    "whole"
+   ],
+   "name": null,
+   "property": "pressed",
+   "list": false,
+   "label": null,
+   "fill": "answer",
+   "restricted": false
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion",
+    "whole"
+   ],
+   "name": null,
+   "property": "said_by",
+   "list": false,
+   "max": 64,
+   "label": null,
+   "fill": "answer",
+   "restricted": true
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion",
+    "whole"
+   ],
+   "name": null,
+   "property": "reason",
+   "list": false,
+   "max": 24000,
+   "label": null,
+   "fill": "answer",
+   "restricted": true
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion",
+    "whole"
+   ],
+   "name": null,
+   "property": "differs",
+   "list": false,
+   "max": 1200,
+   "label": null,
+   "fill": "reading",
+   "restricted": true
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion",
+    "whole"
+   ],
+   "name": null,
+   "property": "adds",
+   "list": true,
+   "label": null,
+   "fill": "reading",
+   "restricted": false
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion",
+    "whole"
+   ],
+   "name": null,
+   "property": "answer",
+   "list": false,
+   "max": 1200,
+   "label": null,
+   "fill": "program",
+   "restricted": true
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion",
+    "whole"
+   ],
+   "name": null,
+   "property": "answered_by_request",
+   "list": false,
+   "label": null,
+   "fill": "program",
+   "need": true,
+   "restricted": false
+  }
+ ]
+}
