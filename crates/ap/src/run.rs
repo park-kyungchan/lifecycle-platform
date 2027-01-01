@@ -6058,6 +6058,11 @@ fn next_run(
     }
     let mut here = q.clone();
     here.limits.write = vec![q.cwd.clone()];
+    // As on the PC, the author changes files and nothing of the repository itself.
+    let git = format!("{}/.git", q.cwd);
+    if Path::new(&git).symlink_metadata().is_ok() {
+        here.limits.read_only.push((git.clone(), git));
+    }
     if q.runtime.prompt_argument() {
         here.argument = format!("{ON_THE_SERVER}\n\n{}", q.argument);
         if here.argument.len() > ARGUMENT_MAX {
@@ -6361,6 +6366,70 @@ impl Drop for LineageTempDir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+/// A private directory with an empty `objects` in it, gone when it is dropped.
+fn lineage_temp_dir() -> Option<LineageTempDir> {
+    use std::os::unix::fs::DirBuilderExt;
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let p = std::env::temp_dir().join(format!(
+        "ap-run-lineage-{}-{nanos}-{}",
+        std::process::id(),
+        LINEAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::DirBuilder::new().mode(0o700).create(&p).ok()?;
+    let guard = LineageTempDir(p);
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(guard.0.join("objects"))
+        .ok()?;
+    Some(guard)
+}
+/// The screen of R84 over what a second run here changed in `cwd` since `start` (R97 (e)): its change since
+/// the order's commit as the patch that the PC's side would have made of it (`check/patch.sh`), with an
+/// index and an object directory of its own, and then what such a patch does not show.
+fn screen_here(s: &mut impl System, q: &Request, start: SystemTime) -> Result<(), pc::PatchErr> {
+    let refused = || pc::PatchErr::of("pc_patch_refused");
+    let clean = base_env(s, &[]);
+    let top = git_toplevel(s, &clean, &q.cwd).ok().flatten();
+    let top = top.ok_or_else(refused)?;
+    let objects = git(s, &clean, &top, &["rev-parse", "--git-path", "objects"]);
+    let objects = (objects.ok().filter(|r| r.success))
+        .and_then(|r| objects_dir_from_reply(&top, &r))
+        .ok_or_else(refused)?;
+    let dir = lineage_temp_dir().ok_or_else(refused)?;
+    let mut env = with_alternate_objects(&clean, objects.to_str());
+    for (name, file) in [
+        ("GIT_OBJECT_DIRECTORY", "objects"),
+        ("GIT_INDEX_FILE", "index"),
+    ] {
+        let path = dir.0.join(file).to_string_lossy().into_owned();
+        env.push((name.to_owned(), path));
+    }
+    let head = q.initial_head.as_deref().unwrap_or("HEAD");
+    for words in [&["read-tree", head][..], &["add", "-A"]] {
+        let done = git_rw(s, &env, &top, words);
+        done.ok().filter(|r| r.success).ok_or_else(refused)?;
+    }
+    let words = [
+        "diff",
+        "--cached",
+        "--binary",
+        "--full-index",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        head,
+        "--",
+    ];
+    let made = git_limit(s, &env, &top, &words, pc::PATCH_MAX + 1);
+    let made = made.ok().filter(|r| r.success).ok_or_else(refused)?;
+    pc::screened(s, &q.cwd, &made.stdout, &q.instruction_files)?;
+    pc::unseen(s, &top, head, &q.instruction_files, start)
+}
 /// Computes the tree of the worktree after the run via a temporary `GIT_INDEX_FILE` and a
 /// temporary `GIT_OBJECT_DIRECTORY` with the real object store (and any alternate from
 /// `limits.over`) as alternates; never touches the repository's real index or object store
@@ -6398,24 +6467,7 @@ fn lineage_tree(
     } else {
         match_over_objects(over, &real_obj_path)
     };
-    let dir = {
-        use std::os::unix::fs::DirBuilderExt;
-        let nanos = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let p = std::env::temp_dir().join(format!(
-            "ap-run-lineage-{}-{nanos}-{}",
-            std::process::id(),
-            LINEAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::DirBuilder::new().mode(0o700).create(&p).ok()?;
-        let guard = LineageTempDir(p);
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(guard.0.join("objects"))
-            .ok()?;
-        guard
-    };
+    let dir = lineage_temp_dir()?;
     let idx = dir.0.join("index");
     let idx_str = idx.to_str()?;
     let tmp_objects = dir.0.join("objects");
@@ -7287,6 +7339,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         }
         // The request as it runs here: a second run may write `cwd` and is told where it is (R97).
         let second_here = moved_here.get().is_some();
+        let here_since = second_here.then(SystemTime::now);
         let qh: &Request = moved_here.get().map_or(&q, |r| r);
         if author_pc_only && placed.is_none() {
             if reason == Some("pc_unreachable") {
@@ -7531,6 +7584,26 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             if dirty {
                 clean &= persist(&q.out, &last);
             }
+        }
+        // No patch brings the change of a second run here, so R84's screen reads it in `cwd` (R97 (e)).
+        if let Some(start) = here_since
+            && let Err(e) = screen_here(s, &q, start)
+        {
+            last["patch_reason"] = json!(e.reason);
+            last["patch_detail"] = json!(e.detail);
+            if last["state"] == "ok" && last["unmet"].is_null() {
+                last["state"] = json!("failed");
+                last["unmet"] = json!(e.reason);
+                last["cause"] = find_cause(e.reason, "patch").map_or(Value::Null, |c| c.value());
+            }
+            eprintln!(
+                "ap run: {}: the run on this server changed what an order for the PC may not: {}{}; its change stands in {}",
+                record_path(&q.out),
+                e.reason,
+                e.detail.map_or(String::new(), |d| format!(" ({d})")),
+                q.cwd,
+            );
+            clean &= persist(&q.out, &last);
         }
         // The proxy is closed after the last launch, before the scratch directory goes (R20); the
         // door too (R13).

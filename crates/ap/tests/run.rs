@@ -25446,6 +25446,56 @@ fn pc_r97_a_second_run_here_may_not_change_a_front_end_file() {
 }
 
 // spec: specs/ap/run.md#R97
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r97_a_second_run_here_passes_the_screen_of_a_patch_from_the_pc() {
+    let named = json!(["CLAUDE.md"]);
+    for (script, instruction_files, bad) in [
+        ("echo x > here.txt", Value::Null, None),
+        ("echo x > CLAUDE.md", named.clone(), None),
+        ("echo x > CLAUDE.md", Value::Null, Some("CLAUDE.md")),
+        ("echo x > AGENTS.md", named, Some("AGENTS.md")),
+        ("echo '*' > .gitignore", Value::Null, Some(".gitignore")),
+        (
+            "mkdir .githooks; echo x > .githooks/pre-commit",
+            Value::Null,
+            Some(".githooks/pre-commit"),
+        ),
+        ("ln -s /etc/hosts link", Value::Null, Some("link")),
+        // What the same run makes Git ignore is seen all the same; the cache of a tool is no harm.
+        (
+            "mkdir d; echo '*' > d/.gitignore; echo x > d/CLAUDE.md",
+            Value::Null,
+            Some("d/CLAUDE.md"),
+        ),
+        (
+            "mkdir cache; echo '*' > cache/.gitignore; echo x > cache/a",
+            Value::Null,
+            None,
+        ),
+    ] {
+        let mut f = Fake::losing(&format!("{script}; echo done"));
+        let mut r = f.lost_author();
+        if !instruction_files.is_null() {
+            r["instruction_files"] = instruction_files;
+        }
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(v["host"], "local", "{script}: {v}");
+        let got = (status, &v["unmet"], &v["patch_reason"], &v["patch_detail"]);
+        let unsafe_ = json!("pc_patch_unsafe");
+        let want = match bad {
+            None => (0, &Value::Null, &Value::Null, &Value::Null),
+            Some(path) => (3, &unsafe_, &unsafe_, &json!(path)),
+        };
+        assert_eq!(got, want, "{script}: {v}");
+        // Nothing of the repository itself can be written, as on the PC.
+        let git = f.p("cwd/.git");
+        let words = ["--ro-bind".to_owned(), git.clone(), git];
+        assert!(f.here_words().windows(3).any(|w| w == words), "{script}");
+    }
+}
+
+// spec: specs/ap/run.md#R97
 // spec: specs/ap/run.md#R88
 #[test]
 fn pc_r97_a_late_patch_of_the_first_launch_is_kept_named_and_never_applied() {

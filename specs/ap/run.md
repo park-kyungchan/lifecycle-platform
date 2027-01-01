@@ -355,7 +355,7 @@ Purpose: one stage of work (an implementer, a reviewer or a fixer) runs as ONE h
   Standard error says it once and asking goes on.
   (e) What follows.
   A launch that is gone ends `failed` with the cause `order_gone`; what an author's tree held is fetched and kept as R84 (6) and R88 say, and a look is followed by R62's launch here.
-  A silent PC: a look ends `failed` with the cause `machine_silent` and is followed by R62's launch here; an author's launch says it in one line on standard error and waits to the end of its time, for the PC may come back with its result.
+  A silent PC: a look ends `failed` with the cause `machine_silent` and is followed by R62's launch here; an author's launch says it in one line on standard error and waits, for the PC may come back with its result, until R97 gives it a second run or its time ends.
   A look whose link is over and whose last question brought no valid answer, without silence, stops asking at half of its time and ends `failed` with the cause `connection_lost`, so that R62 still has time.
   A result that the stream of a lost launch already held is not its end.
   While the PC is silent the closing fetches (R60, R84) are not made: `egress_lines` is null, `patch_reason` is `pc_patch_waiting`, and the debt of R88 (d) stays.
@@ -377,10 +377,13 @@ Purpose: one stage of work (an implementer, a reviewer or a fixer) runs as ONE h
   With the lock in hand it asks once more, and only a question that is again in vain starts the second run: `lives` and a reading that is neither give the lock back, `done` gives the result of the first launch, `gone` goes to (b).
   (d) Before the second run `cwd` must be as at admission (R84 (1), the same `HEAD`, nothing to commit); else somebody has taken the order, no second run starts, and standard error says so.
   The stream and the error text of the first launch are kept as R83 says.
-  (e) The run here is that of `host` `vps` with `limits.write` naming `cwd`, on the request's own accounts, and differs in three things: its scope has `MemoryMax=1536M`;
+  (e) The run here is that of `host` `vps` with `limits.write` naming `cwd`, on the request's own accounts, and differs in four things: its scope has `MemoryMax=1536M`; `.git` of `cwd` is bound read only, as on the PC;
   its `bwrap` words hold `--die-with-parent`, so that an `ap run` that is killed leaves nothing that can write `cwd`;
   and its input begins with the paragraph `You are on the server now, not on the PC: the PC was lost while it worked on this task, and nothing of that run is here. Start from the tree as it is. Builds and tests only through ap check; never run cargo or a test suite here directly.` A prompt that this paragraph makes too long for an `agy` argument has no second run.
   R92's comparison is opened before it and closes at the end of the call, so a front-end file changed by a model that may not is `front_end_not_yours`.
+  Then its whole change since the order's commit, made into a patch as the PC's side makes one, passes the screen of R84 (4) with the request's `instruction_files`: what that refuses ends the call `failed` with the screen's reason (`pc_patch_unsafe`, or `pc_patch_refused` when Git cannot say) as `unmet` and `patch_reason` and the path in `patch_detail`.
+  The change stands in `cwd`, and standard error says so.
+  A file that Git ignores is in no patch, but here it stays in `cwd`: one whose path the screen guards and that was written since the second run started is refused likewise, a `.gitignore` only where the order's commit has files in its directory (a tool's cache brings its own).
   (f) The time.
   The call keeps its one deadline; the clock only stands still from the last sign of life of the first launch (its last byte, `lives` or `done`) to the start of the second run, for at most 900 seconds.
   An order that waits for the lock waits within the same time.
@@ -392,7 +395,7 @@ Purpose: one stage of work (an implementer, a reviewer or a fixer) runs as ONE h
   The entry of the first launch gains `moved`: `{"to": "pc" or "local", "why": "order_gone" or "machine_silent", "added_seconds"}`, or with `to` null and `why` the reason that no second run started (`deadline`, `worktree_changed`, `pc_patch_waiting`, `prompt_too_long`, `front_end_unread` or a reason of R58);
   `patch` (as the record had it, or what (g) brought);
   and `run_object`, for it has its own `run` object (`specs/ap/run-object.md` R7).
-  The record's other members are the second run's, and `continued` is false for it: here `host` `local`, `host_reason` `pc_lost`, `patch` and `patch_reason` null.
+  The record's other members are the second run's, and `continued` is false for it: here `host` `local`, `host_reason` `pc_lost`, `patch` null, and `patch_reason` null but for the screen of (e).
   Between the two runs the record says `running`. Standard error says in one line that the order moved, where to, when and why.
 - R87: Retired with the work engine.
 - R88: The work of an author's launch on the PC that was cut is not lost.

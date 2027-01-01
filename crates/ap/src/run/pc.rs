@@ -2394,6 +2394,50 @@ pub(super) fn screened<'a>(
     }
     Ok(patch)
 }
+/// What no patch of a second run here shows, for Git ignores it (R97 (e)): `pc_patch_unsafe` with the first
+/// path that the screen guards and that was written since `start`. A `.gitignore` counts where the order's
+/// commit `head` has files beside it; that of a cache in its own directory hides nothing else.
+pub(super) fn unseen(
+    s: &mut impl System,
+    top: &str,
+    head: &str,
+    instruction_files: &[String],
+    start: std::time::SystemTime,
+) -> Result<(), PatchErr> {
+    use std::os::unix::fs::MetadataExt;
+    let refused = || PatchErr::of("pc_patch_refused");
+    let clean = super::base_env(s, &[]);
+    let names = GUARDED.iter().skip(1).chain(&INSTRUCTION_FILES);
+    let specs: Vec<String> = names
+        .flat_map(|n| [format!(":(glob)**/{n}"), format!(":(glob)**/{n}/**")])
+        .collect();
+    let mut words = vec!["ls-files", "-o", "-i", "--exclude-standard", "-z", "--"];
+    words.extend(specs.iter().map(String::as_str));
+    let listed = super::git(s, &clean, top, &words).map_err(|_| refused())?;
+    if !listed.success {
+        return Err(refused());
+    }
+    // The file system's clock may lag a little behind the one `start` was read from.
+    let start = start.duration_since(std::time::UNIX_EPOCH);
+    let start = start.map_or(0, |d| d.as_secs().saturating_sub(1)) as i64;
+    for path in listed.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let path = String::from_utf8_lossy(path).into_owned();
+        // One that cannot be read counts as written.
+        let meta = Path::new(top).join(&path).symlink_metadata();
+        if meta.is_ok_and(|m| m.ctime() < start) || instruction_files.contains(&path) {
+            continue;
+        }
+        if let Some(beside) = path.strip_suffix("/.gitignore") {
+            let tree = super::git(s, &clean, top, &["ls-tree", "-z", head, "--", beside]);
+            let tree = tree.ok().filter(|r| r.success).ok_or_else(refused)?;
+            if tree.stdout.is_empty() {
+                continue;
+            }
+        }
+        return Err(PatchErr::path("pc_patch_unsafe", &path));
+    }
+    Ok(())
+}
 /// The screen of an author's patch before anything of it is applied (R84): `pc_patch_unsafe` when
 /// it creates or changes a symlink or a submodule, holds a section whose old and new names differ
 /// or one without its `diff --git` line, touches a path with a component of `GUARDED`, touches a
