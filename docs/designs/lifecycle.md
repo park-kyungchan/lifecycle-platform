@@ -33,6 +33,7 @@ Each fact has one decider and one place. A copy elsewhere is made from that plac
 | What is live | the installer that did it | `install.outcome`, `installed_artifact.sha256` | the Lead | one row for each thing that a repository installs, such as a program, its skills, its schema (3) |
 | Which wish a change serves | the Lead, when the change is looked at | `merge.intent` | whoever asks what became of a wish | the request and the criterion (3) |
 | Whether it is used, and whether it worked | the one who uses it, by using it | `criterion.evidence` | the Lead | use is written down by hand today; first and last use come from the action log of the program, and name the change (3) |
+| Whether a decision did what was expected of it | the Lead of the program, who judges what is due at the start of each working day | `decision.outcome` | the next decision of that kind | the brief shows what is due; until it does, `ont fn sql_decisions_due` with the kind `judge_decision` lists it (2) |
 | What harm came of it | who meets it | `finding.evidence` | the next decision of that kind | the cause: a change, a data file, an outside service, a wish misread, or not known (3) |
 
 ## 3. What is dear to turn back
@@ -56,6 +57,7 @@ Host's column is the schema of version 66. The others are designs of 2027-01-01,
 | check_on | `decision.due_at`; a criterion has no day | `check_on`; else the next lesson or test | computed: the last minute at which it shows | not kept: follows from what he has met | not kept |
 | outcome | `decision.outcome`, `outcome_note`, `outcome_at`; of a criterion `state`, `evidence`, `checked_at` | computed; stored only when the teacher corrects it | computed: as expected, otherwise, not known | `place`, `why`, `ok` | the result of the effect |
 
+- Expected and outcome are on trial. On 2027-01-29 the count decides: of the decisions of the work store whose `due_at` lies from 2027-01-01 to that day, when fewer than half have an `outcome`, the half of these words with expected and outcome goes out again. What is asked for, shown and written ends then; a property that the store has stays, unused, because its removal would break the schema. Decisions due earlier do not count: they were judged before this page, and would carry the count alone.
 - The academy has no `differs`, `assumed` and `again_of`, and that is meant: when words and offer do not fit, it asks again at once, and no default of ours stands when the teacher is silent.
 - Studio's reason is a button, and that is meant: it is pressed during work. How often it is "not said" is read each week; above half after four weeks the buttons are wrong.
 
