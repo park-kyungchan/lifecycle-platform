@@ -4031,6 +4031,9 @@ impl System for GateHarness {
     fn work_root(&self) -> PathBuf {
         self.work.clone()
     }
+    fn home(&self) -> Option<PathBuf> {
+        Some(self.root.clone())
+    }
 
     fn policy_file(&self) -> Option<PathBuf> {
         Some(self.policy.clone())
@@ -4629,43 +4632,57 @@ fn r18_weakened_gate_owner_word_checks_target_and_head() {
     }
 
     let (lp, cl) = ("owner/lifecycle-platform", h.clone.to_str().unwrap());
-    let g = "gate 변경 포함";
-    let pol = json!({"repositories": {"owner/repo": {"clone": cl}, lp: {"clone": cl}}});
+    let (or, g, at) = ("owner/repo", "gate 변경 포함", "2026-11-13T09:20:00Z");
+    let rf = format!("{}/.claude/projects/p/s.jsonl", h.root.display());
+    let pol = json!({"repositories": {or: {"clone": cl}, lp: {"clone": cl}}});
     std::fs::write(&h.policy, serde_json::to_vec(&pol).unwrap()).unwrap();
     let (h1, h2, up) = (&head[..8], &other_head[..8], head.to_ascii_uppercase());
     assert_ne!(up, head);
     let k = hash(format!("review\n{weak_sha}").as_bytes());
     let rid = format!("rv-close-{}", &k[..40]);
     let b = json!({"review":id("review"),"verdict":"accept","report":kept(&weak_sha),"report_sha256":weak_sha});
-    let act = || apply("close_unit_review", rid.clone(), b.clone());
     let req = json!({"review": id("review"), "report": rep, "owner_word": "w-g"});
-    let mut run = |r: &str, p: u64, d: &str, tgt: &str, rq: Option<Value>, want: Option<&str>| {
-        let v =
-            json!({"status":"running","kind":"packet","repository":r,"head":d,"pull_request":p});
+    let mut run = |rv: (&str, u64, &str), tgt: &str, q: Option<(&str, bool, Value)>, want: &str| {
+        h.files.remove(&rf);
+        let v = json!({"status":"running","kind":"packet","repository":rv.0,"head":rv.2,"pull_request":rv.1});
         let w = gate_word(tgt.into(), "granted", "bypass_merge");
         h.steps.extend([get("review", v), word_get("w-g", w, NOW)]);
-        h.steps.extend(rq.map(|q| get_of("request", "rq-1", q)));
-        h.steps.extend(want.is_none().then(act));
+        if let Some((w, t, c)) = q {
+            if !c.is_null() {
+                let l = json!({"type":"user","timestamp":"2026-11-13T09:20:00.1Z","origin":{"kind":"human"},"message":{"content":c}});
+                h.files.insert(rf.clone(), serde_json::to_vec(&l).unwrap());
+            }
+            let q = json!({"words_verified":true,"words":w,"truncated":t,"record":rf,"said_at":at});
+            h.steps.push_back(get_of("request", "rq-1", q));
+        }
+        let act = || apply("close_unit_review", rid.clone(), b.clone());
+        h.steps.extend(want.is_empty().then(act));
         match (want, execute(&mut h, "close", &req)) {
-            (None, Ok((_, 0))) => {}
-            (Some(c), Err(e)) => assert_eq!((e.code, e.field.as_str()), (c, "owner_word"), "{tgt}"),
+            ("", Ok((_, 0))) => {}
+            (c, Err(e)) => assert_eq!((e.code, e.field.as_str()), (c, "owner_word"), "{tgt}"),
             (w, r) => panic!("{tgt}: want {w:?}, got {r:?}"),
         }
         h.finish();
     };
     let lp2 = format!("{lp}#12@{head},13@{other_head}:weakened_gate");
-    let both = format!("{lp}#12@{head};owner/repo#13@{other_head}:weakened_gate");
+    let both = format!("{lp}#12@{head};{or}#13@{other_head}:weakened_gate");
     let (l1, l2) = (format!("12 ({h1}) 승인, {g}"), format!("13 승인 {h2}, {g}"));
-    let ok = format!("{l1}\n{l2}");
-    let s1 = format!("owner/repo#12@{head}:weakened_gate");
-    let rq = |w: &str, t: bool| Some(json!({"words_verified": true, "words": w, "truncated": t}));
-    run("owner/repo", 12, &head, &s1, rq("nothing here", true), None);
-    let w2 = rq(&format!("\n \"{l1}.\" \n\n- `{l2}`\n"), false);
-    run(lp, 12, &head, &lp2, w2.clone(), None);
-    run(lp, 13, &other_head, &lp2, w2, None);
-    let wb = rq(&format!("{l1}\n- repo 13 승인 {h2}, {g}"), false);
-    run("owner/repo", 13, &other_head, &both, wb, None);
-    let bad = Some("word_does_not_name_it");
+    let (ok, w2) = (format!("{l1}\n{l2}"), format!("\n {l1}. \n\n- {l2}\n"));
+    let (wb, s1) = (
+        format!("{l1}\n- repo 13 승인 {h2}, {g}"),
+        format!("{or}#12@{head}:weakened_gate"),
+    );
+    let blk = json!([{"type": "text", "text": ok}]);
+    for (rv, tgt, w, t, c) in [
+        ((or, 12, &head[..]), &s1, "nothing here", true, Value::Null),
+        ((lp, 12, &head), &lp2, &w2, false, json!(w2)),
+        ((lp, 13, &other_head), &lp2, &ok, false, json!(ok)),
+        ((lp, 13, &other_head), &lp2, &ok, false, blk),
+        ((or, 13, &other_head), &both, &wb, false, json!(wb)),
+    ] {
+        run(rv, tgt, Some((w, t, c)), "");
+    }
+    let bad = "word_does_not_name_it";
     for w in [
         format!("12 {h1}, 13 {h2} 둘 다 안돼"),
         l1.clone(),
@@ -4676,10 +4693,21 @@ fn r18_weakened_gate_owner_word_checks_target_and_head() {
         format!("12 ({}) 승인, {g}\n{l2}", &head[..7]),
         format!("12 ({up}) 승인, {g}\n{l2}"),
     ] {
-        run(lp, 12, &head, &lp2, rq(&w, false), bad);
+        run((lp, 12, &head), &lp2, Some((&w, false, json!(w))), bad);
     }
-    run(lp, 12, &head, &both, rq(&ok, false), bad);
-    run(lp, 12, &head, &lp2, rq(&ok, true), bad);
+    let c = "<command-message>interview</command-message>\n<command-name>/interview</command-name>";
+    let cmd = format!("{c}\n<command-args>{ok}</command-args>");
+    let img = json!([{"type":"image","source":{"type":"base64","data":"AA=="}},{"type":"text","text":ok}]);
+    for (tgt, t, c) in [
+        (&both, false, json!(ok)),
+        (&lp2, true, json!(ok)),
+        (&lp2, false, json!(cmd)),
+        (&lp2, false, img),
+        (&lp2, false, Value::Null),
+        (&lp2, false, json!("other words")),
+    ] {
+        run((lp, 12, &head), tgt, Some((&ok, t, c)), bad);
+    }
     for tgt in [
         format!("{lp}#13@{head},14@{other_head}:weakened_gate"),
         format!("{lp}#12@{other_head},13@{head}:weakened_gate"),
@@ -4687,7 +4715,7 @@ fn r18_weakened_gate_owner_word_checks_target_and_head() {
         format!("{lp}#12@{head},12@{other_head}:weakened_gate"),
         format!("{lp}#12@{head},:weakened_gate"),
     ] {
-        run(lp, 12, &head, &tgt, None, Some("word_other_target"));
+        run((lp, 12, &head), &tgt, None, "word_other_target");
     }
 }
 

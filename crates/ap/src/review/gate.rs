@@ -848,7 +848,6 @@ pub(crate) fn parse_answers(files: &[String], report: &[u8]) -> GateAnswers {
 fn pr_num(n: &str) -> Option<u64> {
     (!n.starts_with('0') && n.bytes().all(|c| c.is_ascii_digit())).then(|| n.parse().ok())?
 }
-
 fn parse_weakened_target(target: &str) -> Option<Vec<(&str, u64, &str)>> {
     let body = (target.len() <= 300).then(|| target.strip_suffix(":weakened_gate"))??;
     let ch = |c: u8| c.is_ascii_alphanumeric() || b"-_.".contains(&c);
@@ -867,7 +866,6 @@ fn parse_weakened_target(target: &str) -> Option<Vec<(&str, u64, &str)>> {
     }
     Some(out)
 }
-
 /// Whether `target` is a weakened-gate list holding `(repository, pull_request, head)` (`specs/ap/review.md` R18).
 pub(crate) fn weakened_target(
     target: &str,
@@ -880,32 +878,24 @@ pub(crate) fn weakened_target(
         && parse_weakened_target(target)
             .is_some_and(|es| es.contains(&(repository, pull_request, head)))
 }
-
-fn words_match(w: &Value, req: &Value) -> Option<()> {
+fn words_match(s: &impl System, w: &Value, req: &Value) -> Option<()> {
     let es = parse_weakened_target(w["target"].as_str()?)?;
     if es.len() <= 1 {
         return Some(());
     }
     let words = req["words"].as_str().filter(|_| req["truncated"] != true)?;
-    let q = [('"', '"'), ('\'', '\''), ('`', '`'), ('“', '”'), ('‘', '’')];
     let mut ls = vec![];
     for raw in words.lines().filter(|l| !l.trim().is_empty()) {
-        let s = raw.trim();
-        let s = s.strip_prefix("- ").unwrap_or(s).trim();
-        let (s, dot) = s.strip_suffix('.').map_or((s, false), |r| (r.trim(), true));
-        let unq = |&(l, r)| s.strip_prefix(l)?.strip_suffix(r);
-        let s = q.iter().find_map(unq).unwrap_or(s).trim();
-        let b = s.strip_suffix('.').unwrap_or(s);
-        let s = if dot { s } else { b };
-        let rest = s.trim().strip_suffix(", gate 변경 포함")?;
+        let t = raw.trim().strip_prefix("- ").unwrap_or(raw.trim()).trim();
+        let t = t.strip_suffix('.').unwrap_or(t).trim();
+        let rest = t.strip_suffix(", gate 변경 포함")?;
         let (p, h) = rest
             .strip_suffix(") 승인")
             .and_then(|r| r.rsplit_once(" ("))
             .or_else(|| rest.rsplit_once(" 승인 "))?;
-        let ok_h = (8..=40).contains(&h.len())
-            && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let ok = (8..=40).contains(&h.len()) && h.bytes().all(|b| b"0123456789abcdef".contains(&b));
         let (repo, n) = p.split_once(' ').unwrap_or(("lifecycle-platform", p));
-        ls.push(ok_h.then_some((repo, pr_num(n)?, h))?);
+        ls.push(ok.then_some((repo, pr_num(n)?, h))?);
     }
     (ls.len() == es.len()).then_some(())?;
     for (er, en, eh) in &es {
@@ -913,7 +903,7 @@ fn words_match(w: &Value, req: &Value) -> Option<()> {
         let m = |x: &(&str, u64, &str)| x.0 == r && x.1 == *en && eh.starts_with(x.2);
         ls.swap_remove(ls.iter().position(m)?);
     }
-    Some(())
+    crate::request::plain_record_words(s, req, words)
 }
 
 /// Validates optional `owner_word` on `ap review close` (`specs/ap/review.md` R18).
@@ -1032,7 +1022,7 @@ pub(super) fn check_accept(
         let store = r.get("store").and_then(Value::as_str);
         let (w, req) =
             check_owner_word(s, store, word, |t| weakened_target(t, repository, pr, head))?;
-        require!(words_match(&w, &req).is_some() => "word_does_not_name_it", "owner_word");
+        require!(words_match(s, &w, &req).is_some() => "word_does_not_name_it", "owner_word");
     }
     Ok(AcceptGates {
         less: answers.less,
