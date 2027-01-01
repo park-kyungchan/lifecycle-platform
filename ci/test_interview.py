@@ -358,6 +358,13 @@ console.log(JSON.stringify([Interview.changes(), Interview.pressed('1-1'), Inter
         status, _, err = run("message", self.round(change), "--by", "somebody")
         self.assertEqual(status, 1)
         self.assertIn("proposer_unknown@", err)
+        # One item of a person, named in the file, stays his; what a program wrote for another session is not silently kept.
+        path = self.round(lambda r: (change(r), r["questions"][0].update(by="owner")))
+        self.assertEqual(run("message", path)[0], 0)
+        self.assertEqual([item["by"] for item in MODULE.load(path)["questions"]], ["the owner (owner)", PROPOSER, PROPOSER])
+        status, _, err = run("message", path, "--by", "owner")
+        self.assertEqual(status, 1)
+        self.assertIn(f"proposer_known@questions/1-2: the round file says {PROPOSER}", err)
 
     # spec: specs/ap/interview.md#R9
     def test_words_beside_a_default_that_he_did_not_press_are_not_his_tick(self):

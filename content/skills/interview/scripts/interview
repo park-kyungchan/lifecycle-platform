@@ -157,7 +157,7 @@ def signed(round_, by=None):
             item["by"], wrote = own, True
         elif item["by"] in people:
             item["by"], wrote = named[item["by"]], True
-        if by and item["by"] != own:
+        if by and item["by"] != own and item["by"] not in named.values():  # a program wrote it, for another one
             raise Refused(f"proposer_known@{kind}/{item.get('id')}: the round file says {item['by']}; take `by` out of it, if that is wrong")
     return wrote
 
@@ -450,7 +450,7 @@ def message(round_):
                 marks[i] = marks.get(i, "") + f" ({mark})"
         lines, many = [], " (여러 개를 고르실 수 있습니다)" if item.get("many") else ""
         if len(people) > 1:
-            lines.append(f"답하실 분: {', '.join(one(people[who]) for who in asked_of(round_, item))}")
+            lines.append(f"답하실 분: {', '.join(one(people[who]) for who in asked_of(round_, item))}  ")
         for row in rows(KIND[kind], fill="round"):
             name = row["name"]
             if not row["label"] or item.get(name) is None or (name == "by" and len(makers) == 1) or (options and (name == "shows" or (row.get("option") and item[name] != "none"))):
