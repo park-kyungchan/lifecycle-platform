@@ -188,8 +188,15 @@ class TestApShelfPlan(unittest.TestCase):
         os.environ.update(self.old_env)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _plan(self, row=None, now_ns=None):
+    def _table_with_thirty(self):
         rows = self.shelf.load_table(str(TABLE))
+        for r in rows:
+            if "protected_days" in r:
+                r["protected_days"] = 30
+        return rows
+
+    def _plan(self, row=None, now_ns=None):
+        rows = self._table_with_thirty()
         _, results = self.shelf.run_plan(rows, row_filter=row, now_ns=self.future_now_ns if now_ns is None else now_ns)
         return results
 
@@ -649,7 +656,7 @@ class TestApShelfPlan(unittest.TestCase):
     # spec: specs/ap/shelf.md#R1
     def test_protected_days_belongs_to_the_table(self):
         days = {r["name"]: r.get("protected_days") for r in self.shelf.load_table(str(TABLE))}
-        self.assertEqual(days, {"helium": 30, "claude": 30, "runs": 30, "work": None, "dumps": None})
+        self.assertEqual(days, {"helium": 1, "claude": 3, "runs": 7, "work": None, "dumps": None})
         path = self.tmp / "table.json"
         row = {"name": "x", "units": "claude", "idle_days": 3}
         for units, value, good in (("claude", 45, True), ("claude", 3, True), ("work", 30, False), ("dumps", 30, False),
@@ -740,7 +747,7 @@ class TestApShelfPlan(unittest.TestCase):
         res = self._plan(now_ns=now)
         self.assertEqual({n: self._by_name(res, n)["reason"] for n in want}, want)
         # The summary says how many old ones stay and why
-        rows = self.shelf.load_table(str(TABLE))
+        rows = self._table_with_thirty()
         text = self.shelf.format_text(*self.shelf.run_plan(rows, now_ns=now)).splitlines()
         summary = [x for x in text if x.startswith("  30 days old or more and staying")]
         self.assertEqual([x.split(" (")[0] for x in summary], ["  30 days old or more and staying: 0 units", "  30 days old or more and staying: 4 units", "  30 days old or more and staying: 13 units"])
@@ -811,6 +818,31 @@ class TestApShelfPlan(unittest.TestCase):
         res = self._plan(row="runs", now_ns=time.time_ns() + 4000 * DAY_NS)
         self.assertEqual(self._by_name(res, "r-word")["reason"], "protected")
         self.assertEqual(self._by_name(res, "r-free")["reason"], "ok")
+
+    # spec: specs/ap/shelf.md#R25
+    def test_table_lets_a_protected_talk_go_with_its_idle_days(self):
+        sid, held_sid, conv = (f"{c * 8}-{c * 4}-{c * 4}-{c * 4}-{c * 12}" for c in "abc")
+        self._claude_session(sid, "/root/workspace/work/lessons")
+        self._claude_session(held_sid, "/root/workspace/work/lessons")
+        cli = self.root / "root/.gemini/antigravity-cli"
+        _make_agy_db(cli / f"conversations/{conv}.db", "file:///root/workspace/work/students")
+        self._review("rev-word")
+        self._make_work("my-edu-notes")
+        (self.root / "var/lib/agent-platform/archive/held-paths.json").write_text(
+            json.dumps({"schema_version": 1, "held": [f"/root/.claude/projects/-root-workspace-work-safe-proj/{held_sid}.jsonl"]}), encoding="utf-8")
+        rows = self.shelf.load_table(str(TABLE))
+        base_ns = time.time_ns()
+        for row_name, name, days in (("claude", f"{sid}.jsonl", 3), ("helium", f"{conv}.db", 1), ("runs", "rev-word", 7)):
+            _, young = self.shelf.run_plan(rows, row_filter=row_name, now_ns=base_ns + days * DAY_NS - 3600 * 10**9)
+            self.assertEqual(self._by_name(young, name)["reason"], "used", name)
+            _, old = self.shelf.run_plan(rows, row_filter=row_name, now_ns=base_ns + days * DAY_NS)
+            item = self._by_name(old, name)
+            self.assertEqual((item["go"], item["reason"], item["word"]), (True, "ok", True), name)
+        later_ns = base_ns + 400 * DAY_NS
+        _, held_res = self.shelf.run_plan(rows, row_filter="claude", now_ns=later_ns)
+        self.assertEqual(self._by_name(held_res, f"{held_sid}.jsonl")["reason"], "protected")
+        _, work_res = self.shelf.run_plan(rows, row_filter="work", now_ns=later_ns)
+        self.assertEqual(self._by_name(work_res, "my-edu-notes")["reason"], "protected")
 
 
 if __name__ == "__main__":

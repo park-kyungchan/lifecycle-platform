@@ -11,7 +11,7 @@ Setting `AP_SHELF_STATE` overrides the state directory (default `/var/lib/agent-
 
 ## Requirements
 
-- R1: `scripts/ap-shelf.json` lists rows with `name`, `units`, and `idle_days` (`helium` 1, `claude` 3, `runs` 7, `work` 7, `dumps` 2), and with `protected_days` (30) for `helium`, `claude` and `runs` only;
+- R1: `scripts/ap-shelf.json` lists rows with `name`, `units`, and `idle_days` (`helium` 1, `claude` 3, `runs` 7, `work` 7, `dumps` 2), and with `protected_days` equal to `idle_days` for `helium`, `claude` and `runs` only;
   a table with any other member, with `protected_days` on another kind of row, or with a value that is no whole number of days or is below `idle_days`, is refused.
 - R2: `plan` discovers whole units for each row kind: `helium` conversations under `/root/.agy-accounts` and `/root/.gemini/antigravity-cli`;
   `claude` sessions under `/root/.claude/projects` and `/root/.codex/sessions` (never under a directory named `homes`);
@@ -85,11 +85,14 @@ Setting `AP_SHELF_STATE` overrides the state directory (default `/var/lib/agent-
   the card of a unit that goes by R25 keeps no first line, because such a talk may begin with a pupil's name and `find` prints the card;
   the row `work` has no such day.
 
-## Why 30 days, and why Claude Code keeps 365
+## Why a talk leaves with the idle days of its row, and why Claude Code keeps 365
 
-The owner decided on 2026-12-31 at 08:23Z that records of talks and papers of runs leave this server after 30 days and that Drive keeps them for good (request `act-rq-783d1309f84c3fbbd381b11a0b64e4c3`): "Drive는 계속 보관해야지? 서버쪽만 30일" (Drive must keep on holding it, right? Only the server side 30 days).
+The owner decided on 2026-12-31 at 08:23Z that records of talks and papers of runs leave this server and that Drive keeps them for good (request `act-rq-783d1309f84c3fbbd381b11a0b64e4c3`): "Drive는 계속 보관해야지? 서버쪽만 30일" (Drive must keep on holding it, right? Only the server side 30 days).
+At 10:26:11Z, half a minute after he had approved the pull request that brought `protected_days` with its 30 (#1362, request `act-rq-5489e59809e4e4fcdd15c7109f9de9df`), he shortened the stay on this server: "서버 보관 기간 1~7일만 하자."
+(Let us keep it on the server for 1 to 7 days only; request `act-rq-75ef9bc3262060a3c7067524feb7d348`).
+The idle days of the three rows, 1, 3 and 7, lie in that span. That his sentence also covers the talks which a protected word or a listed directory holds is our reading of it, not his words.
 The two lists name most directories of the academy, of Studio and of the phone, so without (b) of R25 nearly every talk of that work would stay here for ever.
 The lists hold everything else as before: the row `work`, `ap-archive` and `ap-place`.
-`cleanupPeriodDays` in Claude Code's settings stays 365 all the same: Claude Code deletes old sessions at a start without asking whether a copy exists, so with 30 it would delete what no copy holds yet (a unit held back by a held path, a hold or a failed pass).
+`cleanupPeriodDays` in Claude Code's settings stays 365 all the same: Claude Code deletes old sessions at a start without asking whether a copy exists, so with a short number it would delete what no copy holds yet (a unit held back by a held path, a hold or a failed pass).
 Only the shelf deletes here, and only after its proof.
 Nothing on Drive ends (R23), so these records last as long as the key that opens them: a private key in Google Secret Manager (`DEFAULT_KEY_SECRET` and `DEFAULT_KEY_PROJECT` in `scripts/ap-shelf`).
