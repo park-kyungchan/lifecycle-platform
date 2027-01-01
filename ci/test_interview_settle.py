@@ -127,6 +127,8 @@ class Settle(unittest.TestCase):
             return db.execute("select count(*) from action_log").fetchone()[0]
 
     # Decisions 1, 2 and 3: what is kept of an item, and its state.
+    # spec: specs/ap/interview.md#R12
+    # spec: specs/ap/interview.md#R13
     def test_each_item_is_one_question_with_all_that_he_saw_and_chose(self):
         out = self.settle(tea_round(), pasted(tea_round(), ("Q1", "(2) no"), ("P1", "빼기"), ("C2", "이상함", "cups chip"), whole="I like it", tail=["[꼭 답할 것 중 남음] Q3"]),
                           {"C2": "same", "all": "same"})
@@ -142,6 +144,9 @@ class Settle(unittest.TestCase):
         self.assertEqual(self.open(), {"r1-Q3"})
         self.assertNotIn("answered_at", q1)
 
+    # spec: specs/ap/interview.md#R9
+    # spec: specs/ap/interview.md#R13
+    # spec: specs/ap/interview.md#R18
     def test_a_default_he_never_pressed_with_words_against_it_stays_open_until_it_is_asked_again_and_answered(self):
         said = "do not write that line"
         for old in (True, False):
@@ -165,6 +170,7 @@ class Settle(unittest.TestCase):
         self.assertEqual(self.rows("r2-Q1")[0]["state"], "replaced", out)
         self.assertIn(f"Left alone, a later round answered them:\n- {INTENT}-r2-Q1", out)
 
+    # spec: specs/ap/interview.md#R18
     def test_an_item_asked_again_needs_the_earlier_one_in_the_store(self):
         again = {**tea_round(3), "questions": [question("Q1", "So?", ["a", "b"], 0, again_of="r2-Q1")], "proposals": [], "criteria": []}
         before = self.changes()
@@ -172,6 +178,7 @@ class Settle(unittest.TestCase):
         self.assertEqual(self.changes(), before + 1)  # the request alone
 
     # Decision 4: every word is read by somebody.
+    # spec: specs/ap/interview.md#R14
     def test_words_without_a_reading_are_refused_and_nothing_is_written(self):
         text = pasted(tea_round(), ("Q1", "(2) no", "ever"), ("Q4", '= "The Kettle"'), whole="good", tail=["also this"])
         before = self.changes()
@@ -183,6 +190,7 @@ class Settle(unittest.TestCase):
         self.assertIn("reading_impossible@Q3", self.settle(tea_round(), pasted(tea_round(), ("Q3", "아직 안 정함", "hm")), {"Q3": "same"}, fails=True))
         self.assertEqual((self.rows(), self.changes()), ({}, before + 3))
 
+    # spec: specs/ap/interview.md#R15
     def test_a_proposal_taken_out_with_an_order_in_its_note_names_the_request_of_the_order(self):
         text = pasted(tea_round(), ("P1", "빼기", "buy forty cups instead"))
         paste = self.request("a pasted answer")
@@ -193,12 +201,14 @@ class Settle(unittest.TestCase):
         row, = self.rows("r1-P1")
         self.assertEqual((row["state"], row["choice"], row["reason"], row["adds"], row["answered_by_request"]), ("answered", ["빼기"], "buy forty cups instead", [order], paste))
 
+    # spec: specs/ap/interview.md#R13
     def test_an_order_beside_a_default_that_he_left_alone_does_not_make_the_default_his(self):
         order = self.request("paint the door", kind="order")
         self.settle(tea_round(), pasted(tea_round(), ("Q1", "안 누름, 추천은 (1) yes, one line", "paint the door")), {"Q1": f"adds: {order}"})
         row, = self.rows("r1-Q1")
         self.assertEqual((row["state"], row["pressed"], row["adds"], row["reason"]), ("assumed", "no", [order], "paint the door"))
 
+    # spec: specs/ap/interview.md#R14
     def test_a_free_answer_is_kept_word_for_word_once_it_is_read(self):
         self.settle(tea_round(), pasted(tea_round(), ("Q4", '= "The Kettle, and paint it blue"')), {"Q4": "differs: a name and an order in one"})
         row, = self.rows("r1-Q4")
@@ -207,11 +217,13 @@ class Settle(unittest.TestCase):
         row, = self.rows("r1-Q4")
         self.assertEqual((row["state"], row["answer"], row.get("differs")), ("answered", "The Kettle", None))
 
+    # spec: specs/ap/interview.md#R12
     def test_a_question_with_several_options_keeps_them_apart(self):
         self.settle(tea_round(), pasted(tea_round(), ("Q2", "(2,3) black / barley")))
         row, = self.rows("r1-Q2")
         self.assertEqual((row["options"], row["choice"], row["answer"]), (["green", "black", "barley"], ["black", "barley"], "black / barley"))
 
+    # spec: specs/ap/interview.md#R11
     def test_words_behind_the_open_items_on_the_whole_and_around_the_paste_are_not_lost(self):
         text = pasted(tea_round(), whole="make it warm", tail=["[꼭 답할 것 중 남음] Q3", "#look like a cave"], before="here it is\n", after="\nthanks")
         out = self.settle(tea_round(), text, {"all": "same"})
@@ -219,12 +231,14 @@ class Settle(unittest.TestCase):
         self.assertEqual(row["reason"], "make it warm #look like a cave")
         self.assertIn("- words outside the copied text: here it is\n- words outside the copied text: thanks", out)
 
+    # spec: specs/ap/interview.md#R20
     def test_a_field_of_the_round_file_that_the_table_does_not_know_is_named(self):
         round_ = tea_round()
         round_["questions"][0]["sound"] = "a bell"
         self.assertIn("Not carried:\n- field sound of the round file", self.settle(round_, pasted(round_)))
 
     # Decision 5: the same paste, a corrected one, a run that broke.
+    # spec: specs/ap/interview.md#R16
     def test_the_same_paste_twice_changes_nothing(self):
         text, paste = pasted(tea_round(), ("Q1", "(2) no"), ("C1", "맞음")), self.request("a pasted answer")
         self.assertIn("7 items of round 1; 7 written, 0 stood already", self.settle(tea_round(), text, None, paste))
@@ -233,6 +247,7 @@ class Settle(unittest.TestCase):
             self.assertIn("7 items of round 1; 0 written, 7 stood already", self.settle(tea_round(), text, None, request))
             self.assertEqual(self.changes(), before)
 
+    # spec: specs/ap/interview.md#R17
     def test_a_corrected_paste_changes_the_corrected_item_alone_and_names_its_criterion(self):
         one, two = self.request("a pasted answer"), self.request("corrected")
         self.settle(tea_round(), pasted(tea_round(), ("Q1", "(2) no"), ("C2", "맞음")), None, one)
@@ -249,6 +264,7 @@ class Settle(unittest.TestCase):
         self.assertEqual(self.rows("r1-C2")[0]["choice"], ["맞음"])
         self.assertEqual(len(self.store.search("criterion", {"eq": ["state", "open"]})), 2)
 
+    # spec: specs/ap/interview.md#R16
     def test_a_run_that_breaks_half_way_goes_on_where_it_stopped(self):
         many = [question(f"N{n}", f"Number {n}?", ["a", "b"], 0) for n in range(120)]
         round_ = {**tea_round(), "questions": many}
@@ -265,6 +281,7 @@ class Settle(unittest.TestCase):
         self.settle(round_, text, None, paste)
         self.assertEqual(self.changes(), before)
 
+    # spec: specs/ap/interview.md#R21
     def test_a_dry_run_says_all_and_writes_nothing(self):
         paste = self.request("a pasted answer")
         before = self.changes()
@@ -274,6 +291,7 @@ class Settle(unittest.TestCase):
         self.assertEqual((self.rows(), self.changes()), ({}, before))
 
     # Decision 1: an item for two people.
+    # spec: specs/ap/interview.md#R19
     def test_an_item_for_two_people_is_two_rows_and_is_decided_when_they_answer_alike(self):
         round_ = tea_round(people={"owner": "the owner", "second": "the other one"})
         round_["questions"][1]["asked"] = "owner"
@@ -295,6 +313,8 @@ class Settle(unittest.TestCase):
         self.assertEqual([row["state"] for row in self.rows("r1-Q1-owner", "r1-Q1-second")], ["answered", "answered"], out)
         self.assertEqual(self.rows("r1-Q1-second")[0]["reason"], "it looks poor")
 
+    # spec: specs/ap/interview.md#R18
+    # spec: specs/ap/interview.md#R19
     def test_two_people_who_answered_unlike_are_asked_again_together(self):
         people = {"owner": "the owner", "second": "the other one"}
         round_ = {**tea_round(people=people), "questions": [question("Q1", "Blue?", ["blue", "red"], 0)], "proposals": [], "criteria": []}
@@ -307,6 +327,7 @@ class Settle(unittest.TestCase):
         self.assertEqual(self.open(), set())
 
     # Decision 7: from the answer to the criterion.
+    # spec: specs/ap/interview.md#R22
     def test_agreed_and_untouched_criteria_are_made_from_their_cases_and_old_rounds_make_none(self):
         out = self.settle(tea_round(), pasted(tea_round(), ("C2", "맞음")))
         made = self.criteria()
@@ -323,6 +344,7 @@ class Settle(unittest.TestCase):
         self.assertEqual(done.returncode, 1 if fails else 0, done.stderr)
         return done.stderr if fails else done.stdout
 
+    # spec: specs/ap/interview.md#R23
     def test_a_lead_draws_a_criterion_from_any_decided_answer(self):
         self.settle(tea_round(), pasted(tea_round(), ("Q1", "(2) no")))
         words = ("criterion", f"{INTENT}-r1-Q1", "--statement", "The door is bare", "--check", "look at it")
@@ -332,6 +354,7 @@ class Settle(unittest.TestCase):
         self.assertIn("use_malformed", self.command(*words, "--use", "the door", fails=True))
 
     # Decision 8: from the criterion to its use, read from the log and never stored.
+    # spec: specs/ap/interview.md#R24
     def test_the_thread_shows_answer_criterion_and_use_and_says_that_changes_are_not_recorded(self):
         self.settle(tea_round(), pasted(tea_round(), ("C1", "맞음", "yes please")), {"C1": "same"})
         key = self.criteria()["r1-C1"]["id"]["native_key"]

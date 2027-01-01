@@ -368,6 +368,7 @@ marked = {t: sorted(p for p, d in o["properties"].items() if d.get("restricted")
           for t, o in schema["object_types"].items()}
 assert {t: ps for t, ps in marked.items() if ps} == RESTRICTED, marked
 
+# spec: specs/ap/interview.md#R25
 # work@66: settle_question and settle_question_again, by which an item of an interview round is kept (the program that calls them:
 # ci/test_interview_settle.py). One row holds every restricted property of the definition, for the reads below.
 item = lambda key: oid("question", "rehearsal-v42-r1-" + key)

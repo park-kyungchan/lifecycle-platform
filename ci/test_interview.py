@@ -56,6 +56,8 @@ class Check(Case):
     def test_the_printed_form_is_a_valid_round(self):
         self.assertEqual(run("check", self.round())[:2], (0, "ok: 4 questions, 1 proposals, 1 criteria\n"))
 
+    # spec: specs/ap/interview.md#R5
+    # spec: specs/ap/interview.md#R6
     def test_each_fault_is_refused_by_its_code(self):
         faults = {
             "default_missing@questions/1-1": lambda r: r["questions"][0].pop("default"),
@@ -90,6 +92,7 @@ class Check(Case):
                 self.assertIn(code, err)
 
 
+    # spec: specs/ap/interview.md#R5
     def test_a_page_needs_the_proof_too_and_an_old_answer_does_not(self):
         old = self.round(lambda r: [r.pop(name) for name in ("stage", "whole", "basis", "counsel", "changed")])
         design = self.dir / "design.html"
@@ -110,12 +113,14 @@ class Page(Case):
         path.write_text(text, encoding="utf-8")
         return path
 
+    # spec: specs/ap/interview.md#R26
     def test_the_marker_stands_once(self):
         for text in ("<body></body>", "<!-- interview --><!-- interview -->"):
             status, _, err = run("page", self.round(), self.design(text))
             self.assertEqual(status, 1)
             self.assertIn("marker_count@design", err)
 
+    # spec: specs/ap/interview.md#R26
     def test_without_a_design_the_plain_page_is_printed(self):
         status, out, err = run("page", self.round())
         self.assertEqual(status, 0, err)
@@ -125,6 +130,7 @@ class Page(Case):
         self.assertEqual(status, 1)
         self.assertIn("design_needed@questions/1-3", err)
 
+    # spec: specs/ap/interview.md#R26
     def test_a_question_cannot_end_the_script_element(self):
         round_ = self.round(lambda r: r["questions"][0].update(ask="</script><b>?"))
         status, out, _ = run("page", round_, self.design("<body><!-- interview --></body>"))
@@ -146,6 +152,7 @@ class Read(Case):
         self.assertIn("→ 10", out)
         self.assertNotIn("- 1-1 **his**", out)
 
+    # spec: specs/ap/interview.md#R11
     def test_words_behind_the_line_of_open_items_are_his_words_on_the_whole(self):
         status, out, err = run("read", self.round(), self.answer("[꼭 답할 것 중 남음] 1-4", "#look a mood", "  덧붙임: the second picture", count=0))
         self.assertEqual(status, 0, err)
@@ -168,6 +175,8 @@ class Read(Case):
         self.assertEqual(status, 0)
         self.assertIn("1 of them he never had on the screen", out)
 
+    # spec: specs/ap/interview.md#R8
+    # spec: specs/ap/interview.md#R10
     def test_what_cannot_be_trusted_is_refused(self):
         cases = {
             "answer_of_another_round": self.answer(count=0, round_number=2).read_text(),
@@ -219,11 +228,14 @@ console.log(Interview.text());""")
         self.assertIn("Open: 1-4.", out)
         self.assertIn("His words: later", out)
 
+    # spec: specs/ap/interview.md#R7
+    # spec: specs/ap/interview.md#R9
     def test_the_press_itself_is_kept_and_missing_names_what_is_not_drawn(self):
         out = self.node("""Interview.set('1-1', 1); Interview.set('1-1', 0); Interview.set('1-2', [0]); Interview.set('1-2', null);
 console.log(JSON.stringify([Interview.changes(), Interview.pressed('1-1'), Interview.pressed('1-2'), Interview.get('1-2'), Interview.missing()]));""")
         self.assertEqual(json.loads(out), [["1-1"], True, False, [0, 2], ["1-2", "1-3", "1-4", "P1", "C1"]])
 
+    # spec: specs/ap/interview.md#R9
     def test_words_beside_a_default_that_he_did_not_press_are_not_his_tick(self):
         text = self.node("Interview.note('1-1', 'do not do that'); Interview.note('1-4', 'later'); Interview.set('1-2', [0, 2]); console.log(Interview.text());")
         self.assertIn("  → 안 누름, 추천은 (1) one\n  덧붙임: do not do that", text)
@@ -235,6 +247,8 @@ console.log(JSON.stringify([Interview.changes(), Interview.pressed('1-1'), Inter
         paste = MODULE.Paste(self.form, before)
         self.assertEqual([paste.of(key)["pressed"] for key in ("1-1", "1-2", "1-3", "1-4")], ["not_known", "not_known", "not_known", "no"])
 
+    # spec: specs/ap/interview.md#R7
+    # spec: specs/ap/interview.md#R8
     def test_every_field_with_a_label_comes_to_the_page_and_is_part_of_the_wording(self):
         out = json.loads(self.node("""console.log(JSON.stringify([Interview.parts('1-1').map(p => [p.name, p.text]), Interview.parts('1-4').map(p => p.name),
 Interview.parts('C1').map(p => p.text), Interview.title('P1')]));"""))
@@ -247,6 +261,7 @@ Interview.parts('C1').map(p => p.text), Interview.title('P1')]));"""))
             out = self.node(f"Interview.set('1-1', 1); Interview.round.questions[0].{name} = {value}; console.log(Interview.pressed('1-1'));")
             self.assertEqual(out.strip(), "false", name)
 
+    # spec: specs/ap/interview.md#R19
     def test_the_page_asks_who_answers_when_the_round_has_two_people(self):
         self.form.update(people={"owner": "the owner", "second": "the sister"})
         self.form["questions"][1]["asked"] = "owner"
@@ -258,6 +273,7 @@ console.log(JSON.stringify([first, Interview.text(), Interview.asks('1-2'), Inte
         self.assertEqual((asks, list(people)), (False, ["owner", "second"]))
         self.assertEqual(MODULE.Paste(self.form, second).who, "second")
 
+    # spec: specs/ap/interview.md#R8
     def test_an_answer_to_an_older_wording_is_dropped(self):
         out = self.node("Interview.set('1-1', 1); Interview.round.questions[0].options[1] = 'new'; console.log(Interview.get('1-1'));")
         self.assertEqual(out.strip(), "0")

@@ -52,9 +52,11 @@ class Definition(unittest.TestCase):
         self.assertIn(old, text)
         (self.root / path).write_text(text.replace(old, new, 1), encoding="utf-8")
 
+    # spec: specs/ap/interview.md#R2
     def test_every_built_file_is_what_the_definition_gives(self):
         self.assertEqual(changed_alone(ROOT), [], "run bun ontology/contract/build.ts and commit what it wrote")
 
+    # spec: specs/ap/interview.md#R2
     def test_each_place_that_changes_alone_is_named(self):
         cases = [(DEFINITION, "What hangs on the answer.", "What hangs on it.", DEFINITION), (BUILD, "state_not_settled", "state_odd", BUILD),
                  (TABLE, "왜 묻나", "왜", TABLE), (SCHEMA, '"differs": {', '"differ": {', SCHEMA + "#/object_types/question"),
@@ -70,6 +72,7 @@ class Definition(unittest.TestCase):
             readme.write("\n## Version 99: fields of an item of an interview round\n\nby hand\n")
         self.assertEqual(changed_alone(self.root), [README + "#built"])
 
+    # spec: specs/ap/interview.md#R3
     def test_the_head_of_the_definition_is_the_whole_guide_and_short(self):
         head = (ROOT / DEFINITION).read_text(encoding="utf-8").split("*/", 1)[0]
         self.assertTrue(head.startswith("/**"))
@@ -77,11 +80,14 @@ class Definition(unittest.TestCase):
         for path in (SCHEMA, TABLE, README, BUILT):
             self.assertIn(path, head)
 
+    # spec: specs/ap/interview.md#R4
     def test_every_text_of_a_round_is_restricted(self):
         properties = json.loads((ROOT / SCHEMA).read_text(encoding="utf-8"))["object_types"]["question"]["properties"]
         for name in ("text", "answer", "seen", "options", "choice", "reason", "differs", "asked", "said_by"):
             self.assertIs(properties[name].get("restricted"), True, name)
 
+    # spec: specs/ap/interview.md#R1
+    # spec: specs/ap/interview.md#R4
     @unittest.skipUnless(shutil.which("bun"), "bun is not installed here; the digests above hold without it")
     def test_one_row_and_one_build_add_a_field_everywhere_and_take_it_out(self):
         def build(*words):
