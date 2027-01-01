@@ -634,11 +634,16 @@ const CONTAINED: usize = 20;
 const CREDENTIAL_BOUND: u64 = 4 * 1024 * 1024;
 /// The words one of which the name of a `*.json` file of an account directory holds.
 const ACCOUNT_WORDS: [&str; 4] = ["cred", "oauth", "token", "auth"];
+/// The words one of which the name of a file below `.claude-api/` holds.
+const CLAUDE_API_WORDS: [&str; 5] = ["cred", "key", "token", "auth", "secret"];
+/// The words one of which a member name of a new structured credential file holds.
+const NEW_MEMBER_WORDS: [&str; 5] = ["secret", "token", "key", "password", "pass"];
 /// The rclone configuration and the sign-in of Codex under the home, each with its keys that name a
 /// thing and open nothing (an OAuth client, a folder, an account, a time). They are no credential
 /// values; every other key of the file is one.
 const RCLONE: &str = ".config/rclone/rclone.conf";
 const CODEX: &str = ".codex/auth.json";
+const GH_HOSTS: &str = ".config/gh/hosts.yml";
 const IDENTIFIERS: [(&str, &[&str]); 2] = [
     (RCLONE, &["client_id", "root_folder_id"]),
     (
@@ -655,6 +660,26 @@ const IDENTIFIERS: [(&str, &[&str]); 2] = [
 /// The endings of a file read as `key = value`, `key: value` or `KEY=value` lines.
 const KEY_VALUE_ENDINGS: [&str; 7] = [".conf", ".ini", ".cfg", ".yml", ".yaml", ".env", ".toml"];
 
+/// How a listed credential file is parsed.
+#[derive(Clone, Copy)]
+enum ParseAs {
+    /// By name: `.json` as JSON, `KEY_VALUE_ENDINGS` or `.env*` as key/value lines, else raw.
+    Auto,
+    /// Always as JSON, whatever the file name's ending.
+    Json,
+    /// Always as `key = value`, `key: value` or `KEY=value` lines.
+    KeyValue,
+    /// Always the whole trimmed content.
+    Raw,
+}
+
+fn is_new_credential_member(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    !lower.ends_with("_id")
+        && !lower.ends_with("_uri")
+        && NEW_MEMBER_WORDS.iter().any(|w| lower.contains(w))
+}
+
 /// Bytes that are zeroed when dropped: a credential value or the bytes of a hit.
 struct Secret(Vec<u8>);
 impl Drop for Secret {
@@ -669,14 +694,14 @@ struct Credential {
     value: Secret,
     digest: Secret,
 }
-/// The credential values of the host and the counts of the files listed.
+/// The credential values of the host and the counts and unreadable paths of the places listed.
 #[derive(Default)]
 struct Credentials {
     values: Vec<Credential>,
     labels: BTreeSet<String>,
     paths: BTreeSet<PathBuf>,
+    unread: BTreeSet<String>,
     read: u64,
-    unreadable: u64,
 }
 /// The bytes of a regular file, read without following a symbolic link: None when it is absent;
 /// Err when it is a link, not a regular file, longer than `CREDENTIAL_BOUND` or cannot be read.
@@ -791,8 +816,30 @@ fn key_values(text: &[u8], out: &mut Vec<(String, Secret)>) {
     }
 }
 impl Credentials {
-    /// Reads one listed file once and keeps its values; a file that cannot be read is counted.
-    fn take(&mut self, path: &Path) {
+    fn mark_unread(&mut self, path: &Path) {
+        self.unread.insert(path.to_string_lossy().into_owned());
+    }
+    /// Checks each directory component below `home` along `rel` without following a symbolic link.
+    /// Absent components return `false` quietly; a link, non-directory or unreadable component is
+    /// added to `unread` once and not entered.
+    fn can_enter_under(&mut self, home: &Path, rel: &str) -> bool {
+        let mut cur = home.to_path_buf();
+        for part in rel.split('/') {
+            cur.push(part);
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.is_dir() => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => return false,
+                _ => {
+                    self.mark_unread(&cur);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    /// Reads one listed file once and keeps its values; a file that cannot be read or parsed is
+    /// recorded in `unread`.
+    fn take_with(&mut self, path: &Path, parse: ParseAs, is_new: bool) {
         if !self.paths.insert(path.to_path_buf()) {
             return;
         }
@@ -800,35 +847,58 @@ impl Credentials {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return,
             Err(()) => {
-                self.unreadable += 1;
+                self.mark_unread(path);
                 return;
             }
         };
-        self.read += 1;
         let text = path.to_string_lossy().into_owned();
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
         let mut found: Vec<(String, Secret)> = vec![];
-        let json = name
-            .ends_with(".json")
-            .then(|| serde_json::from_slice::<Value>(&bytes.0).ok())
-            .flatten();
-        if let Some(v) = json {
-            leaves(&v, "", &mut found);
-        } else if KEY_VALUE_ENDINGS.iter().any(|e| name.ends_with(e)) || name.starts_with(".env") {
+        let mut structured = false;
+        let as_json = matches!(parse, ParseAs::Json)
+            || (matches!(parse, ParseAs::Auto) && name.ends_with(".json"));
+        let as_kv = matches!(parse, ParseAs::KeyValue)
+            || (matches!(parse, ParseAs::Auto)
+                && (KEY_VALUE_ENDINGS.iter().any(|e| name.ends_with(e))
+                    || name.starts_with(".env")));
+        if as_json {
+            match serde_json::from_slice::<Value>(&bytes.0) {
+                Ok(v) => {
+                    leaves(&v, "", &mut found);
+                    structured = true;
+                }
+                Err(_) => {
+                    self.mark_unread(path);
+                    if is_new {
+                        return;
+                    }
+                    found.push((String::new(), Secret(trim(&bytes.0).to_vec())));
+                }
+            }
+        } else if as_kv {
             key_values(&bytes.0, &mut found);
+            structured = true;
         } else {
             found.push((String::new(), Secret(trim(&bytes.0).to_vec())));
         }
-        let identifiers = IDENTIFIERS
-            .iter()
-            .find(|(file, _)| path.ends_with(file))
-            .map_or(&[][..], |(_, keys)| keys);
+        self.read += 1;
+        let identifiers = if is_new {
+            &[][..]
+        } else {
+            IDENTIFIERS
+                .iter()
+                .find(|(file, _)| path.ends_with(file))
+                .map_or(&[][..], |(_, keys)| keys)
+        };
         for (member, value) in found {
             let key = member.rsplit('.').next().unwrap_or_default();
-            if value.0.len() < SHORTEST || identifiers.contains(&key) {
+            if value.0.len() < SHORTEST
+                || identifiers.contains(&key)
+                || (is_new && structured && !is_new_credential_member(key))
+            {
                 continue;
             }
             let mut label = match member.as_str() {
@@ -849,36 +919,107 @@ impl Credentials {
             });
         }
     }
+    fn take_file_under(
+        &mut self,
+        home: &Path,
+        dir_rel: &str,
+        file: &str,
+        parse: ParseAs,
+        is_new: bool,
+    ) {
+        if self.can_enter_under(home, dir_rel) {
+            self.take_with(&home.join(dir_rel).join(file), parse, is_new);
+        }
+    }
+    /// Every regular file directly under `dir` whose name passes `keep`; a matching link is
+    /// recorded in `unread` and not followed.
+    fn take_dir_matching(
+        &mut self,
+        dir: &Path,
+        keep: impl Fn(&str) -> bool,
+        parse: ParseAs,
+        is_new: bool,
+    ) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            self.mark_unread(dir);
+            return;
+        };
+        let mut files = vec![];
+        for entry in entries {
+            let Ok(entry) = entry else {
+                self.mark_unread(dir);
+                continue;
+            };
+            let path = entry.path();
+            let named = path.file_name().is_some_and(|n| keep(&n.to_string_lossy()));
+            match entry.metadata() {
+                Ok(m) if m.is_dir() => {}
+                Ok(m) if (m.is_file() || m.is_symlink()) && named => files.push(path),
+                Ok(_) => {}
+                Err(_) => self.mark_unread(&path),
+            }
+        }
+        files.sort();
+        for path in files {
+            self.take_with(&path, parse, is_new);
+        }
+    }
+    fn take_dir_under(
+        &mut self,
+        home: &Path,
+        rel: &str,
+        keep: impl Fn(&str) -> bool,
+        parse: ParseAs,
+        is_new: bool,
+    ) {
+        if self.can_enter_under(home, rel) {
+            self.take_dir_matching(&home.join(rel), keep, parse, is_new);
+        }
+    }
     /// Every regular file directly under `dir`; a link among them is counted and not followed.
     fn take_directory(&mut self, dir: &Path) {
         match fs::symlink_metadata(dir) {
             Ok(m) if m.is_dir() => {}
             Err(e) if e.kind() == ErrorKind::NotFound => return,
             _ => {
-                self.unreadable += 1;
+                self.mark_unread(dir);
                 return;
             }
         }
-        let Ok(entries) = fs::read_dir(dir) else {
-            self.unreadable += 1;
-            return;
-        };
+        self.take_dir_matching(dir, |_| true, ParseAs::Auto, false);
+    }
+    /// Every regular file at depth 1 or 2 under `dir` whose name passes `keep`; a linked directory
+    /// is not entered, and a matching link is recorded in `unread` and not followed.
+    fn take_tree(&mut self, dir: &Path, keep: impl Fn(&str) -> bool, is_new: bool) {
+        let mut dirs = vec![(dir.to_path_buf(), 1)];
         let mut files = vec![];
-        for entry in entries {
-            let Ok(entry) = entry else {
-                self.unreadable += 1;
+        while let Some((d, depth)) = dirs.pop() {
+            let Ok(entries) = fs::read_dir(&d) else {
+                self.mark_unread(&d);
                 continue;
             };
-            match entry.metadata() {
-                Ok(m) if m.is_dir() => {}
-                Ok(m) if m.is_file() || m.is_symlink() => files.push(entry.path()),
-                Ok(_) => {}
-                Err(_) => self.unreadable += 1,
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    self.mark_unread(&d);
+                    continue;
+                };
+                let path = entry.path();
+                let named = path.file_name().is_some_and(|n| keep(&n.to_string_lossy()));
+                match entry.metadata() {
+                    Ok(m) if m.is_dir() => {
+                        if depth < 2 {
+                            dirs.push((path, depth + 1));
+                        }
+                    }
+                    Ok(m) if (m.is_file() || m.is_symlink()) && named => files.push(path),
+                    Ok(_) => {}
+                    Err(_) => self.mark_unread(&path),
+                }
             }
         }
         files.sort();
         for path in files {
-            self.take(&path);
+            self.take_with(&path, ParseAs::Auto, is_new);
         }
     }
     /// Of an account directory: `.credentials.json`, then every `*.json` at depth 1 or 2 whose name
@@ -888,45 +1029,49 @@ impl Credentials {
             Ok(m) if m.is_dir() => {}
             Err(e) if e.kind() == ErrorKind::NotFound => return,
             _ => {
-                self.unreadable += 1;
+                self.mark_unread(dir);
                 return;
             }
         }
-        self.take(&dir.join(".credentials.json"));
-        let named = |p: &Path| {
-            p.file_name().is_some_and(|n| {
-                let n = n.to_string_lossy().to_ascii_lowercase();
+        self.take_with(&dir.join(".credentials.json"), ParseAs::Auto, false);
+        self.take_tree(
+            dir,
+            |n| {
+                let n = n.to_ascii_lowercase();
                 n.ends_with(".json") && ACCOUNT_WORDS.iter().any(|w| n.contains(w))
-            })
+            },
+            false,
+        );
+    }
+    /// `.config/gcloud/legacy_credentials/*/adc.json` (JSON) and `*/.boto` (key = value lines);
+    /// linked subdirectories are passed over.
+    fn take_legacy_gcloud(&mut self, home: &Path) {
+        let rel = ".config/gcloud/legacy_credentials";
+        if !self.can_enter_under(home, rel) {
+            return;
+        }
+        let dir = home.join(rel);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            self.mark_unread(&dir);
+            return;
         };
-        let mut dirs = vec![(dir.to_path_buf(), 1)];
-        let mut files = vec![];
-        while let Some((d, depth)) = dirs.pop() {
-            let Ok(entries) = fs::read_dir(&d) else {
-                self.unreadable += 1;
+        let mut subdirs = vec![];
+        for entry in entries {
+            let Ok(entry) = entry else {
+                self.mark_unread(&dir);
                 continue;
             };
-            for entry in entries {
-                let Ok(entry) = entry else {
-                    self.unreadable += 1;
-                    continue;
-                };
-                let path = entry.path();
-                match entry.metadata() {
-                    Ok(m) if m.is_dir() => {
-                        if depth < 2 {
-                            dirs.push((path, depth + 1));
-                        }
-                    }
-                    Ok(m) if (m.is_file() || m.is_symlink()) && named(&path) => files.push(path),
-                    Ok(_) => {}
-                    Err(_) => self.unreadable += 1,
-                }
+            let path = entry.path();
+            match entry.metadata() {
+                Ok(m) if m.is_dir() => subdirs.push(path),
+                Ok(_) => {}
+                Err(_) => self.mark_unread(&path),
             }
         }
-        files.sort();
-        for path in files {
-            self.take(&path);
+        subdirs.sort();
+        for sub in subdirs {
+            self.take_with(&sub.join("adc.json"), ParseAs::Json, true);
+            self.take_with(&sub.join(".boto"), ParseAs::KeyValue, true);
         }
     }
 }
@@ -961,15 +1106,109 @@ fn credentials(s: &impl System, credentials: &Path) -> Credentials {
             }
         }
         Ok(None) => {}
-        Err(_) => c.unreadable += 1,
+        Err(_) => {
+            let path = s.policy_file().map_or_else(
+                || "<policy>".to_owned(),
+                |p| p.to_string_lossy().into_owned(),
+            );
+            c.unread.insert(path);
+        }
     }
     match s.home() {
         Some(home) => {
-            c.take(&home.join(RCLONE));
-            c.take(&home.join(CODEX));
-            c.take(&home.join(".config/gh/hosts.yml"));
+            // Earlier part below home.
+            for (rel, parse) in [
+                (RCLONE, ParseAs::Auto),
+                (CODEX, ParseAs::Auto),
+                (GH_HOSTS, ParseAs::Auto),
+            ] {
+                if let Some((dir_rel, file)) = rel.rsplit_once('/') {
+                    c.take_file_under(&home, dir_rel, file, parse, false);
+                }
+            }
+            // New part below home.
+            c.take_dir_under(
+                &home,
+                ".ssh",
+                |n| n.starts_with("id_") && !n.ends_with(".pub"),
+                ParseAs::Raw,
+                true,
+            );
+            c.take_dir_under(
+                &home,
+                ".config/lead-app",
+                |n| n.to_ascii_lowercase().ends_with(".pem"),
+                ParseAs::Raw,
+                true,
+            );
+            c.take_dir_under(
+                &home,
+                ".config/agent-platform",
+                |n| n.to_ascii_lowercase().ends_with(".pass"),
+                ParseAs::Raw,
+                true,
+            );
+            if c.can_enter_under(&home, ".config/hostinger-mail") {
+                let dir = home.join(".config/hostinger-mail");
+                c.take_with(&dir.join("token"), ParseAs::Raw, true);
+                c.take_with(&dir.join("config.json"), ParseAs::Json, true);
+            }
+            c.take_file_under(
+                &home,
+                ".config/antigravity",
+                "plugin-secrets.json",
+                ParseAs::Json,
+                true,
+            );
+            c.take_file_under(
+                &home,
+                ".config/cloudflare",
+                "state.json",
+                ParseAs::Json,
+                true,
+            );
+            c.take_dir_under(
+                &home,
+                ".config/anthropic/configs",
+                |n| n.to_ascii_lowercase().ends_with(".json"),
+                ParseAs::Json,
+                true,
+            );
+            c.take_file_under(
+                &home,
+                ".config/gemini-api",
+                "config.yaml",
+                ParseAs::KeyValue,
+                true,
+            );
+            if c.can_enter_under(&home, ".config/gcloud") {
+                let dir = home.join(".config/gcloud");
+                c.take_with(
+                    &dir.join("application_default_credentials.json"),
+                    ParseAs::Json,
+                    true,
+                );
+                c.take_with(
+                    &dir.join("application_default_credentials.json.bak"),
+                    ParseAs::Json,
+                    true,
+                );
+                c.take_legacy_gcloud(&home);
+            }
+            if c.can_enter_under(&home, ".claude-api") {
+                c.take_tree(
+                    &home.join(".claude-api"),
+                    |n| {
+                        let n = n.to_ascii_lowercase();
+                        CLAUDE_API_WORDS.iter().any(|w| n.contains(w))
+                    },
+                    true,
+                );
+            }
         }
-        None => c.unreadable += 3,
+        None => {
+            c.unread.insert("<home>".to_owned());
+        }
     }
     c
 }
@@ -1161,8 +1400,10 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
             }));
         }
     }
+    let unread: Vec<&String> = creds.unread.iter().collect();
     let mut answer = json!({"findings": findings, "credentials_read": creds.read,
-        "credentials_unreadable": creds.unreadable, "matched_credentials": per.len()});
+        "credentials_unreadable": unread.len(), "unread": unread,
+        "matched_credentials": per.len()});
     if per.is_empty() {
         return (answer, 0);
     }
