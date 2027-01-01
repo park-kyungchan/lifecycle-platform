@@ -2,7 +2,8 @@
 """PC battery guard: at <= LIMIT % without mains (two readings), hold the PC and stop PC checks.
 
 ap-battery-guard          reads the PC's battery every minute; at <= LIMIT % without mains (two readings)
-                          it acts and returns to watching.
+                          it acts and returns to watching. Every reading also writes contact.json: when the
+                          PC was last asked, when it last answered and its last absence (`ap status pc`).
 ap-battery-guard check    one reading and a dry validation of the hold action, no effect.
 
 Acting:
@@ -13,6 +14,7 @@ Acting:
 
 Lifting the hold requires the owner's word.
 """
+import calendar
 import errno
 import fcntl
 import json
@@ -38,6 +40,8 @@ READ_CMD = (
     "/sys/class/power_supply/BAT1/energy_now "
     "/sys/class/power_supply/BAT1/energy_full "
     "/sys/class/power_supply/BAT1/power_now"
+    # A boot id that cannot be read must not turn a good battery reading into none.
+    " && { cat /proc/sys/kernel/random/boot_id 2>/dev/null || true; }"
 )
 SSH_PC = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "apcheck@ap-checks"]
 EXCLUDED_PATH_TOKENS = ("edu-", "academy", "studio", "phone")
@@ -59,6 +63,8 @@ OFF_CONFIRM_READS = 4
 OFF_CONFIRM_SLEEP_SECONDS = 20
 OFF_CONFIRM_SECONDS = 60
 INCIDENT_COOLDOWN_SECONDS = 600
+# So long without an answer is an absence of the PC; so long without a question, nobody watched.
+CONTACT_GAP_SECONDS = 300
 # A shutdown command that failed disturbed nobody and the battery is nearly empty: try again soon.
 SHUTDOWN_RETRY_SECONDS = 120
 # Windows ERROR_SHUTDOWN_IN_PROGRESS (1190); WSL truncates exit codes to 8 bits (1190 & 0xff == 166).
@@ -71,6 +77,14 @@ _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
 _TARGET_PATH_RE = re.compile(r"[A-Za-z0-9._/-]+")
 _PANE_ID_RE = re.compile(r"\A[A-Za-z0-9:._][A-Za-z0-9:._-]*\Z")
 _REQUEST_ID_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
+_BOOT_ID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+STAMP = "%Y-%m-%dT%H:%M:%SZ"
+
+# What contact.json holds (read at the first reading, then kept here), whether its last write failed, and the
+# boot id of the last answer. `ap status pc` reads the file; no decision of the guard reads any of them.
+_contact = None
+_contact_failed = False
+_boot_id = None
 
 
 def state_dir():
@@ -83,6 +97,10 @@ def lock_path():
 
 def state_path():
     return os.path.join(state_dir(), "state.json")
+
+
+def contact_path():
+    return os.path.join(state_dir(), "contact.json")
 
 
 def log_path():
@@ -221,11 +239,15 @@ def load_state(path=None):
 
 def save_state(state, path=None):
     """Atomically write incident state via temp file + fsync + os.replace."""
-    target = state_path() if path is None else path
+    write_whole(state, state_path() if path is None else path)
+
+
+def write_whole(value, target):
+    """Write `value` as JSON to `target` via temp file + fsync + os.replace, so a reader sees the old or the new."""
     parent = os.path.dirname(os.path.abspath(target))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    payload = (json.dumps(state, sort_keys=True) + "\n").encode("utf-8")
+    payload = (json.dumps(value, sort_keys=True) + "\n").encode("utf-8")
     fd, tmp_path = tempfile.mkstemp(prefix=".state.", suffix=".tmp", dir=parent)
     try:
         try:
@@ -376,16 +398,97 @@ def read_target_file(target_path: str) -> tuple[str, str]:
 
 
 def read_battery():
+    global _boot_id
+    _boot_id = None
     try:
         r = subprocess.run(SSH_PC + [READ_CMD], capture_output=True, text=True, timeout=30)
         if r.returncode != 0:
             return None
-        a, c, e, f, p = (int(x) for x in r.stdout.split())
+        words = r.stdout.split()
+        boot_id = words.pop() if len(words) == 6 and _BOOT_ID_RE.fullmatch(words[5]) else None
+        a, c, e, f, p = (int(x) for x in words)
         if a not in (0, 1) or not 0 <= c <= 100:
             return None
+        _boot_id = boot_id
         return a, c, e, f, p
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
+
+
+def stamp(seconds):
+    return time.strftime(STAMP, time.gmtime(seconds))
+
+
+def seconds_of(text):
+    """The seconds since 1970 of a stamp, None for anything else."""
+    try:
+        return calendar.timegm(time.strptime(text, STAMP))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def load_contact():
+    """What contact.json holds; a file that is missing or broken is a fresh start."""
+    try:
+        with open(contact_path(), "rb") as fh:
+            data = json.loads(fh.read(MAX_STATE_BYTES))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def next_contact(before, reading, boot_id, now):
+    """contact.json after one reading at `now`: when the PC was asked, when it answered and its last absence.
+
+    `watching_since` is the start of the present row of questions with less than CONTACT_GAP_SECONDS between them.
+    An absence begins at the last answer, but never before it: what nobody watched is not called an absence.
+    """
+    asked = seconds_of(before.get("asked_at"))
+    since = seconds_of(before.get("watching_since"))
+    if asked is None or since is None or not 0 <= now - asked < CONTACT_GAP_SECONDS:
+        since = now
+    gap = before.get("last_gap")
+    contact = {
+        "asked_at": stamp(now),
+        "watching_since": stamp(since),
+        "answered_at": before.get("answered_at"),
+        "boot_id": before.get("boot_id"),
+        "battery": before.get("battery"),
+        "mains": before.get("mains"),
+        "last_gap": gap if isinstance(gap, dict) else None,
+    }
+    if reading is None:
+        return contact
+    answered = seconds_of(before.get("answered_at"))
+    silent_from = since if answered is None else max(answered, since)
+    if now - silent_from >= CONTACT_GAP_SECONDS:
+        known = bool(boot_id and before.get("boot_id"))
+        contact["last_gap"] = {
+            "from": stamp(silent_from),
+            "to": stamp(now),
+            "restarted": boot_id != before["boot_id"] if known else None,
+        }
+    contact.update(answered_at=stamp(now), boot_id=boot_id, battery=reading[1], mains=reading[0] == 1)
+    return contact
+
+
+def heard(reading):
+    """Write down that the PC was asked and whether it answered; give the reading back as it came."""
+    global _contact, _contact_failed
+    try:
+        if _contact is None:
+            _contact = load_contact()
+        _contact = next_contact(_contact, reading, _boot_id, int(time.time()))
+        write_whole(_contact, contact_path())
+        _contact_failed = False
+    except Exception as exc:  # whatever fails here, the guard goes on guarding
+        if not _contact_failed:
+            _contact_failed = True
+            try:
+                say(f"contact not written: {type(exc).__name__}")
+            except OSError:
+                pass
+    return reading
 
 
 def build_hold_body(verb, now=None, request_id=None):
@@ -689,7 +792,7 @@ def main(argv=None):
                 capacity = None
                 cooldown_logged = False
                 while True:
-                    reading = read_battery()
+                    reading = heard(read_battery())
                     if reading is None:
                         if last != "off":
                             say("PC does not answer")
@@ -754,7 +857,7 @@ def main(argv=None):
                 limit = state.get("limit", base_limit)
                 say("resuming active incident %s" % state["request_id"])
                 if not state.get("shutdown_asked"):
-                    resumed_reading = read_battery()
+                    resumed_reading = heard(read_battery())
                     if resumed_reading is not None:
                         if resumed_reading[0] == 1:
                             say(
@@ -832,7 +935,7 @@ def main(argv=None):
                 logged_unreadable = False
                 reading = None
                 for attempt in range(confirm_polls):
-                    reading = read_battery()
+                    reading = heard(read_battery())
                     if reading is not None:
                         break
                     if not logged_unreadable:
@@ -922,7 +1025,7 @@ def main(argv=None):
             ended = False
             for poll in range(CANCEL_POLLS):
                 time.sleep(CANCEL_SLEEP_SECONDS)
-                reading = read_battery()
+                reading = heard(read_battery())
                 if reading is None:
                     if not logged_cancel_unreadable:
                         say("battery unreadable during shutdown countdown; continuing to poll for mains return")
@@ -953,7 +1056,7 @@ def main(argv=None):
             failed_reads = 0
             reading = None
             for attempt in range(OFF_CONFIRM_READS):
-                reading = read_battery()
+                reading = heard(read_battery())
                 if reading is not None:
                     break
                 failed_reads += 1
