@@ -2173,7 +2173,7 @@ class RunbooksTest(unittest.TestCase):
         self.assertIn(
             "followed by a stranger on 2027-01-01 on an empty machine with invented stores: "
             "steps 1, 3 to 10 and 13 as written in 10 minutes; the delivery of step 14 was refused; "
-            "2, 11, 12 and the real sizes still not shown",
+            "2, 11, 12 and the real sizes still not shown; steps 1, 7, 9, 10 and 13 changed since",
             text,
         )
         self.assertNotIn("not yet proven as a whole", text.lower())
@@ -2448,6 +2448,23 @@ class RunbooksTest(unittest.TestCase):
         self.assertNotEqual(exp_pos, -1, "Step 10 must export backup-recipient.asc with gpg --armor --export")
         self.assertIn("/etc/agent-platform/backup-recipient.asc", b3)
         self.assertLess(exp_pos, rm_pos, "backup-recipient.asc export must precede rm -rf -- \"$W\"")
+        with tempfile.TemporaryDirectory(prefix="test-recover-b3-") as td:
+            root = Path(td); bins, w_dir, etc_ap, var_ont, shm = (root / n for n in ("bin", "w", "etc", "ont", "shm"))
+            for d in (bins, w_dir / "g", etc_ap, var_ont / "v2", shm, root / "engine/scripts", root / "scripts"): d.mkdir(parents=True)
+            (var_ont / "v2/backend.json").write_text("{}\n"); (w_dir / "f.tar").write_bytes(b"keep")
+            for rel in ("engine/scripts/install-ont.sh", "scripts/install-ap.sh", "scripts/install-content.sh"): (root / rel).write_text("exit 0\n")
+            for name, rc in (("git", 0), ("ont", 1), ("ap", 0), ("gpg", 0), ("gpgconf", 0), ("mkdir", 0), ("zstd", 0), ("tar", 0)):
+                p = bins / name; p.write_text(f"#!/bin/sh\nexit {rc}\n"); p.chmod(0o755)
+            b3_sub = b3.replace("/var/lib/ontology-platform/ont", str(var_ont)).replace("/var/tmp/ap", str(root / "ap")).replace("/etc/agent-platform", str(etc_ap)).replace("/dev/shm", str(shm))
+            with self.subTest("steps-9-10"):
+                cp_b3 = subprocess.run(["bash", "-c", b3_sub], cwd=root, env={"PATH": f"{bins}:/usr/bin:/bin", "HOME": str(root), "W": str(w_dir)}, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                self.assertTrue(cp_b3.returncode != 0 and (w_dir / "f.tar").is_file(), (cp_b3.returncode, (w_dir / "f.tar").exists()))
+            cmds = [c.replace("<set>", "s") for c in re.findall(r"`([^`]+)`", (REPO_ROOT / "docs/runbooks/recover-services.md").read_text(encoding="utf-8").split("\n## 3. ", 1)[1].split("\n## ", 1)[0]) if re.search(r"\$\{?[UKW]\b", c) and " " in c]
+            self.assertGreaterEqual(len(cmds), 3)
+            for cmd in cmds:
+                for var in sorted(set(re.findall(r"\$\{?([UKW])\b", cmd))):
+                    with self.subTest(cmd=cmd, var=var):
+                        self.assertNotEqual(subprocess.run(["bash", "-c", cmd], env={"PATH": f"{bins}:/usr/bin:/bin", "U": "/x", "K": "/x", "W": "/x", var: ""}, stdin=subprocess.DEVNULL, capture_output=True).returncode, 0)
         m_reset = re.search(r"^Reset after a partial failure[^`\n]*`([^`\n]+)`", text, flags=re.M)
         self.assertIsNotNone(m_reset, "partial-failure reset command missing in recover-host.md")
         reset_cmd = m_reset.group(1)
