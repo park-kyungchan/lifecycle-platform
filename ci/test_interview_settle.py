@@ -102,7 +102,7 @@ class Settle(unittest.TestCase):
         (self.dir / "r.json").write_text(json.dumps(round_), encoding="utf-8")
         (self.dir / "r.html").unlink(missing_ok=True)
         if page:
-            (self.dir / "r.html").write_text(f"the page of {MODULE.digest_of(round_)} {'' if page is True else page}", encoding="utf-8")
+            (self.dir / "r.html").write_text(f"the page of {MODULE.digest_of(MODULE.spoken(round_))} {'' if page is True else page}", encoding="utf-8")
         if beside is not None:
             (self.dir / "b.json").write_text(json.dumps(beside), encoding="utf-8")
             options = (*options, "--beside", self.dir / "b.json")
@@ -679,8 +679,11 @@ class Settle(unittest.TestCase):
     # What is expected of an answer and what came of it stand on the criterion that rests on it (DESIGN-B-5).
     # spec: specs/ap/interview.md#R24
     def test_the_thread_says_what_came_of_an_answer_or_that_nothing_rests_on_it(self):
-        self.settle(tea_round(), pasted(tea_round(), ("Q1", "(2) no"), ("C1", "맞음"), ("C2", "맞음")))
+        round_ = tea_round()
+        round_["questions"][0]["against"] = "none"
+        self.settle(round_, pasted(MODULE.spoken(round_), ("Q1", "(2) no"), ("C1", "맞음"), ("C2", "맞음")))
         out = self.command("thread", f"{INTENT}-r1-Q1")
+        self.assertRegex(out, r"seen: .*추천에 반대되는 점: 이 안에 반대되는 점을 아무도 찾지 못했습니다")
         self.assertIn("no criterion rests on this answer", out)
         found = {key: row["id"] for key, row in self.criteria().items()}
         self.assertIn("  result: not checked yet", self.command("thread", f"{INTENT}-r1-C1"))

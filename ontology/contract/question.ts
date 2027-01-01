@@ -17,9 +17,9 @@
  *
  * A ROW
  *   on          the kinds of item that have it: question, proposal, criterion, whole (his words on the whole round).
- *   name        its name in r<N>.json, when the round file holds it; else null.
- *   property    its property of the object type `question`. "seen" is shared: every labelled row that has no property of its
- *               own stands there as "label: value", so what he saw is kept whole. null: kept nowhere (a heading, a mark).
+ *   name        its name in r<N>.json, when the round file holds it; else null. `example`: what `interview form` prints there.
+ *   property    its property of the object type `question`. "seen" is shared: a labelled row without a property of its own stands
+ *               there as "label: value", so what he saw is kept whole. null: kept nowhere (a heading, a mark).
  *   type, max   as ontology/work.schema.json writes them; max counts bytes, Korean three to a letter. The engine bounds no
  *               list, so scripts/interview does. Both are left out with "seen" and null, but for a max of the text itself.
  *   restricted  true for everything that can hold text of a round or a person. Else a reason why it cannot: build.ts refuses
@@ -29,8 +29,8 @@
  *   fill        who fills it: round (the round file), answer (the copied text), reading (the readings file), program.
  *   need        true: every round has it. "check": `interview check` alone asks for it. "design": the same, for design and plan.
  *   option      true: its value is the index of an option, or a list of them; `none` says the words for the value "none".
+ *   empty       what he reads where the maker left it empty or wrote only nothing, none or 없음; leaving the member out is no value.
  *   leans       true: it leans him, so a question to answer first hides it until he has answered.
- *   example     what `interview form` prints for it.
  *
  * WHAT A FIELD CANNOT DO HERE
  *   What is expected of an answer, until when, and what came of it have no row: decision.question and criterion.questions hold them.
@@ -41,7 +41,7 @@
 export type Kind = "question" | "proposal" | "criterion" | "whole";
 export type Row = {
   on: Kind[]; name: string | null; property: string | null; type?: unknown; max?: number; restricted?: true | string;
-  label: string | null; fill: "round" | "answer" | "reading" | "program"; need?: true | "check" | "design"; option?: true; none?: string; leans?: true; example?: unknown;
+  label: string | null; fill: "round" | "answer" | "reading" | "program"; need?: true | "check" | "design"; option?: true; none?: string; empty?: string; leans?: true; example?: unknown;
   description: string; since: number;
 };
 
@@ -79,8 +79,8 @@ export const FIELDS: Row[] = [
     description: DEFAULT, since: 42 },
   { on: ["question"], name: "because", property: "seen", label: "추천하는 까닭", fill: "round", leans: true, example: "why we recommend it",
     description: "Our reason for the recommendation.", since: 66 },
-  { on: ["question"], name: "against", property: "seen", label: "추천에 반대되는 점", fill: "round", need: "check", leans: true, example: "what speaks against it",
-    description: "What speaks against the option we recommend: its cost, or when the other one is better.", since: 66 },
+  { on: ["question"], name: "against", property: "seen", label: "추천에 반대되는 점", fill: "round", need: "check", leans: true, empty: "이 안에 반대되는 점을 아무도 찾지 못했습니다", example: "what speaks against it",
+    description: "What speaks against the option we recommend: its cost, or when the other one is better. Empty when nobody found anything.", since: 66 },
   { on: ["question"], name: "now", property: "seen", label: "지금까지는", fill: "round", need: "check", option: true, none: "따로 정해 둔 것이 없었습니다", example: 1,
     description: "Which option is today's way, by its index, or \"none\"; of a question without options the value until now.", since: 66 },
   { on: ITEMS, name: "by", property: "seen", label: "제안한 이", fill: "round",

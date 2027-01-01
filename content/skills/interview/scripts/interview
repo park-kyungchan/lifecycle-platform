@@ -143,6 +143,15 @@ def signed(round_):
     return wrote
 
 
+def spoken(round_):
+    """The round as he reads it: a field that was left empty, or holds one of these words alone, says in words that nothing was found."""
+    def said_(row, item):
+        value = item.get(row["name"])
+        return row["empty"] if isinstance(value, str) and one(value).lower() in ("", "nothing", "none", "없음") else value
+    return {**round_, **{kind: [{**item, **{row["name"]: said_(row, item) for row in rows(KIND[kind], fill="round") if row.get("empty") and row["name"] in item}}
+                                for item in round_[kind]] for kind in KINDS if round_.get(kind)}}
+
+
 FIRST_AT_MOST = 5
 STAGES = ("intent", "design", "plan")
 FAMILIES = ("claude", "agy")
@@ -281,7 +290,7 @@ def proof_faults(round_, folder):
             place = f"{kind}/{item.get('id')}"
             for row in rows(KIND[kind], need="check"):
                 value = item.get(row["name"])
-                if value is None or (isinstance(value, str) and not value.strip()):
+                if value is None or (isinstance(value, str) and not value.strip() and not row.get("empty")):
                     faults.append(f"{row['name']}_missing@{place}: every question of a new round says it (interview form)")
                 elif row.get("option") and not (row.get("none") and value == "none") and item.get("options") is not None and not option_of(item, value):
                     faults.append(f"{row['name']}_malformed@{place}: the index of an option from 0, a rising list of them, or none")
@@ -325,12 +334,12 @@ def load(path, proof=False):
         wrote = signed(round_)
     if proof and isinstance(round_, dict):
         unproved = proof_faults(round_, Path(path).resolve().parent)
-        faults += unproved + (bound_faults(round_) if faults or unproved else length_faults(round_, path))
+        faults += unproved + (bound_faults(round_) if faults or unproved else length_faults(spoken(round_), path))
     if faults:
         raise Refused("\n".join(faults))
     if wrote:
         Path(path).write_text(json.dumps(round_, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    return round_
+    return spoken(round_)
 
 
 def digest_of(round_):

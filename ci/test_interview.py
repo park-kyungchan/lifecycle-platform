@@ -100,7 +100,8 @@ class Check(Case):
             "now_missing@questions/1-1": lambda r: r["questions"][0].pop("now"),
             "now_malformed@questions/1-1": lambda r: r["questions"][0].update(now=2),
             "now_malformed@questions/1-2": lambda r: r["questions"][1].update(now="a way of old"),
-            "against_missing@questions/1-4": lambda r: r["questions"][3].update(against=" "),
+            "against_missing@questions/1-4": lambda r: r["questions"][3].pop("against"),
+            "against_missing@questions/1-1": lambda r: r["questions"][0].update(against=None),
             "proposer_unknown@questions/1-1": lambda r: r["questions"][0].update(by="somebody"),
             "too_long@1-1: seen has": lambda r: r["questions"][0].update(why="가" * 1400, because="나" * 1400, shows=["다" * 700, "라" * 700]),
             "too_long@all: text has": lambda r: r.update(title="가" * 400),
@@ -294,6 +295,26 @@ console.log(JSON.stringify([Interview.changes(), Interview.pressed('1-1'), Inter
         for index, key in enumerate(("1-1", "1-2", "1-3")):
             self.assertIn(f"지금까지는: {out[index]['now']}", made[f"{self.form['id']}-r1-{key}"]["row"]["seen"])
         self.assertIn("추천에 반대되는 점: what speaks against it", made[f"{self.form['id']}-r1-1-4"]["row"]["seen"])
+
+    # spec: specs/ap/interview.md#R37
+    def test_he_reads_in_words_that_nobody_found_anything_against_it(self):
+        said, design = "이 안에 반대되는 점을 아무도 찾지 못했습니다", self.dir / "design.html"
+        design.write_text("<!-- interview -->", encoding="utf-8")
+        for value in ("", " ", "nothing", "None", "없음"):
+            with self.subTest(value):
+                path = self.round(lambda r: [q.update(against=value) for q in r["questions"]])
+                self.assertEqual(run("check", path)[::2], (0, ""))
+                self.assertEqual({q["against"] for q in json.loads(path.read_text(encoding="utf-8"))["questions"]}, {value})
+                self.assertEqual(run("page", path, design)[0], 0)
+                round_ = MODULE.load(path)
+                self.form = round_
+                shown = json.loads(self.node("console.log(JSON.stringify(Interview.parts('1-1').filter(p => p.name === 'against').map(p => [p.text, p.value])));"))
+                self.assertEqual(shown, [[said, said]])
+                self.assertNotIn("against", json.loads(self.node("console.log(JSON.stringify(Interview.parts('1-4').map(p => p.name)));")))
+                made = MODULE.rows_of(round_, MODULE.Untouched(round_), {}, "", None, None, [])
+                self.assertIn(f"추천에 반대되는 점: {said}", made[f"{round_['id']}-r1-1-1"]["row"]["seen"])
+        for value in ("nothing but its price", "none.", "없음 (값만 빼고)"):  # his reader judges these, no program
+            self.assertEqual(MODULE.load(self.round(lambda r: r["questions"][0].update(against=value)))["questions"][0]["against"], value)
 
     # spec: specs/ap/interview.md#R9
     def test_words_beside_a_default_that_he_did_not_press_are_not_his_tick(self):
