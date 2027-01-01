@@ -36,7 +36,7 @@ PY
 
 `$A/roles.json` is in no repository and no copy: take `deploy/roles.json` and add `attest_verifier` and `academy_runner` to `uid:0` (mode 0644). Then `install -m 644 host/etc/agent-platform/backup-academy.json /etc/agent-platform/`.
 
-Read back: the block says `equal` and `"ok":true`. It counts the tables of `academy` itself against the dump's own counts, before the marker stands, because a function called through `ont` adds a row to `fn_calls`. At `DIFFERS`, or when the dump holds no `academy.counts.json`, the block stops and writes no marker: take the next older dump. `ap-pg restore` wants an empty database, so the Lead first drops `academy` (part 7, step 5), which then holds this failed copy alone.
+Read back: the block says `equal` and `"ok":true`. It counts the tables of `academy` itself against the dump's own counts, before the marker stands, because a function called through `ont` adds a row to `fn_calls`. At `DIFFERS`, or when the dump holds no `academy.counts.json`, the block stops and writes no marker: stop and give the Lead the two counts. The newer dump stays on the remote. Whether it holds after all, or the next older one is taken, is the Lead's decision; `ap-pg restore` wants an empty database, so for another dump the Lead first drops `academy`, which holds this failed copy alone: `docker exec --user postgres ap-pg psql -U postgres -c 'DROP DATABASE academy WITH (FORCE)'`.
 
 ## 3. Work, private rows and host settings
 
@@ -49,7 +49,7 @@ Read back: the block says `equal` and `"ok":true`. It counts the tables of `acad
 
 ## 4. The programs
 
-Each by its own installer, effects off: `scripts/gang-a-install` and `scripts/install-edu-ops.sh` of academy-tools, `deploy/install` of studio, `deploy/install.sh` of learning, `tools/install_host.sh` and `tools/install_agent.sh` of phone-harness-workspace, the observatory release of kcpalantir-dashboard, the LINE gateway from the set `small`. Then `tailscale serve` for each page and the funnel for `/line/webhook` and `/line/media` alone.
+Each by its own installer, effects off: `scripts/gang-a-install` and `scripts/install-edu-ops.sh` of academy-tools, `deploy/install` of studio, `deploy/install.sh` of learning, `tools/install_host.sh` and `tools/install_agent.sh` of phone-harness-workspace, the observatory release of kcpalantir-dashboard, the LINE gateway from the set `small`. What acts on people (the teacher's runner, the LINE gateway, the phone) is switched on last, one by one, with group E and by its own installer, after the owner has seen its page or a test message; write each into the store, because the check of part 6 does not name these units. Then `tailscale serve` for each page and the funnel for `/line/webhook` and `/line/media` alone.
 
 ## 5. The timers, group by group
 
@@ -78,14 +78,3 @@ A name without an ending is a timer. In no group: `ap-pg.service` is enabled sin
 ## 6. Done
 
 Reboot once. Then `systemctl --failed` is empty or each line has a reason, `systemctl list-unit-files 'ap-*' 'ont-*' --state=enabled` names the units of the table and `ap-pg.service` and no other, `ap status --brief` answers, the next hourly backup is on the remote, and the next merge is delivered by the timer.
-
-## 7. Instead of a bare machine: an image of the old host
-
-Not done by anybody, and whether the provider has an image and a rescue system was not read. An image brings the sign-ins back, and with them everything that acts. Started as it is, `ont-backup.timer` (`Persistent=true`) uploads the old store under the present time, so the newest name on the remote is the oldest data, and `ap-merge.timer` runs after a minute.
-
-1. Before the image is restored, on another machine with steps 1-2 of `recover-host.md`: write down the newest `pg-hot-*` and `pg-academy-*`. From here on those two names are fetched, never "the newest".
-2. In the provider's rescue system, the disk mounted at `$R`: `systemctl --root="$R" get-default` (write it down), then `systemctl --root="$R" set-default rescue.target`. Where that cannot be done before the first start, do not use the image.
-3. Start it. Only the rescue shell on the console comes up, without network. Disable every unit of the table in part 5 and every unit of the programs (part 4): `cd /etc/systemd/system && systemctl disable $(ls ap-*.timer ont-*.timer) ap-battery-guard.service ap-observatory-page.service`, and the same for what `ls multi-user.target.wants timers.target.wants sockets.target.wants` still shows of them. `ap-pg.service` stays. Set the old default target again and reboot.
-4. The work store: the named `pg-hot-*` by `docs/runbooks/ap-pg.md`, "Hot restore procedure", step 2, schema by schema. Not by "Restore a dump": that one is for a full dump only.
-5. The Academy store: `scripts/ap-pg dump-private` keeps what the image held; then `docker exec --user postgres ap-pg psql -U postgres -c 'DROP DATABASE academy WITH (FORCE)'`, since `ap-pg restore` takes only an empty database, and part 2 with the named file, without its first `test`: the marker stands already and is written again the same.
-6. Then parts 1, 5 and 6 as on a bare machine.

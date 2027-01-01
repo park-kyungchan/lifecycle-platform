@@ -1,7 +1,7 @@
 # Recover the host on a bare machine
 
 Status: **proven on 2026-12-22 up to step 10 in 13 minutes on an empty cloud machine; steps 4-5, 7 (`ap-pg restore`, no manual role) and 13 changed since (step 7 proven only by the drill); steps 11 to 14 not yet**.
-- **OWNER (before step 1):** new Ubuntu 24.04 VM (2+ CPU, 8 GB RAM, 100 GB disk; in this Google project a VM gets no outside address: create it with `--no-address` and reach it by `gcloud compute ssh --tunnel-through-iap` with OS Login); remove the old node in Tailscale; revoke the old host's GitHub, Google, Anthropic, and Cloudflare tokens. **Prove that the old host is off** (its panel says stopped) before step 11: two hosts that both write make two "newest" backups. If the provider has an image of the old host, read `docs/runbooks/recover-services.md`, part 7, **before anybody starts it**: started as it is, it wakes every timer and uploads its old store as the newest backup.
+- **OWNER (before step 1):** new Ubuntu 24.04 VM (2+ CPU, 8 GB RAM, 100 GB disk; in this Google project a VM gets no outside address: create it with `--no-address` and reach it by `gcloud compute ssh --tunnel-through-iap` with OS Login); remove the old node in Tailscale; revoke the old host's GitHub, Google, Anthropic, and Cloudflare tokens. **Prove that the old host is off** (its panel says stopped) before step 11: two hosts that both write make two "newest" backups. If the provider has an image of the old host, **nobody starts it**: it would wake every timer, and its old data would become the newest backup and the newest copies. No way to use one is written yet.
 
 ## Steps 1-5: fetch and verify the newest hot backup
 ```bash
