@@ -19,6 +19,13 @@ use std::{
 };
 
 const SCHEMA: &str = include_str!("../../../ontology/work.schema.json");
+
+/// The version of that schema: it stands there alone, so a new version changes no test.
+fn schema_version() -> i64 {
+    let schema: serde_json::Value = serde_json::from_str(SCHEMA).unwrap();
+    schema["version"].as_i64().unwrap()
+}
+
 /// 2026-11-17T12:00:00Z.
 const NOW: u64 = 1_794_916_800;
 
@@ -1080,7 +1087,7 @@ fn r4_the_time_and_the_schema_are_the_first_answers_of_the_store() {
     let v = run(&mut f, &Call::Overview);
     // The fake's clock moves with every answer: the first one is the verb's `at`.
     assert_eq!(v["at"], "2026-11-17T12:00:00Z");
-    assert_eq!(v["schema"], 65);
+    assert_eq!(v["schema"], schema_version());
     let first_schema = v["schema"].clone();
     let members: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(
@@ -1854,11 +1861,12 @@ fn r17_the_overview_text_is_one_golden_text() {
     let mut f = fixture();
     let v = run(&mut f, &Call::Overview);
     let text = text_of(&Call::Overview, &v);
-    assert_eq!(text, GOLDEN, "{text}");
+    let golden = GOLDEN.replace("<schema version>", &schema_version().to_string());
+    assert_eq!(text, golden, "{text}");
     assert!(text.is_ascii());
 }
 const GOLDEN: &str = "\
-status 2026-11-17T12:00:00Z schema work@65
+status 2026-11-17T12:00:00Z schema work@<schema version>
 NEEDS THE LEAD
 finding f-urgent: Summary of f-urgent.
 unit u-stop: ci_failed
@@ -1989,7 +1997,13 @@ fn r17_the_text_stays_within_80_lines_and_says_what_it_cut() {
     assert!(text.ends_with("DELIVERY\nunreadable\n"), "{text}");
     assert_eq!(
         text.lines().next(),
-        Some("status 2026-11-17T12:00:00Z schema work@65")
+        Some(
+            format!(
+                "status 2026-11-17T12:00:00Z schema work@{}",
+                schema_version()
+            )
+            .as_str()
+        )
     );
 }
 
