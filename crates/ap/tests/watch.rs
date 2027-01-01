@@ -7498,7 +7498,7 @@ fn transcripts_hit_names_path_and_line_never_the_text() {
     let size = std::fs::metadata(&rec).unwrap().len();
     assert_eq!(
         f.state()["transcripts"],
-        json!({rec.clone(): {"length": size, "lines": 3, "hits": [[3, "github_token"]], "forms": 2}})
+        json!({rec.clone(): {"length": size, "lines": 3, "hits": [[3, "github_token"]], "forms": 3}})
     );
     // No byte of the line, of the value or of a digest of either is anywhere.
     let all = everything(&f, &v);
@@ -7531,7 +7531,7 @@ fn transcripts_hit_names_path_and_line_never_the_text() {
     );
     assert_eq!(
         f.state()["transcripts"][&rec],
-        json!({"length": 16, "lines": 1, "hits": [], "forms": 2})
+        json!({"length": 16, "lines": 1, "hits": [], "forms": 3})
     );
     // A directory of a root that cannot be listed makes the detector unreadable (unless the tests
     // run with a capability that lists it anyway).
@@ -7720,9 +7720,9 @@ fn transcripts_oauth_code_inside_base64_is_no_hit() {
     assert_eq!(
         next.state,
         json!({
-            image.clone(): {"length": image_size, "lines": 2, "hits": [], "forms": 2},
-            pasted.clone(): {"length": pasted_size, "lines": 1, "hits": [[1, "oauth code"]], "forms": 2},
-            clean.clone(): {"length": clean_size, "lines": 1, "hits": [], "forms": 2},
+            image.clone(): {"length": image_size, "lines": 2, "hits": [], "forms": 3},
+            pasted.clone(): {"length": pasted_size, "lines": 1, "hits": [[1, "oauth code"]], "forms": 3},
+            clean.clone(): {"length": clean_size, "lines": 1, "hits": [], "forms": 3},
         })
     );
     // A record that does not fit in what is left of the bound keeps its entry unread; a clean
@@ -7732,7 +7732,7 @@ fn transcripts_oauth_code_inside_base64_is_no_hit() {
     assert_eq!(kept.state[&image], prior[&image]);
     assert_eq!(kept.state[&pasted], prior[&pasted]);
     let mut clean_now = prior[&clean].clone();
-    clean_now["forms"] = json!(2);
+    clean_now["forms"] = json!(3);
     assert_eq!(kept.state[&clean], clean_now);
     // Once judged again, an entry with the current forms version is not read again.
     let after = scan(&home, now, Some(&next.state), 1 << 20).unwrap();
@@ -7794,7 +7794,7 @@ fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {
     let len = |n: usize| json!(clean.len() * n);
     assert_eq!(
         f.state()["transcripts"][&rec],
-        json!({"length": len(2), "lines": 2, "hits": [], "forms": 2})
+        json!({"length": len(2), "lines": 2, "hits": [], "forms": 3})
     );
     // The first line rewritten in place, the size unchanged: the record is not read.
     std::fs::write(&rec, format!("{dirty}{clean}")).unwrap();
@@ -7819,7 +7819,7 @@ fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {
     let size = std::fs::metadata(&rec).unwrap().len();
     assert_eq!(
         f.state()["transcripts"][&rec],
-        json!({"length": size, "lines": 4, "hits": [[4, "oauth code"]], "forms": 2})
+        json!({"length": size, "lines": 4, "hits": [[4, "oauth code"]], "forms": 3})
     );
     // A line not yet ended by a line feed is not scanned; once ended, it is line 5.
     append_record(&rec, "{\"m\":\"tail", now + 180);
@@ -7864,7 +7864,7 @@ fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {
     let a = write("a.jsonl", 3, now - 10);
     let b = write("b.jsonl", 3, now - 20);
     let c = write("c.jsonl", 3, now - 30);
-    let entry = |n: u64| json!({"length": 20 * n, "lines": n, "hits": [], "forms": 2});
+    let entry = |n: u64| json!({"length": 20 * n, "lines": n, "hits": [], "forms": 3});
     let first = scan(&home, now, None, 100).unwrap();
     assert_eq!(first.read, 100);
     assert_eq!(
@@ -8502,6 +8502,42 @@ fn transcripts_google_client_secret_is_a_hit_and_its_prefix_alone_is_none() {
     for leak in [secret.clone(), "Gs6Marker".to_owned(), sha(&secret)] {
         assert!(!all.contains(&leak), "leaked: {leak}");
     }
+}
+
+// spec: specs/ap/watch.md#R50
+// spec: specs/ap/watch.md#R54
+#[test]
+fn transcripts_google_refresh_and_rclone_clients() {
+    use ap::watch::record_scan::{GOOGLE_REFRESH, form, signature};
+    let tok = ["1", "//", "0", &"Gr4Marker".repeat(4)].concat();
+    let cid = ["1234567890", "-Sy9Client", "A1.apps.googleusercontent.com"].concat();
+    let sa = "1122334455-Sy9ClientSA";
+    assert!(form(format!("{tok} {}", github_secret()).as_bytes()) == Some("github_token"));
+    let mut f = F::quiet();
+    let put = |n, l: &str, d| put_record(&f, &format!(".claude/projects/{n}"), l, f.now() - d);
+    let r1 = put("1.jsonl", &format!("{cid} {sa} {tok}\n"), 60);
+    let r2 = put("2.jsonl", &format!("0{cid} {cid}x {cid}.z {tok}\n"), 90);
+    let v = f.pass();
+    let sig = |r: &str| k("transcripts", &signature(GOOGLE_REFRESH, r));
+    f.file("/proc/self/status", "file", Some("Uid:\t0\t0\t0\t0\n"));
+    let creds = credentials_dir(&f);
+    set_policy(&mut f, json!({"accounts": {}}));
+    let no_c = Option::is_none(&triage(&mut f, &creds).0["findings"][0].get("clients"));
+    let rc = f.home.join(".config/rclone/rclone.conf");
+    let z = format!("[z-drive]\nclient_id = {cid}\ntoken = {{\"refresh_token\":\"{tok}\"}}\n");
+    let a = format!("[a.drive]\nclient_id = {cid}\n[m]\nclient_id = 9876543210-Sy9ClientB2\n");
+    let s = format!("{z}{a}[g]\nservice_account_credentials = {{\"client_id\":\"{sa}\"}}\n");
+    put_file(&rc, &s);
+    let (tv, ex) = triage(&mut f, &creds);
+    let (f0, f1) = (&tv["findings"][0], &tv["findings"][1]);
+    assert!(v["opened"] == json!([sig(&r1), sig(&r2)]) && no_c && f1.get("clients").is_none());
+    assert!(ex == 0 && f0["finding"] == sig(&r1) && f0["clients"] == json!(["a.drive", "z-drive"]));
+    assert!(tv["matched_credentials"] == 1 && tv["credentials_read"] == 1 && f0["matches"] == 1);
+    let lbl = format!("{}#z-drive.token.refresh_token", rc.display());
+    assert!(f.findings.len() == 3 && f.finding(&k("triage", &lbl))["severity"] == "urgent");
+    let all = format!("{v}\n{}\n{:?}", everything(&f, &tv), f.batches.borrow());
+    let no = |s: &str| !all.contains(s);
+    assert!(no("Gr4Marker") && no("Sy9Client") && no(&sha(&tok)) && no(&sha(&cid)));
 }
 
 // ---- The detector `storage` (R52).
