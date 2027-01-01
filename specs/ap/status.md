@@ -12,7 +12,8 @@ What a word, a rule or a refusal code means is answered by `ap explain` (`specs/
   `--all` with a key or another form, a key that is empty, over 512 bytes, begins with `-` or holds a control character are refused `usage` (field `args`, exit 2) before any call to the store; the retired `--term` is refused so too, and the refusal's `detail` names `ap explain <word>`.
   The verb reads no standard input.
 - R2: The verb calls the store only with `get`, `search`, `aggregate`, `read` (for `intent_shown`, `specs/ap/intent.md` R18;
-  the door service admits no `read`, so there the single calls answer), `render` and `log` (by `--indicators` and `--wait --since-seq` only), applies no action and writes no file, whatever its arguments (the wait of R23 to R33 also reads a policy file, a units directory and the service manager, and still writes nothing).
+  the door service admits no `read`, so there the single calls answer), `render` and `log` (by `--indicators` and `--wait --since-seq` only), applies no action and writes no file, whatever its arguments (`ap status pc` also asks the PC through `tailscale`, R71;
+  the wait of R23 to R33 also reads a policy file, a units directory and the service manager, and still writes nothing).
 - R3: Every list is read with `ont search` filtered by required properties only, paged to the end; a page that is not `basis.qualified` is refused `store_answer_unqualified` with the list's name as `field`; rows are then filtered and sorted by the verb.
   For an intent's `criteria` and routed `requests`, `intent_shown` first tries one `ont read` list over domain `work` (0 retries, 10,000 ms bound) with the criterion search (limit 100) and the two request searches narrowed with `eq intent` or `eq subject` first (limit 1,000, still filtered by the key;
   the door service admits no `read`, so there the single calls answer);
@@ -44,7 +45,7 @@ What a word, a rule or a refusal code means is answered by `ap explain` (`specs/
   units `accepted` (waits for the Lead's reading or merge);
   findings `act` and `open`;
   requests `unrouted` whose `said_at` is more than 86,400 seconds before `at`.
-- R13: With a key, the key is looked up as an intent, then as a unit; neither is `unknown_key` (field `key`); a key that names both prints the intent with `also_unit` true.
+- R13: With a key, `pc` is answered as R71 says; any other key is looked up as an intent, then as a unit; neither is `unknown_key` (field `key`); a key that names both prints the intent with `also_unit` true.
 - R14: An intent is printed as `ap intent show` prints it (every property, `criteria`, `requests` as R42 bounds them, `requests_count`, `confirmed`), but with its criteria by `added_at`, then key (`ap intent show` orders one draft's criteria by the log), then `units` (all its units, every state: stopped, accepted, running, ready, draft, merged, done, dropped, then by key, the members of R7 and `ended_at`, `merged_commit`), `findings` (every finding in the state `open` or `planned` that belongs to it: its `subject` is the intent or one of its units, or its `intent` is the intent, or its `unit` one of its units;
   the members of R9, in R9's order), `findings_elsewhere` (the number of the other findings in the state `open` of severity `act` or `urgent`, 0 for none;
   `--text` prints it as the line `findings_elsewhere: <n>`), `plan_reviews` (its reviews of kind `plan`, newest `started_at` first, each `{review, head, round, status, verdict, started_at, closed_at}`) and `holds` (every active hold, the members of R10 and `here`: those that name the intent or one of its units first with `here` true).
@@ -267,15 +268,55 @@ What a word, a rule or a refusal code means is answered by `ap explain` (`specs/
   Without the file the desk and `host` say so when `/etc/systemd/system/ap-place.service` runs `ap-census`; on a machine where it does not, nothing is said.
   A file that is there and is no whole census (a member `at`, `unread`, `first_day` or `rows`, or a member of a row, missing or not in the form that `ap-census` writes, or an `at` more than an hour ahead) is said at the desk and in `host` as one that cannot be read, never taken for a clean or a fresh one;
   it never refuses the brief.
+- R71: `ap status pc`: does the PC take work now, and if not, why?
+  (a) The key `pc`, without `--requests` and `--full`, is answered here when the policy file has `hosts.pc`; without a policy file or without that member the key goes on as R13 has every other.
+  A policy that is there and that cannot be read, or whose `hosts` is not of the form of `specs/ap/policy.md`, is `policy_invalid` (field `policy`, exit 2).
+  No other key reads the policy.
+  (b) It asks at this minute, writes and removes nothing, and ends 0 whenever it printed its lines: the answer is in the words.
+  It ends within 90 seconds: 25 for the store in all, then for each door 12 for the ping and 20 for the question, or 5 to ask this server's own network when no name answered; what gave no answer in its time is not known.
+  It reads `contact.json` of the battery guard (point f, and `AP_BATTERY_STATE_DIR` names another directory), Windows' free memory as `specs/ap/check.md` R4 reads it, the files of `pc-patches` (`specs/ap/run.md` R88), and from the store the active holds, the runs with the status `running`, and the runs started from one day before the absence;
+  the host of a run and of a hold is compared here (R3).
+  (c) The PC takes work when the placement itself says so; no condition of it stands a second time in this verb.
+  The door `tests` (`hosts.pc.ssh`) gets the ping and the probe of `specs/ap/check.md` R4, judged with Windows' reading by the function that places `ap check`.
+  The door `agents` (`hosts.pc.stages.ssh`) gets the ping and the probe of `specs/ap/run.md` R58 for the runtime `agy`, which renews no sign-in, judged by the function that places `ap run`, once for an author and once for a reviewer, with the places that are given here and not yet shown there.
+  A name that does not answer the ping is asked no further; when none answers, `tailscale status` of this server tells a PC that is away from a network that does not work here.
+  What the placement asks besides is named in the line `not asked:`.
+  (d) The first line is `pc: away` when no name answers and this server's network works;
+  else `held` with an active hold on host `pc`;
+  else `not well` when `do:` names anything but a wait for an order's end;
+  else `busy` when it names that wait, because the PC has as many orders as it may have;
+  else `well`.
+  So `well` and `do: nothing` always stand together.
+  (e) It prints plain lines, with and without `--text`, always all and in this order, times in UTC as `HH:MM`, with the day before them when it is not today:
+  `now:` each door with `answer`, `answer but TAKE NOTHING`, `TAKE NO AUTHOR` or `TAKE NO REVIEWER` and why, `NO ANSWER` or `NOT ASKED`, and Windows' memory, when the policy names it, as `<n> MB free` or `NO READING (<absent, stale or null>)`.
+  `away:` since when, or the last absence that ended within 24 hours with its length and whether the PC's Linux was started anew, or `not in the last 24 hours`; for a time in which nobody watched it says that it is not known.
+  `battery:` the last reading and its time; without mains `do:` asks for the charger, whatever is left.
+  `watched:` `yes` when the guard asked within the last 5 minutes, else `NO`.
+  `orders there now:` the runs on `pc` whose `ap run` lives, or whose record cannot be read.
+  `orders caught by the gap:` the runs on `pc` that began before the end of the absence of `away:` and had not ended at its beginning; one whose `ap run` is gone counts only when it began at most 25 hours before the absence, because no run lasts longer (`specs/ap/run.md` R25).
+  `other lost orders:` every other run on `pc` that the store calls `running` and whose `ap run` is gone.
+  Each order has a line with its role, model, start, state and key in the store, which holds its record; after ten the others are counted.
+  `patches still on the PC:` how many authors' patches are not fetched yet.
+  `held:` `no`, or how many holds and since when; their words are read with `ap status --all`.
+  `not asked:` what the placement asks and this verb does not.
+  `do:` `nothing`, or a half-sentence for each thing that is not as it should be: also for each source that cannot be read, a guard that does not watch, has had no answer for 5 minutes or wrote down less than it should, and an order that was caught or lost and did not end `ok`.
+  A source that fails takes no other line with it: its own line says that it is not known.
+  No login, address or machine name is printed: no free text of the store or of a path is printed at all, and a role, a model, a state or a key that holds one, in any letter case, or that is no plain word, reads `(not shown)`.
+  A run that the store calls `running` is believed only as far as its record: one that names another state has ended so, and one whose `ap run` is gone is `lost`; a record that cannot be read counts as gone when the run began 25 hours ago or more.
+  (f) `scripts/ap-battery-guard` writes `contact.json` after every reading of its watch, mode 0600, by a temporary file and a rename: `asked_at`;
+  `watching_since`, the start of the present row of questions with less than 5 minutes between them;
+  `answered_at`, `boot_id`, `battery` and `mains` of the last answer;
+  and `last_gap` `{from, to, restarted}`, written when an answer comes 5 minutes or more after the last one, null before the first, its `from` never before `watching_since`, and `restarted` null when one of the two boot ids is not known.
+  A missing or broken file is a fresh start and is replaced, a failure to write it is said once in the log, its verb `check` writes none, and no decision of the guard reads it.
 
 ## Interface
 
-`ap status [--store <path>]`, `ap status <key> [--requests | --full] [--text] [--store <path>]`, `ap status --all [--text] [--store <path>]`, `ap status --wait --pr <n> [--repo <repository>] [--installed] [--timeout <seconds>] [--store <path>]`, `ap status --brief [<intent>] [--directory <absolute path>] [--store <path>]`, `ap status --rules`, `ap status --wait <intent> [--timeout <seconds>] [--since-seq <seq>] [--store <path>]`, `ap status --indicators [<intent>] [--text] [--store <path>]` and `ap status --quota [--text]`.
-Without `--text` one JSON object and a line break; with it plain lines (the wait has no `--text`; the answers of R43 and R63 are plain lines).
+`ap status [--store <path>]`, `ap status <key> [--requests | --full] [--text] [--store <path>]`, `ap status pc [--text] [--store <path>]`, `ap status --all [--text] [--store <path>]`, `ap status --wait --pr <n> [--repo <repository>] [--installed] [--timeout <seconds>] [--store <path>]`, `ap status --brief [<intent>] [--directory <absolute path>] [--store <path>]`, `ap status --rules`, `ap status --wait <intent> [--timeout <seconds>] [--since-seq <seq>] [--store <path>]`, `ap status --indicators [<intent>] [--text] [--store <path>]` and `ap status --quota [--text]`.
+Without `--text` one JSON object and a line break; with it plain lines (the wait has no `--text`; the answers of R43, R63 and R71 are plain lines).
 The members are named in R4 to R16, R25, R35 to R42 and R54 to R62; an intent with a key holds `findings_elsewhere` after `findings` (R14).
 
 Codes of `ap` itself: `usage`, `unknown_key`, `store_answer_unreadable`, `store_answer_unqualified`, `process_failed`; a refusal of the store passes on the store's code.
-`--quota` adds `policy_absent` and `policy_invalid` (exit 2, R22).
+`--quota` adds `policy_absent` and `policy_invalid` (exit 2, R22), the key `pc` adds `policy_invalid` (exit 2, R71).
 `--indicators` and `--brief` with an intent add `unknown_intent` (exit 2); the answer of R63 adds `io_error` (field `directory`, exit 2).
 The wait adds `unknown_intent` (exit 2) and, as an error that ends it with exit 3, the store's failures and `process_failed`.
 

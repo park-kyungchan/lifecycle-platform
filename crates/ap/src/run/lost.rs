@@ -89,7 +89,7 @@ pub(super) fn ask(s: &mut impl System, stages: &Stages, nonce: &str, from: Optio
         return heard;
     }
     let began = s.now();
-    if pc::ping(s, stages) || s.now().duration_since(began) < PING_VAIN {
+    if pc::pings(s, &stages.ssh) || s.now().duration_since(began) < PING_VAIN {
         return Heard::Neither;
     }
     Heard::Vain

@@ -6127,12 +6127,14 @@ fn leftover(s: &mut impl System, q: &Request, p: &pc::Placed, found: Lost, last:
         ),
         pc::Fetched::Bad(reason) => (Value::Null, reason, None),
     };
+    let left = match (patch["path"].as_str(), reason) {
+        (Some(path), _) => format!("a patch ({path}), which is not applied: {reason}"),
+        (None, "launch") => "no change".to_owned(),
+        (None, _) => format!("no patch here: {reason}"),
+    };
     eprintln!(
-        "ap run: {}: the PC answers again: the first launch left {reason}{}; it is not applied",
+        "ap run: {}: the PC answers again: the first launch left {left}",
         record_path(&q.out),
-        patch["path"]
-            .as_str()
-            .map_or(String::new(), |f| format!(" ({f})")),
     );
     if let Some(entry) = last["attempts"].as_array_mut().and_then(|a| a.first_mut()) {
         entry["patch"] = patch;
