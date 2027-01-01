@@ -7,13 +7,14 @@ set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: rehearsal.sh /path/to/ont' >&2; exit 2; }
 ont_bin=$(realpath -- "$1")
 repo_root=$(cd -- "$(dirname -- "$(realpath "$0")")/.." && pwd -P)
-rehearsal_root=$(mktemp -d)
+rehearsal_root=$(mktemp -d "${TMPDIR:-/tmp}/ap-rehearsal.XXXXXX")
 trap 'rm -rf -- "$rehearsal_root"' EXIT
 store="$rehearsal_root/store"
 mkdir -m 0700 "$store"
 unset ONT_AGENT ONT_ROLE
 
-exec python3 -I -B - "$ont_bin" "$repo_root" "$store" <<'PY'
+# No exec: replacing the shell would skip the EXIT trap that removes rehearsal_root.
+python3 -I -B - "$ont_bin" "$repo_root" "$store" <<'PY'
 import datetime, hashlib, json, os, subprocess, sys
 from pathlib import Path
 

@@ -69,6 +69,20 @@ class TmpfilesRuleTest(unittest.TestCase):
                 done.stderr,
             )
 
+    # spec: specs/ap/hygiene.md#R1
+    def test_rehearsal_removes_its_directory_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, TMPDIR=tmp)
+            done = subprocess.run(
+                ["bash", str(REPO / "ontology" / "rehearsal.sh"), "/bin/false"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(done.returncode, 1, done.stderr)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()
