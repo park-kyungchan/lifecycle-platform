@@ -634,6 +634,11 @@ const CONTAINED: usize = 20;
 const CREDENTIAL_BOUND: u64 = 4 * 1024 * 1024;
 /// The words one of which the name of a `*.json` file of an account directory holds.
 const ACCOUNT_WORDS: [&str; 4] = ["cred", "oauth", "token", "auth"];
+/// The words one of which the name of a file at depth 1 or 2 below `.claude-api/` holds.
+const CLAUDE_API_WORDS: [&str; 5] = ["cred", "key", "token", "auth", "secret"];
+/// The words one of which a member's own name must hold (ASCII case aside) in the new structured
+/// credential files of R54 (c).
+const MEMBER_WORDS: [&str; 5] = ["secret", "token", "key", "password", "pass"];
 /// The rclone configuration and the sign-in of Codex under the home, each with its keys that name a
 /// thing and open nothing (an OAuth client, a folder, an account, a time). They are no credential
 /// values; every other key of the file is one.
@@ -655,12 +660,44 @@ const IDENTIFIERS: [(&str, &[&str]); 2] = [
 /// The endings of a file read as `key = value`, `key: value` or `KEY=value` lines.
 const KEY_VALUE_ENDINGS: [&str; 7] = [".conf", ".ini", ".cfg", ".yml", ".yaml", ".env", ".toml"];
 
+/// How a listed credential file is parsed.
+#[derive(Clone, Copy)]
+enum Format {
+    /// By file name: `.json` as JSON, `KEY_VALUE_ENDINGS` or `.env*` as key-value lines, else
+    /// whole trimmed content.
+    ByName,
+    /// Whole trimmed content, regardless of file name.
+    Whole,
+    /// JSON, regardless of file name (e.g. `application_default_credentials.json.bak`).
+    Json,
+    /// `key = value`, `key: value` or `KEY=value` lines, regardless of file name (e.g. `.boto`).
+    KeyValue,
+}
+
+/// Which members of a structured credential file are kept.
+#[derive(Clone, Copy)]
+enum Filter {
+    /// The existing fixed list: every member except `IDENTIFIERS` for `rclone.conf` and
+    /// `.codex/auth.json`.
+    Old,
+    /// The new part of the fixed list: for JSON, YAML and key=value files, only members whose own
+    /// name holds a word of `MEMBER_WORDS` (ASCII case aside) and does not end in `_id` or `_uri`.
+    New,
+}
+
 /// Bytes that are zeroed when dropped: a credential value or the bytes of a hit.
 struct Secret(Vec<u8>);
 impl Drop for Secret {
     fn drop(&mut self) {
         self.0.fill(0);
     }
+}
+/// One extracted value from a credential file: its dotted member path (empty for whole-file
+/// content), its own member name, and its secret bytes.
+struct Leaf {
+    member: String,
+    own: String,
+    value: Secret,
 }
 /// One credential value: its label (the file's path, then `#` and the member's name), the value
 /// and its digest.
@@ -669,14 +706,15 @@ struct Credential {
     value: Secret,
     digest: Secret,
 }
-/// The credential values of the host and the counts of the files listed.
+/// The credential values of the host, the count of files read, and the sorted paths of listed
+/// files and directories that exist and could not be read, entered or parsed.
 #[derive(Default)]
 struct Credentials {
     values: Vec<Credential>,
     labels: BTreeSet<String>,
     paths: BTreeSet<PathBuf>,
     read: u64,
-    unreadable: u64,
+    unread: BTreeSet<String>,
 }
 /// The bytes of a regular file, read without following a symbolic link: None when it is absent;
 /// Err when it is a link, not a regular file, longer than `CREDENTIAL_BOUND` or cannot be read.
@@ -712,23 +750,35 @@ fn read_regular(path: &Path) -> Result<Option<Secret>, ()> {
 fn trim(bytes: &[u8]) -> &[u8] {
     bytes.trim_ascii()
 }
+/// Whether a member's own name marks a credential value in the new structured files of R54 (c):
+/// holds a word of `MEMBER_WORDS` (ASCII case aside) and does not end in `_id` or `_uri`.
+fn is_credential_member(own: &str) -> bool {
+    let lower = own.to_ascii_lowercase();
+    !lower.ends_with("_id")
+        && !lower.ends_with("_uri")
+        && MEMBER_WORDS.iter().any(|w| lower.contains(w))
+}
 /// The string leaves of a JSON value, each with its member's name (the keys and indexes on the way
-/// to it, joined by `.`).
-fn leaves(v: &Value, member: &str, out: &mut Vec<(String, Secret)>) {
+/// to it, joined by `.`) and its own member name.
+fn leaves(v: &Value, member: &str, own: &str, out: &mut Vec<Leaf>) {
     let join = |m: &str| match member {
         "" => m.to_owned(),
         _ => format!("{member}.{m}"),
     };
     match v {
-        Value::String(t) => out.push((member.to_owned(), Secret(t.as_bytes().to_vec()))),
+        Value::String(t) => out.push(Leaf {
+            member: member.to_owned(),
+            own: own.to_owned(),
+            value: Secret(t.as_bytes().to_vec()),
+        }),
         Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
-                leaves(item, &join(&i.to_string()), out);
+                leaves(item, &join(&i.to_string()), own, out);
             }
         }
         Value::Object(members) => {
             for (k, item) in members {
-                leaves(item, &join(k), out);
+                leaves(item, &join(k), k, out);
             }
         }
         _ => {}
@@ -738,7 +788,7 @@ fn leaves(v: &Value, member: &str, out: &mut Vec<(String, Secret)>) {
 /// member's name: the key, after the section of an ini file (`[name]`) and the keys of the lines a
 /// yaml file nests it under. A value in quotes loses them; a value that parses as a JSON object or
 /// array gives its string leaves.
-fn key_values(text: &[u8], out: &mut Vec<(String, Secret)>) {
+fn key_values(text: &[u8], out: &mut Vec<Leaf>) {
     let mut section = String::new();
     let mut nest: Vec<(usize, String)> = vec![];
     for raw in text.split(|b| *b == b'\n') {
@@ -785,14 +835,44 @@ fn key_values(text: &[u8], out: &mut Vec<(String, Secret)>) {
             value = &value[1..value.len() - 1];
         }
         match serde_json::from_slice::<Value>(value) {
-            Ok(v) if v.is_object() || v.is_array() => leaves(&v, &member, out),
-            _ => out.push((member, Secret(value.to_vec()))),
+            Ok(v) if v.is_object() || v.is_array() => leaves(&v, &member, &key, out),
+            _ => out.push(Leaf {
+                member,
+                own: key,
+                value: Secret(value.to_vec()),
+            }),
         }
     }
 }
 impl Credentials {
-    /// Reads one listed file once and keeps its values; a file that cannot be read is counted.
-    fn take(&mut self, path: &Path) {
+    fn note_unread(&mut self, path: &Path) {
+        self.unread.insert(path.to_string_lossy().into_owned());
+    }
+    /// Checks every parent component of `rel` below `home` without following symbolic links: None
+    /// when a parent is absent, or when a parent exists and is not a real directory (which is then
+    /// recorded in `unread`).
+    fn resolve_home(&mut self, home: &Path, rel: &str) -> Option<PathBuf> {
+        let mut cur = home.to_path_buf();
+        let parts: Vec<&str> = rel.split('/').collect();
+        for part in &parts[..parts.len().saturating_sub(1)] {
+            cur.push(part);
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.is_dir() => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => return None,
+                _ => {
+                    self.note_unread(&cur);
+                    return None;
+                }
+            }
+        }
+        if let Some(last) = parts.last() {
+            cur.push(last);
+        }
+        Some(cur)
+    }
+    /// Reads one listed file once and keeps its values; a file that exists and cannot be read or
+    /// parsed as its name or listed format says is recorded in `unread`.
+    fn take_as(&mut self, path: &Path, format: Format, filter: Filter) {
         if !self.paths.insert(path.to_path_buf()) {
             return;
         }
@@ -800,115 +880,189 @@ impl Credentials {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return,
             Err(()) => {
-                self.unreadable += 1;
+                self.note_unread(path);
                 return;
             }
         };
-        self.read += 1;
         let text = path.to_string_lossy().into_owned();
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        let mut found: Vec<(String, Secret)> = vec![];
-        let json = name
-            .ends_with(".json")
-            .then(|| serde_json::from_slice::<Value>(&bytes.0).ok())
-            .flatten();
-        if let Some(v) = json {
-            leaves(&v, "", &mut found);
-        } else if KEY_VALUE_ENDINGS.iter().any(|e| name.ends_with(e)) || name.starts_with(".env") {
-            key_values(&bytes.0, &mut found);
-        } else {
-            found.push((String::new(), Secret(trim(&bytes.0).to_vec())));
+        let resolved = match format {
+            Format::ByName => {
+                if name.ends_with(".json") {
+                    Format::Json
+                } else if KEY_VALUE_ENDINGS.iter().any(|e| name.ends_with(e))
+                    || name.starts_with(".env")
+                {
+                    Format::KeyValue
+                } else {
+                    Format::Whole
+                }
+            }
+            other => other,
+        };
+        let mut found: Vec<Leaf> = vec![];
+        match resolved {
+            Format::Json => match serde_json::from_slice::<Value>(&bytes.0) {
+                Ok(v) => leaves(&v, "", "", &mut found),
+                Err(_) => {
+                    self.note_unread(path);
+                    // The earlier files are compared as a whole then, as they always were.
+                    if matches!(filter, Filter::New) {
+                        return;
+                    }
+                    found.push(Leaf {
+                        member: String::new(),
+                        own: String::new(),
+                        value: Secret(trim(&bytes.0).to_vec()),
+                    });
+                }
+            },
+            Format::KeyValue => key_values(&bytes.0, &mut found),
+            Format::Whole => found.push(Leaf {
+                member: String::new(),
+                own: String::new(),
+                value: Secret(trim(&bytes.0).to_vec()),
+            }),
+            Format::ByName => unreachable!(),
         }
-        let identifiers = IDENTIFIERS
-            .iter()
-            .find(|(file, _)| path.ends_with(file))
-            .map_or(&[][..], |(_, keys)| keys);
-        for (member, value) in found {
-            let key = member.rsplit('.').next().unwrap_or_default();
-            if value.0.len() < SHORTEST || identifiers.contains(&key) {
+        self.read += 1;
+        let identifiers = match filter {
+            Filter::Old => IDENTIFIERS
+                .iter()
+                .find(|(file, _)| path.ends_with(file))
+                .map_or(&[][..], |(_, keys)| keys),
+            Filter::New => &[][..],
+        };
+        for leaf in found {
+            if leaf.value.0.len() < SHORTEST {
                 continue;
             }
-            let mut label = match member.as_str() {
+            match (filter, resolved) {
+                (Filter::Old, _) => {
+                    if identifiers.contains(&leaf.own.as_str()) {
+                        continue;
+                    }
+                }
+                (Filter::New, Format::Json | Format::KeyValue) => {
+                    if !is_credential_member(&leaf.own) {
+                        continue;
+                    }
+                }
+                (Filter::New, Format::Whole | Format::ByName) => {}
+            }
+            let mut label = match leaf.member.as_str() {
                 "" => text.clone(),
                 m => format!("{text}#{m}"),
             };
             let mut n = 1;
             while self.labels.contains(&label) {
                 n += 1;
-                label = format!("{text}#{member} ({n})");
+                label = format!("{text}#{} ({n})", leaf.member);
             }
             self.labels.insert(label.clone());
-            let digest = Secret(digest(&value.0).into_bytes());
+            let digest = Secret(digest(&leaf.value.0).into_bytes());
             self.values.push(Credential {
                 label,
-                value,
+                value: leaf.value,
                 digest,
             });
         }
     }
-    /// Every regular file directly under `dir`; a link among them is counted and not followed.
+    /// Every regular file directly under `dir`; a link among them is recorded in `unread` and not
+    /// followed.
     fn take_directory(&mut self, dir: &Path) {
         match fs::symlink_metadata(dir) {
             Ok(m) if m.is_dir() => {}
             Err(e) if e.kind() == ErrorKind::NotFound => return,
             _ => {
-                self.unreadable += 1;
+                self.note_unread(dir);
                 return;
             }
         }
         let Ok(entries) = fs::read_dir(dir) else {
-            self.unreadable += 1;
+            self.note_unread(dir);
             return;
         };
         let mut files = vec![];
         for entry in entries {
             let Ok(entry) = entry else {
-                self.unreadable += 1;
+                self.note_unread(dir);
                 continue;
             };
+            let path = entry.path();
             match entry.metadata() {
                 Ok(m) if m.is_dir() => {}
-                Ok(m) if m.is_file() || m.is_symlink() => files.push(entry.path()),
+                Ok(m) if m.is_file() || m.is_symlink() => files.push(path),
                 Ok(_) => {}
-                Err(_) => self.unreadable += 1,
+                Err(_) => self.note_unread(&path),
             }
         }
         files.sort();
         for path in files {
-            self.take(&path);
+            self.take_as(&path, Format::ByName, Filter::Old);
         }
     }
-    /// Of an account directory: `.credentials.json`, then every `*.json` at depth 1 or 2 whose name
-    /// holds a word of `ACCOUNT_WORDS`; a linked directory is not entered.
-    fn take_account(&mut self, dir: &Path) {
+    /// Every direct entry of `dir` whose file name satisfies `keep`: regular files are read with
+    /// `format` and `filter`, while links, directories or other non-regular entries with a
+    /// matching name are recorded in `unread` without following links.
+    fn take_dir_matching(
+        &mut self,
+        dir: &Path,
+        format: Format,
+        filter: Filter,
+        keep: impl Fn(&str) -> bool,
+    ) {
         match fs::symlink_metadata(dir) {
             Ok(m) if m.is_dir() => {}
             Err(e) if e.kind() == ErrorKind::NotFound => return,
             _ => {
-                self.unreadable += 1;
+                self.note_unread(dir);
                 return;
             }
         }
-        self.take(&dir.join(".credentials.json"));
-        let named = |p: &Path| {
-            p.file_name().is_some_and(|n| {
-                let n = n.to_string_lossy().to_ascii_lowercase();
-                n.ends_with(".json") && ACCOUNT_WORDS.iter().any(|w| n.contains(w))
-            })
+        let Ok(entries) = fs::read_dir(dir) else {
+            self.note_unread(dir);
+            return;
         };
+        let mut files = vec![];
+        for entry in entries {
+            let Ok(entry) = entry else {
+                self.note_unread(dir);
+                continue;
+            };
+            let path = entry.path();
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
+                continue;
+            };
+            if !keep(&name) {
+                continue;
+            }
+            match entry.metadata() {
+                Ok(_) => files.push(path),
+                Err(_) => self.note_unread(&path),
+            }
+        }
+        files.sort();
+        for path in files {
+            self.take_as(&path, format, filter);
+        }
+    }
+    /// Every matching regular file at depth 1 or 2 below `dir`; linked directories are not entered
+    /// and matching links are recorded in `unread`.
+    fn take_depth2(&mut self, dir: &Path, filter: Filter, named: impl Fn(&Path) -> bool) {
         let mut dirs = vec![(dir.to_path_buf(), 1)];
         let mut files = vec![];
         while let Some((d, depth)) = dirs.pop() {
             let Ok(entries) = fs::read_dir(&d) else {
-                self.unreadable += 1;
+                self.note_unread(&d);
                 continue;
             };
             for entry in entries {
                 let Ok(entry) = entry else {
-                    self.unreadable += 1;
+                    self.note_unread(&d);
                     continue;
                 };
                 let path = entry.path();
@@ -920,14 +1074,111 @@ impl Credentials {
                     }
                     Ok(m) if (m.is_file() || m.is_symlink()) && named(&path) => files.push(path),
                     Ok(_) => {}
-                    Err(_) => self.unreadable += 1,
+                    Err(_) => self.note_unread(&path),
                 }
             }
         }
         files.sort();
         for path in files {
-            self.take(&path);
+            self.take_as(&path, Format::ByName, filter);
         }
+    }
+    /// Of an account directory: `.credentials.json`, then every `*.json` at depth 1 or 2 whose name
+    /// holds a word of `ACCOUNT_WORDS`; a linked directory is not entered.
+    fn take_account(&mut self, dir: &Path) {
+        match fs::symlink_metadata(dir) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return,
+            _ => {
+                self.note_unread(dir);
+                return;
+            }
+        }
+        self.take_as(&dir.join(".credentials.json"), Format::ByName, Filter::Old);
+        self.take_depth2(dir, Filter::Old, |p| {
+            p.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy().to_ascii_lowercase();
+                n.ends_with(".json") && ACCOUNT_WORDS.iter().any(|w| n.contains(w))
+            })
+        });
+    }
+    /// Reads `<home>/<rel>` with `format` and `filter`, without following any link below `home`.
+    fn take_home_file(&mut self, home: &Path, rel: &str, format: Format, filter: Filter) {
+        if let Some(path) = self.resolve_home(home, rel) {
+            self.take_as(&path, format, filter);
+        }
+    }
+    /// Lists `<home>/<rel>` for direct entries matching `keep`, without following any link below
+    /// `home`.
+    fn take_home_dir(
+        &mut self,
+        home: &Path,
+        rel: &str,
+        format: Format,
+        filter: Filter,
+        keep: impl Fn(&str) -> bool,
+    ) {
+        if let Some(dir) = self.resolve_home(home, rel) {
+            self.take_dir_matching(&dir, format, filter, keep);
+        }
+    }
+    /// Reads `<home>/<rel>/*/adc.json` (JSON) and `*/.boto` (key=value), without following links.
+    fn take_home_legacy_gcloud(&mut self, home: &Path, rel: &str) {
+        let Some(dir) = self.resolve_home(home, rel) else {
+            return;
+        };
+        match fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return,
+            _ => {
+                self.note_unread(&dir);
+                return;
+            }
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            self.note_unread(&dir);
+            return;
+        };
+        let mut subdirs = vec![];
+        for entry in entries {
+            let Ok(entry) = entry else {
+                self.note_unread(&dir);
+                continue;
+            };
+            let path = entry.path();
+            match entry.metadata() {
+                Ok(m) if m.is_dir() => subdirs.push(path),
+                Ok(m) if m.is_symlink() => self.note_unread(&path),
+                Ok(_) => {}
+                Err(_) => self.note_unread(&path),
+            }
+        }
+        subdirs.sort();
+        for sub in subdirs {
+            self.take_as(&sub.join("adc.json"), Format::Json, Filter::New);
+            self.take_as(&sub.join(".boto"), Format::KeyValue, Filter::New);
+        }
+    }
+    /// Reads every regular file at depth 1 or 2 below `<home>/<rel>` whose name holds a word of
+    /// `CLAUDE_API_WORDS`, without following links.
+    fn take_home_claude_api(&mut self, home: &Path, rel: &str) {
+        let Some(dir) = self.resolve_home(home, rel) else {
+            return;
+        };
+        match fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return,
+            _ => {
+                self.note_unread(&dir);
+                return;
+            }
+        }
+        self.take_depth2(&dir, Filter::New, |p| {
+            p.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy().to_ascii_lowercase();
+                CLAUDE_API_WORDS.iter().any(|w| n.contains(w))
+            })
+        });
     }
 }
 /// The account directories the policy's `accounts` names (an array of directories per route, or
@@ -961,15 +1212,91 @@ fn credentials(s: &impl System, credentials: &Path) -> Credentials {
             }
         }
         Ok(None) => {}
-        Err(_) => c.unreadable += 1,
+        Err(_) => {
+            if let Some(p) = s.policy_file() {
+                c.note_unread(&p);
+            } else {
+                c.unread.insert("<policy>".to_owned());
+            }
+        }
     }
     match s.home() {
         Some(home) => {
-            c.take(&home.join(RCLONE));
-            c.take(&home.join(CODEX));
-            c.take(&home.join(".config/gh/hosts.yml"));
+            c.take_home_file(&home, RCLONE, Format::ByName, Filter::Old);
+            c.take_home_file(&home, CODEX, Format::ByName, Filter::Old);
+            c.take_home_file(&home, ".config/gh/hosts.yml", Format::ByName, Filter::Old);
+            c.take_home_dir(&home, ".ssh", Format::Whole, Filter::New, |name| {
+                name.starts_with("id_") && !name.ends_with(".pub")
+            });
+            c.take_home_dir(
+                &home,
+                ".config/lead-app",
+                Format::Whole,
+                Filter::New,
+                |name| name.to_ascii_lowercase().ends_with(".pem"),
+            );
+            c.take_home_dir(
+                &home,
+                ".config/agent-platform",
+                Format::Whole,
+                Filter::New,
+                |name| name.to_ascii_lowercase().ends_with(".pass"),
+            );
+            c.take_home_file(
+                &home,
+                ".config/hostinger-mail/token",
+                Format::Whole,
+                Filter::New,
+            );
+            c.take_home_file(
+                &home,
+                ".config/hostinger-mail/config.json",
+                Format::Json,
+                Filter::New,
+            );
+            c.take_home_file(
+                &home,
+                ".config/antigravity/plugin-secrets.json",
+                Format::Json,
+                Filter::New,
+            );
+            c.take_home_file(
+                &home,
+                ".config/cloudflare/state.json",
+                Format::Json,
+                Filter::New,
+            );
+            c.take_home_dir(
+                &home,
+                ".config/anthropic/configs",
+                Format::Json,
+                Filter::New,
+                |name| name.to_ascii_lowercase().ends_with(".json"),
+            );
+            c.take_home_file(
+                &home,
+                ".config/gemini-api/config.yaml",
+                Format::KeyValue,
+                Filter::New,
+            );
+            c.take_home_file(
+                &home,
+                ".config/gcloud/application_default_credentials.json",
+                Format::Json,
+                Filter::New,
+            );
+            c.take_home_file(
+                &home,
+                ".config/gcloud/application_default_credentials.json.bak",
+                Format::Json,
+                Filter::New,
+            );
+            c.take_home_legacy_gcloud(&home, ".config/gcloud/legacy_credentials");
+            c.take_home_claude_api(&home, ".claude-api");
         }
-        None => c.unreadable += 3,
+        None => {
+            c.unread.insert("<home>".to_owned());
+        }
     }
     c
 }
@@ -1027,8 +1354,8 @@ fn spans(line: &[u8]) -> Vec<Secret> {
                 && let Ok(v) = serde_json::from_slice::<Value>(&decoded.0)
             {
                 let mut found = vec![];
-                leaves(&v, "", &mut found);
-                out.extend(found.into_iter().map(|(_, s)| s));
+                leaves(&v, "", "", &mut found);
+                out.extend(found.into_iter().map(|leaf| leaf.value));
             }
         }
     }
@@ -1161,8 +1488,10 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
             }));
         }
     }
+    let unread: Vec<&String> = creds.unread.iter().collect();
     let mut answer = json!({"findings": findings, "credentials_read": creds.read,
-        "credentials_unreadable": creds.unreadable, "matched_credentials": per.len()});
+        "credentials_unreadable": creds.unread.len(), "unread": unread,
+        "matched_credentials": per.len()});
     if per.is_empty() {
         return (answer, 0);
     }

@@ -109,22 +109,32 @@ Purpose: a failed unit, a red delivery, a stale backup, a changed login setting,
   a pasted code;
   an encoded token and the string leaves of its decoding).
   A record that is gone, a line that is gone, or a line that no longer yields its form counts in `hits_lost`.
-  (c) The credential values are read from this fixed list, and only from it: every regular file directly under `/etc/agent-platform/credentials/`;
+  (c) The credential values are read from this fixed list, and only from it (each place may be absent, counting nothing): every regular file directly under `/etc/agent-platform/credentials/`;
   for each account directory the policy's `accounts` names (an absolute path), its `.credentials.json` and every regular `*.json` at depth 1 or 2 whose name holds `cred`, `oauth`, `token` or `auth`;
   `<home>/.config/rclone/rclone.conf`;
   `<home>/.codex/auth.json`, the file behind the link that the account directory of Codex holds;
-  `<home>/.config/gh/hosts.yml`.
-  Each file gives values, never its whole bytes as one: a `.json` file that parses gives its string leaves;
-  a file whose name ends `.conf`, `.ini`, `.cfg`, `.yml`, `.yaml`, `.env` or `.toml`, or begins `.env`, gives the value of each `key = value`, `key: value` or `KEY=value` line (quotes dropped;
+  `<home>/.config/gh/hosts.yml`;
+  and, also below `<home>`: every regular file directly under `.ssh/` whose name begins `id_` and does not end `.pub` (its whole trimmed content, as any other file);
+  `.config/lead-app/*.pem` and `.config/agent-platform/*.pass` (their whole trimmed content);
+  `.config/hostinger-mail/token` (its whole trimmed content) and `.config/hostinger-mail/config.json`;
+  `.config/antigravity/plugin-secrets.json`, `.config/cloudflare/state.json`, `.config/anthropic/configs/*.json` and `.config/gemini-api/config.yaml`;
+  `.config/gcloud/application_default_credentials.json`, `.config/gcloud/application_default_credentials.json.bak` (read as JSON in spite of its ending), and `.config/gcloud/legacy_credentials/*/adc.json` and `*/.boto` (read as `key = value` lines);
+  and every regular file at depth 1 or 2 below `.claude-api/` whose name holds `cred`, `key`, `token`, `auth` or `secret`.
+  Each file gives values, never its whole bytes as one (except the whole-content files above and other unnamed formats): a `.json` file (and `application_default_credentials.json.bak`) that parses gives its string leaves;
+  one that does not parse is unread, and of the earlier files its trimmed content is compared all the same;
+  a file whose name ends `.conf`, `.ini`, `.cfg`, `.yml`, `.yaml`, `.env` or `.toml`, or begins `.env` (and `*/.boto`), gives the value of each `key = value`, `key: value` or `KEY=value` line (quotes dropped;
   a value that parses as a JSON object or array gives its string leaves);
   any other file gives its trimmed content.
   A value under 16 bytes is dropped, and so are the values of the keys `client_id` and `root_folder_id` of `rclone.conf`, which name the OAuth client and the folder and open nothing; its `client_secret` and `token` stay.
   The same holds for the keys `client_id`, `issuer`, `account_id`, `login_owner_id` and `last_refresh` of `<home>/.codex/auth.json`; its tokens and its API key stay.
-  No symbolic link is followed or entered; a listed file that is a link, not a regular file, over 4 MiB or cannot be read, a listed directory that cannot be listed, a policy that cannot be read, and no home count in `credentials_unreadable`.
+  Of the JSON, YAML and `key = value` files of the added places above (`.config/hostinger-mail/config.json` through `.claude-api/`), only values whose own member name holds `secret`, `token`, `key`, `password` or `pass` (ASCII case aside) and does not end in `_id` or `_uri` are credential values;
+  every other member names a thing and is left out, while the earlier files keep their treatment above.
+  No symbolic link is followed or entered (including any directory component below `<home>`);
+  every listed file or listed directory that exists and cannot be read, entered or parsed as its name or listed format says (a link, not a regular file, over 4 MiB, unreadable, or unparsable JSON), as well as a policy that cannot be read or no home, stands by path in `unread` (sorted), and `credentials_unreadable` is its length.
   A value's label is the file's path, then `#` and its member's name (the keys on its way, joined by `.`) when it has one, and ` (<n>)` when an earlier value has the same label.
   (d) A hit matches a value when their SHA-256 digests are equal, or when one holds the other and the shorter is at least 20 bytes.
-  (e) Standard output is one JSON line, exit 0: `{"findings": [{"finding", "form", "hits", "records", "hits_lost", "matches"}], "credentials_read", "credentials_unreadable", "matched_credentials"}`, one entry per form and record with a hit (in R50 (b)'s order, then by record path), `finding` its key of R50 (c), `matches` the hits that matched a value;
-  counts and finding keys only.
+  (e) Standard output is one JSON line, exit 0: `{"findings": [{"finding", "form", "hits", "records", "hits_lost", "matches"}], "credentials_read", "credentials_unreadable", "unread", "matched_credentials"}`, one entry per form and record with a hit (in R50 (b)'s order, then by record path), `finding` its key of R50 (c), `matches` the hits that matched a value, `unread` the sorted list of paths of listed files and listed directories that exist and could not be read, entered or parsed as their name says (never any content, value, digest or length of one), and `credentials_unreadable` its length;
+  counts, finding keys and unread paths only.
   (f) For each credential value matched by at least one hit, one `ont action batch` claiming role `watch`, agent `ap-record-triage`, each of its actions carrying its own `request_id` (the string of its position from 1), opens the finding `watch-triage-<the first 16 hex digits of the SHA-256 of its label>`, detector `watch:triage`, kind `security`, severity `urgent`, summary `credential match <label>: rotation owed (<n> hits in <m> records)`, evidence the counts and the keys of the findings of R50 whose hits matched it;
   a finding already open or planned gets `see_finding_again` (refreshing summary and evidence), a closed one `reopen_finding` (refreshing summary and evidence, plus a severity follow-up `see_finding_again` with summary and evidence when stored severity differs), one in another state nothing.
   A failed store call adds `failed` (`{"code"}`) to the answer, exit 1.
