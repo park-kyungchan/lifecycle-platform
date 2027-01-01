@@ -194,6 +194,7 @@ BAD = {
     "after_nobody": (lambda w: w.plan["pieces"][0].update(after=["z"]), "after_unknown"), "after_in_a_circle": (lambda w: [p.update(after=[q]) for p, q in zip(w.plan["pieces"], "ba")], "after_unknown after_unknown"),
     "base_is_a_branch": (lambda w: w.plan.update(base="main"), "base_missing"), "nobody_knows_whose_data": (lambda w: w.git("remote", "remove", "origin"), "origin_missing"),
     "a_hand_may_never_get_it": (lambda w: w.git("remote", "set-url", "origin", "https://github.com/example/school"), "hand_never"),
+    "a_hand_may_never_get_what_needs_nothing": (lambda w: (w.git("remote", "set-url", "origin", "https://github.com/example/school"), [p.update(needs=[]) for p in w.plan["pieces"]]), "hand_never"),
     "a_hand_may_never_get_what_needs_only_tests": (lambda w: (w.git("remote", "set-url", "origin", "https://github.com/example/school"), w.hands[1].update(never=[]), [p.update(needs=["tests"]) for p in w.plan["pieces"]]), "hand_never"),
     "the_sealed_lie_in_the_repository": (lambda w: (shutil.copytree(w.sealed, w.repo / "s"), w.plan["sealed"].update(dir=str(w.repo / "s"))), "sealed_in_repository"),
     "the_sealed_were_changed": (lambda w: w.put(w.sealed / "ci/s.py", "pass\n"), "sealed_changed"),
