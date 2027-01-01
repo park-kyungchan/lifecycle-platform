@@ -14,9 +14,9 @@ sql() { docker exec "$SPG" psql -X -At -v ON_ERROR_STOP=1 -U studio -d studio -c
 **1. The program and its empty database.**
 ```bash
 apt-get install -y python3-venv
-test -d "$SSET/var/lib/studio/inbox" && ls -l "$SSET/db/studio.pgdump"
+test -d "$SSET/var/lib/studio/inbox"; ls -l "$SSET/db/studio.pgdump"
 [ -d "$SREPO/.git" ] || git clone https://github.com/park-kyungchan/studio "$SREPO"
-git -C "$SREPO" fetch origin && git -C "$SREPO" checkout --detach origin/main
+git -C "$SREPO" fetch origin; git -C "$SREPO" checkout --detach origin/main
 ( cd "$SREPO" && deploy/install )
 ```
 Read back: the last line is `{"schema": "raw", "status": "ok"}`.
@@ -38,7 +38,7 @@ The load prints `NOTICE: drop cascades to ... other objects`: that is the empty 
 
 **3. Read back.** The right numbers come out of the set itself, not out of this page.
 ```bash
-STMP=$(mktemp -d)
+STMP=$(mktemp -d /var/tmp/unpack.XXXXXX)
 docker exec -i "$SPG" pg_restore --data-only -f - < "$SSET/db/studio.pgdump" | awk '/^COPY raw[.]/{t=$2;sub(/^raw[.]/,"",t);n=0;on=1;next} on&&$0=="\\."{print t"|"n;on=0;next} on{n++}' | sort > "$STMP/want"
 sql "SELECT relname||'|'||(xpath('/row/c/text()', query_to_xml('SELECT count(*) AS c FROM raw.' || quote_ident(relname), false, true, '')))[1]::text FROM pg_class WHERE relnamespace='raw'::regnamespace AND relkind='r'" | sort > "$STMP/got"
 cat "$STMP/want"; [ -s "$STMP/want" ] && [ -z "$(comm -23 "$STMP/want" "$STMP/got")" ] && echo "ROWS EQUAL" || echo "ROWS DIFFER"

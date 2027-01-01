@@ -47,10 +47,10 @@ Reset after a partial failure in steps 6-8 (known-new machine only): `test ! -e 
 ```bash
 ( set -euo pipefail; test -s /var/lib/ontology-platform/ont/v2/backend.json   # 9. Only after step 8: build and install ont, then ap:
 export PATH="$HOME/.cargo/bin:$PATH"; C=$(git rev-parse origin/main); bash engine/scripts/install-ont.sh install "$C"
-CARGO_TARGET_DIR=/var/tmp/ap bash scripts/install-ap.sh install "$C" && bash scripts/install-content.sh install "$C"   # without content/ every `ap deliver` ends pair_differs
+CARGO_TARGET_DIR=/var/tmp/ap bash scripts/install-ap.sh install "$C"; bash scripts/install-content.sh install "$C"   # without content/ every `ap deliver` ends pair_differs
 # 10. Confirm the Brain reads, export public recipient key for step 13, then remove ephemeral key material:
-printf '{}' | ont describe && ap status --brief
-GNUPGHOME="$W/g" gpg --batch --no-tty --armor --export > /etc/agent-platform/backup-recipient.asc && chmod 644 /etc/agent-platform/backup-recipient.asc
+printf '{}' | ont describe; ap status --brief
+GNUPGHOME="$W/g" gpg --batch --no-tty --armor --export > /etc/agent-platform/backup-recipient.asc; chmod 644 /etc/agent-platform/backup-recipient.asc
 GNUPGHOME="$W/g" gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf -- "$W"; ls /dev/shm )   # no r.* and no lc-key.* left
 ```
 - **11 (OWNER):** `tailscale up` under the old node's name (the LINE webhook and every page address hang on it); on the Windows PC run `tailscale lock sign <node-key>`; assign the previous address in the admin console (the host firewall, the SSH listener and `host/deployments/` name it). `deploy/ont-serve.service` stays disabled. Read back: `tailscale status --self`, `tailscale lock status`.
