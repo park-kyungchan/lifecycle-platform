@@ -26,8 +26,8 @@ a regular non-symlink JSON list of strings, at most 1 MiB). When present, writes
 beside `roster.json` (0600, using the same writer; names as `student_name`, values of digits, spaces
 and hyphens only as `student_id` with and without hyphens, at least 2 characters after trimming,
 placeholders excluded). A source that is unreadable, a symlink, oversized, empty, or of another form
-is the fault `second_names_unreadable`; when it is absent, an existing `roster-studio.json` stays and
-is used.
+is the fault `second_names_unreadable`; when it is absent and `roster-studio.json` exists, the fault
+is `second_names_absent` and the existing file stays and is used.
 
 Also reads a third source (`--lms-cache`, `""` for none, default the LMS cache of edu-ops, a SQLite file
 that another process writes; opened read-only). It takes the pupils' names from its JSON payloads
@@ -1050,7 +1050,11 @@ def main() -> None:
 
     def second_source():
         names = load_second_names(Path(args.second_names))
-        return None if names is None else build_records(set(), *names, set())[0]
+        if names is None:
+            if os.path.lexists(target.parent / SECOND_ROSTER_NAME):
+                fail("second_names_absent")
+            return None
+        return build_records(set(), *names, set())[0]
 
     def lms_source():
         return build_records(set(), load_lms_names(Path(args.lms_cache)), set(), set())[0]
