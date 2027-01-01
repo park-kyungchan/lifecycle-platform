@@ -1008,10 +1008,10 @@ class PrivateCopyTest(unittest.TestCase):
         (host / "data" / "file-link").symlink_to(outside_file)
 
         res = self.run_copy()
-        self.assertRegex(res.stdout, r"open-refused: sent .* 1 of 1 files equal; 0 credential-like files left out")
+        self.assertRegex(res.stdout, r"open-refused: sent .* 2 of 2 files equal; 0 credential-like files left out")
         folder = self.remote / "fake" / "vps-private-copy-enc"
         enc = next(p for p in folder.iterdir() if p.name.startswith("open-refused-"))
-        self.assertEqual({"/" + k: v for k, v in self.decrypt_members(enc).items()}, {str(keep): b"keep-me"})
+        self.assertEqual({"/" + k: v for k, v in self.decrypt_members(enc).items()}, {str(keep): b"keep-me", str(host / "data/__pycache__/no9.pyc"): b"data/__pycache__/no9.pyc"})
         # What lies in real/ inside a refused directory is in no copy, so it keeps the alarm while it is young.
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         self.assertIn(f"gap 1 uncovered: {host} (1 refused by name inside: data)\n", res.stderr)

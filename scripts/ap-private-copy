@@ -266,15 +266,16 @@ def _fetch_key(secret: str, project: str) -> bytes:
     return res.stdout
 
 
-def _skip_refused_dir(name: str, path: str) -> bool:
-    return name in GAP_SKIP_DIRS or name.lower() in ("real", "__pycache__") or os.path.islink(path)
+def _skip_refused_dir(name: str, path: str, inside: bool = False) -> bool:
+    """Not walked for what the open copy refuses. `inside` a refused directory everything else is taken, __pycache__/ too."""
+    return name in GAP_SKIP_DIRS or name.lower() in (("real",) if inside else ("real", "__pycache__")) or os.path.islink(path)
 
 
 def _open_refused_scan(homes: list[tuple[str, str]], live_copy) -> tuple[list[tuple[str, int, str]], int, bool]:
     """Walk open-program homes with the rules of _refused_inside and no age cutoff.
 
     Returns (non-credential regular (path, size, program_data), credential_count, failed).
-    Skips real/, __pycache__/, GAP_SKIP_DIRS, and links everywhere.
+    Skips real/, GAP_SKIP_DIRS, and links everywhere, and __pycache__/ outside a refused directory.
     """
     entries: dict[str, tuple[int, str]] = {}
     creds: set[str] = set()
@@ -314,7 +315,7 @@ def _open_refused_scan(homes: list[tuple[str, str]], live_copy) -> tuple[list[tu
                     stay.append(n)
                     continue
                 for rd, rds, rfs in os.walk(p, followlinks=False, onerror=on_err):
-                    rds[:] = [x for x in sorted(rds) if not _skip_refused_dir(x, os.path.join(rd, x))]
+                    rds[:] = [x for x in sorted(rds) if not _skip_refused_dir(x, os.path.join(rd, x), True)]
                     for rn in sorted(rfs):
                         take_file(os.path.join(rd, rn), rn, rd, data)
             ds[:] = stay
@@ -494,7 +495,7 @@ def _refused_dir_has_gap(path: str, cutoff: float, copied: frozenset[str]) -> bo
         if unreadable:
             return True
         # real/ is in no copy, also here: what is young in it keeps the alarm
-        ds[:] = [x for x in ds if x.lower() == "real" and not os.path.islink(os.path.join(d, x)) or not _skip_refused_dir(x, os.path.join(d, x))]
+        ds[:] = [x for x in ds if x not in GAP_SKIP_DIRS and not os.path.islink(os.path.join(d, x))]
         for n in fs:
             p = os.path.join(d, n)
             if p in copied:
