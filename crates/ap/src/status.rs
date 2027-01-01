@@ -1,6 +1,7 @@
 //! `ap status`: what to do next, what waits for the owner, what is broken and what is held; one intent or
 //! unit; and the whole answer (README "The status", `specs/ap/status.md`). It writes nothing.
 pub(crate) mod front;
+mod pc;
 pub(crate) mod quota;
 mod usage;
 
@@ -685,8 +686,8 @@ fn overview(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> 
     Ok(answer)
 }
 
-/// An intent in full, or a unit: the short answer, or with `full` everything. A key that names neither is
-/// `unknown_key`. With `every` an intent keeps all its requests, else the newest `NEWEST` and their count.
+/// A machine of the policy (`pc`), an intent in full, or a unit: the short answer, or with `full` everything. A key that
+/// names none is `unknown_key`. With `every` an intent keeps all its requests, else the newest `NEWEST` and their count.
 fn keyed(
     s: &mut impl System,
     store: Option<&str>,
@@ -694,6 +695,12 @@ fn keyed(
     every: bool,
     full: bool,
 ) -> Result<Value, Failure> {
+    if !every
+        && !full
+        && let Some(v) = pc::answer(s, store, key)?
+    {
+        return Ok(v);
+    }
     let intent = at(store::get(s, store, "intent", key), "intent")?;
     let unit = at(store::get(s, store, "unit", key), "unit")?;
     match (intent, unit) {
@@ -2158,6 +2165,9 @@ pub fn text_of(call: &Call, v: &Value) -> String {
             lines.map(|l| format!("{}\n", text(l))).collect()
         }
         Call::Key(_) | Call::KeyAll(_) | Call::KeyFull(_) => {
+            if let Some(lines) = pc::lines_of(v) {
+                return lines.iter().map(|l| format!("{}\n", text(l))).collect();
+            }
             let mut out = String::new();
             labelled(v, 0, &mut out);
             out
@@ -2189,7 +2199,10 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     let result = parsed.and_then(|a| {
         let v = execute(&mut Host, a.store.as_deref(), &a.call)?;
         Ok(
-            if a.text || matches!(a.call, Call::Brief(_) | Call::Open(_) | Call::Rules) {
+            if a.text
+                || matches!(a.call, Call::Brief(_) | Call::Open(_) | Call::Rules)
+                || pc::lines_of(&v).is_some()
+            {
                 text_of(&a.call, &v)
             } else {
                 format!("{v}\n")

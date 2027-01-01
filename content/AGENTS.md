@@ -53,4 +53,5 @@ Write to the user in Korean, as the skill `report` describes; what a pupil, a pa
 
 - Work belongs to a program that stays; `/root/workspace/work/AGENTS.md` lists the programs. Make no other directory beside them: worktrees go into the program's `wt/`, the papers of one outcome into its task directory `try/<outcome>/`, private rows into `real/`.
 - A checkout `/root/workspace/platforms/<repo>/` can lag: fetch, then read with `git -C /root/workspace/platforms/<repo> show origin/main:<path>`, and edit only in a worktree of your own.
+- Is the PC well (로컬PC 이상없어?): `ap status pc`.
 - `/root/.agents/runtime-references/` has a short page for each occasion: BUILD-AND-DELIVERY (changing a repository), CODEBASE-ORIENTATION (what lies where, names), CLI-RUNTIMES (other sessions and CLIs), ONTOLOGY-USE (the store beyond the brief), OFFICIAL-DOCS (documentation), CLOUD-CREDITS (Google credits, batch jobs, Drive, archives), EGRESS-TUNNEL (the PC's browser by this host's address).
