@@ -16,53 +16,61 @@ DEFAULT_CLOUD_USAGE = "/var/lib/agent-platform/cloud-usage.json"
 
 
 def vm_describe(vm):
-    """One describe call returning (status, last_start_ts_or_None). Empty status means unreadable."""
+    """One describe call returning (status, last start or None, last stop or None). Empty status means unreadable."""
     try:
         r = subprocess.run(
             [
                 "gcloud", "compute", "instances", "describe",
                 vm["name"], f"--zone={vm['zone']}",
-                "--format=json(status,lastStartTimestamp)",
+                "--format=json(status,lastStartTimestamp,lastStopTimestamp)",
             ],
             capture_output=True, text=True, timeout=60,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         query.say(f"vm describe error: {exc}", file=sys.stderr)
-        return "", None
+        return "", None, None
     if r.returncode != 0:
         msg = (r.stderr or r.stdout).strip().replace("\n", " ")[:200]
         query.say(f"vm describe failed (exit {r.returncode}): {msg}", file=sys.stderr)
-        return "", None
+        return "", None, None
     try:
         data = json.loads(r.stdout or "{}")
         if not isinstance(data, dict):
             raise ValueError("describe JSON is not an object")
     except (ValueError, TypeError) as exc:
         query.say(f"vm describe parse error: {exc}", file=sys.stderr)
-        return "", None
-    status = str(data.get("status") or "").strip()
-    raw_ls = data.get("lastStartTimestamp")
-    last_start = None
-    if isinstance(raw_ls, str) and raw_ls.strip():
+        return "", None, None
+
+    def at(key):
         try:
-            last_start = dt.datetime.fromisoformat(raw_ls.strip().replace("Z", "+00:00")).timestamp()
+            return dt.datetime.fromisoformat(str(data.get(key) or "").strip().replace("Z", "+00:00")).timestamp()
         except ValueError:
-            last_start = None
-    return status, last_start
+            return None
+
+    return str(data.get("status") or "").strip(), at("lastStartTimestamp"), at("lastStopTimestamp")
 
 
 def effective_spans(vm, sp, now=None):
-    """When sp has no open run, ask Google once for status and lastStartTimestamp.
-    If not TERMINATED (or unreadable), add an open span from max(lastStartTimestamp, last known end)."""
+    """sp held against what Google says of the VM now (one describe), since Google can send an operation type that spans() does not know.
+    Only TERMINATED ends a run. Any other status, or none that can be read, goes on counting: an open run stays open, and without one
+    a run is open from max(lastStartTimestamp, last known end).
+    TERMINATED ends an open run at lastStopTimestamp, Google's own time of the stop. The end of an operation of unknown type is not
+    taken: it may be no stop, and the hours after it would be lost. Without a stop at or after the start, all until now counts.
+    TERMINATED also adds the last run when it began after all runs known here: its start was of an unknown type."""
     if sp is None:
         return None
-    if any(e is None for _, e in sp):
-        return sp
-    status, last_start = vm_describe(vm)
-    if status == "TERMINATED":
-        return sp
     cur = time.time() if now is None else now
+    status, last_start, last_stop = vm_describe(vm)
     closed_ends = [e for _, e in sp if e is not None]
+    if len(closed_ends) < len(sp):
+        if status != "TERMINATED":
+            return sp
+        query.say("cloud hours: the VM is TERMINATED but no known stop ends its run: an operation type is missing in spans()", file=sys.stderr)
+        return [[s, e if e is not None else last_stop if last_stop is not None and last_stop >= s else cur] for s, e in sp]
+    if status == "TERMINATED":
+        if last_start is not None and last_stop is not None and max(closed_ends, default=0.0) < last_start < last_stop:
+            return list(sp) + [[last_start, last_stop]]
+        return sp
     anchors = [x for x in (last_start, max(closed_ends) if closed_ends else None) if x is not None]
     start = min(max(anchors), cur) if anchors else 0.0
     return list(sp) + [[start, None]]
@@ -127,7 +135,7 @@ def spans(vm_name, state_dir, allow_fail=False):
             continue
         if kind in ("start", "insert", "resume", "automaticRestart") and begin is None:
             begin = t
-        elif kind in ("stop", "guestTerminate", "preempted", "suspend", "hostError", "delete") and begin is not None:
+        elif kind in ("stop", "deferredStop", "guestTerminate", "preempted", "suspend", "hostError", "delete") and begin is not None:
             out.append([begin, t])
             begin = None
     if begin is not None:
