@@ -286,7 +286,7 @@ done
 vsql=$t/vsql; mkdir -p "$vsql"; printf 'SQLite format 3\0w1' > "$vsql/work.sqlite"; printf 'SQLite format 3\0a1' > "$vsql/notes.sqlite"
 rm -rf "$t/remote/r/dir"; mkdir -p "$t/remote/r/dir"; : > "$t/remote/r/dir/work-20200101T000000Z-cccccccccccc.sqlite.gpg"; : > "$t/remote/r/dir/work-20200201T000000Z-dddddddddddd.sqlite.gpg"
 printf '{"store":"%s","state":"%s","remote":"r:dir","recipient":"%s","keep":1}\n' "$vsql" "$state" "$rcp" > "$t/c.json"; : > "$t/calls.log"
-LSF_BAD=md5 LSF_BAD_RE='^work-2026' run
+LSF_BAD=md5 LSF_BAD_RE='^work-20(2[1-9]|[3-9])' run   # the copies of this run, not those of 2020 above; no year of today
 { [ "$rc" -eq 3 ] && [ "$(rec 'r["code"]')" = remote_verify_failed ] && [ "$(calls copyto)" -eq 2 ] && [ "$(calls lsf)" -eq 1 ] && [ "$(calls deletefile)" -eq 0 ] \
   && [ "$(ls "$t/remote/r/dir" | grep -c '^work-2020')" -eq 2 ] && state_clean && leak_free; } \
   && ok "remote_verify_failed, two domains: one wrong MD5 stops every deletion" || bad "verify sql rc=$rc $(cat "$t/out" "$t/err")"
