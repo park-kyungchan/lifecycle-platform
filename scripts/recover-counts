@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""Compare PostgreSQL table counts against <database>.counts.json in a dump tar."""
+import json, subprocess, sys, tarfile
+
+if len(sys.argv) != 3: sys.exit("usage: recover-counts <f.tar> <database>")
+tar_path, db = sys.argv[1], sys.argv[2]
+def ask(sql):
+    return subprocess.run(["docker", "exec", "-i", "--user", "postgres", "ap-pg", "psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-U", "postgres",
+                           "-d", db], input=sql, text=True, capture_output=True, check=True).stdout.splitlines()
+with tarfile.open(tar_path) as tf:
+    member = tf.extractfile(f"{db}.counts.json") if f"{db}.counts.json" in tf.getnames() else None
+    if member is None: sys.exit(f"DIFFERS: {db}.counts.json missing")
+    want = json.load(member)["tables"]
+names = ask("""SELECT '"' || n.nspname || '"."' || c.relname || '"' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE c.relkind IN ('r', 'p') AND c.relpersistence <> 't' AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')""")
+have = {t: int(ask(f"SELECT count(*) FROM {t}")[0]) for t in names}
+wrong = sorted(t for t in want.keys() | have.keys() if want.get(t) != have.get(t))
+print("equal" if want and not wrong else "DIFFERS", len(want), "tables", wrong)
+for t in wrong: print(f"  {t}: dump={want.get(t, 'missing')} db={have.get(t, 'missing')}")
+sys.exit(1 if wrong or not want else 0)

@@ -131,7 +131,7 @@ class ProgramsTest(unittest.TestCase):
         sets = config["copy"]
         self.assertTrue(all(os.path.basename(t).startswith(("edu-", "ws-edu-", "acad-")) for n in ("academy-tasks", "academy-papers") for t in sets[n]["trees"]))
         self.assertEqual(homeless, {*sets["academy-tasks"]["trees"], *sets["academy-papers"]["trees"], f"{ARCHIVE}/bundles/open", f"{ARCHIVE}/bundles/asks",
-                                    "/root/workspace/tools/line-gateway/.git"})
+                                    "/root/workspace/tools/line-gateway/.git", "/var/lib/agent-platform/private/pupil-terms"})
 
     def test_a_table_that_cannot_be_used_is_refused_by_code(self) -> None:
         good = {"name": "a", "directory": "/w/a", "also": [], "intent": "a", "repositories": [], "data": "none", "copy": "open"}

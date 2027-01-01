@@ -791,6 +791,7 @@ class PrivateCopyTest(unittest.TestCase):
                     "/root/workspace/tools/line-gateway/.git",
                     "/var/lib/learn-backend-arch",
                     "/var/lib/learn-tutor",
+                    "/var/lib/agent-platform/private/pupil-terms",
                 ],
                 "databases": [
                     "/var/lib/academy-read/edu-ops/edu-ops-cache.sqlite",

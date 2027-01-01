@@ -55,6 +55,7 @@
     "scripts/cloud-cost/**",
     "scripts/install-ap.sh",
     "scripts/install-content.sh",
+    "scripts/recover-counts",
     "scripts/test-ap-adhoc-run.py",
     "scripts/test-ap-archive.sh",
     "scripts/test-ap-google-mcp-proxy.sh",
