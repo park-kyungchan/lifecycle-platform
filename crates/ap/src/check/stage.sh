@@ -60,6 +60,12 @@ account_home=$HOME
 tree=$work/trees/$key repo=$work/repos/$key home=$work/homes/$session
 tmp=$work/tmp/$nonce in=$work/tmp/$nonce/in lines=$work/egress/$nonce.lines
 run= outside_pid= build_gate_pid= signin_pid= renew= cli_wait_pid= locked=0 patched=0 tree_placed=0
+# What the launch leaves for a caller whose link broke (specs/ap/run.md R95): the CLI's stream, its standard
+# error and, last, its exit, each of mode 0600 and named by the nonce.
+stream=$work/egress/$nonce.stream cli_err=$work/egress/$nonce.cli.err ended=$work/egress/$nonce.exit
+copy_pid= record_pids=() signalled=0 streaming=0
+# A write into a link that broke fails and ends nothing here; no child inherits a caught signal.
+trap : PIPE
 # Removes paths; a link is removed, never followed (find does not follow one, even as an argument).
 clean() { find "$@" -type d ! -perm -u=rwx -exec chmod u+rwx {} + 2>/dev/null; rm -rf -- "$@"; }
 # Makes an author's patch at most once, bounded in time, while the key lock is still held (R88 (a)).
@@ -83,6 +89,7 @@ pid_alive() {
   [ "${rest%% *}" != Z ]
 }
 finish() {
+  local rc=$? size=0
   # A hang-up or a stop during the cleanup does not cut it short.
   trap '' HUP TERM INT
   if [ -n "$cli_wait_pid" ]; then
@@ -108,6 +115,10 @@ finish() {
     fi
     wait "$cli_wait_pid" 2>/dev/null
   fi
+  for p in $copy_pid ${record_pids[@]+"${record_pids[@]}"}; do
+    kill -KILL "$p" 2>/dev/null
+    wait "$p" 2>/dev/null
+  done
   save_patch
   if [ -n "$signin_pid" ]; then
     kill -TERM "$signin_pid" 2>/dev/null
@@ -129,14 +140,27 @@ finish() {
   if [ -n "$run" ]; then clean "$run"; fi
   if [ -n "$renew" ]; then clean "$renew"; fi
   clean "$tmp"
+  # Last of all, for a caller whose link still stands, that this side ended by itself (R95): not after a
+  # signal, which is how a PC that shuts down ends it. A link that takes nothing holds this side 2 seconds.
+  if [ "$signalled" -eq 0 ]; then
+    if [ "$streaming" -eq 1 ]; then size=$(wc -c < "$stream" 2>/dev/null) || size=0; fi
+    say "ended $nonce $rc ${size//[!0-9]/}" 9>&- &
+    p=$!
+    for _ in $(seq 1 20); do pid_alive "$p" || break; sleep 0.1; done
+    kill -KILL "$p" 2>/dev/null
+    wait "$p" 2>/dev/null
+  fi
 }
 trap finish EXIT
-trap 'exit 129' HUP
-trap 'exit 143' TERM
-trap 'exit 130' INT
+trap 'signalled=1; exit 129' HUP
+trap 'signalled=1; exit 143' TERM
+trap 'signalled=1; exit 130' INT
 mkdir -p -- "$work/trees" "$work/repos" "$work/locks" "$work/used" "$work/homes" "$work/tmp" || bad "work directory"
 mkdir -p -m 0700 -- "$work/egress" && chmod 0700 -- "$work/egress" || bad "work directory"
 mkdir -- "$tmp" "$in" "$in/extra" || bad "work directory"
+# This process, so that a question (ask.sh) can tell whether the launch lives (R95): its number, its start
+# time (the 22nd field of its `stat`) and the boot it runs in.
+read -r -a st < "/proc/$$/stat" && printf '%s %s %s\n' "$$" "${st[21]}" "${boot_id:--}" > "$tmp/side" || bad "work directory"
 
 # The payload: two framed tars, then the CLI's input.
 len=
@@ -1428,6 +1452,39 @@ if [ "$kind" = agy ]; then
   cli[agy_at]=${cli[agy_at]%x}
   stdin=/dev/null
 fi
+# The CLI writes into two pipes, as it always did, and never into the link: what it writes goes into the
+# files of R95, and a separate small process copies them to the link as they grow. A link that stalls or
+# breaks ends that copy alone. The pipes lie under the random name of this run, never under the nonce.
+mkfifo -m 0600 -- "$run/stdout" "$run/stderr" || bad "stream"
+rm -f -- "$stream" "$cli_err" "$ended"
+(umask 077; set -C; : > "$stream" && : > "$cli_err") 2>/dev/null || bad "stream"
+copy='import os, sys, time
+side = os.getppid()
+files = [(os.open(sys.argv[1], os.O_RDONLY), 1), (os.open(sys.argv[2], os.O_RDONLY), 2)]
+try:
+    while os.getppid() == side:
+        last = os.path.exists(sys.argv[3])
+        moved = False
+        for fd, to in files:
+            part = os.read(fd, 65536)
+            while part:
+                part = part[os.write(to, part):]
+                moved = True
+        if not moved:
+            if last:
+                sys.exit(0)
+            time.sleep(0.1)
+except OSError:
+    pass
+sys.exit(1)
+'
+cat < "$run/stdout" > "$stream" 2>/dev/null 9>&- &
+record_pids+=("$!")
+cat < "$run/stderr" > "$cli_err" 2>/dev/null 9>&- &
+record_pids+=("$!")
+streaming=1
+"$python" -I -c "$copy" "$stream" "$cli_err" "$tmp/written" </dev/null 9>&- &
+copy_pid=$!
 # A link that ends sends no signal here: the fetch of the patch ends the CLI by `timeout`'s number and start
 # time (the 22nd field of its `stat`), which the exec keeps (run.md R88).
 cat -- "$stdin" 9>&- | { read -r -a st < "/proc/$BASHPID/stat" && printf '%s %s\n' "$BASHPID" "${st[21]}" > "$tmp/cli"
@@ -1438,16 +1495,29 @@ exec timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" \
   --bind "$home" "$home" ${credentials[@]+"${credentials[@]}"} \
   --ro-bind "$run/sock" /ap-egress --ro-bind "$run/bin" /ap-bin \
   --remount-ro / "${setenv[@]}" --chdir "$cwd" -- \
-  bash -c "$inner" ap-inner "$prog" /ap-egress/ap-egress.sock "$port" "${cli[@]}" 9>&-; } &
+  bash -c "$inner" ap-inner "$prog" /ap-egress/ap-egress.sock "$port" "${cli[@]}" 9>&-; } > "$run/stdout" 2> "$run/stderr" &
 cli_wait_pid=$!
 wait "$cli_wait_pid"
 rc=$?
 cli_wait_pid=
 rm -f -- "$tmp/cli"
 touch -- "$work/used/$key"
+# Nothing writes into the pipes any more, so both files are whole once their writers have ended.
+wait "${record_pids[@]}"
+record_pids=()
+: > "$tmp/written"
 
 # An author's work comes back as one patch (specs/ap/run.md R84), whatever ended the CLI (R88), as
 # <work>/egress/<nonce>.patch (mode 0600), which the caller's fetch reads under the key's lock and
 # leaves for the 30-day sweep.
 save_patch
+# The exit, after the stream and the patch and synced like them: where this file is, both are complete (R95).
+if (umask 077; printf '%s %s\n' "$rc" "$(wc -c < "$stream")" > "$tmp/exit") && sync -- "$stream" "$tmp/exit"; then
+  mv -T -- "$tmp/exit" "$ended" && sync -- "$work/egress"
+fi 2>/dev/null
+# The copy to the link gets 5 more seconds; a link that took not all of it gets no line that says it did.
+for _ in $(seq 1 50); do pid_alive "$copy_pid" || break; sleep 0.1; done
+if pid_alive "$copy_pid"; then kill -KILL "$copy_pid" 2>/dev/null; signalled=1; fi
+wait "$copy_pid" 2>/dev/null || signalled=1
+copy_pid=
 exit "$rc"

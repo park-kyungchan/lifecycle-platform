@@ -184,7 +184,9 @@ for name in os.listdir(d):
     finally: os.close(fd)
 print(f"{n} {r}")
 "#;
-/// The fetch (R60): waits for the key's lock, which the PC's side holds to its end, and once it holds
+/// The fetch (R60): first it ends the CLI of the launch that the caller no longer waits for, when it still
+/// runs 3 seconds later (since R95 the CLI writes into files, so a closed link alone does not end it). Then it
+/// waits for the key's lock, which the PC's side holds to its end, and once it holds
 /// it prints the lines file of the launch and removes it; without the lock in time it prints nothing,
 /// leaves the file and fails.
 const FETCH: &str = r#"work=$1 key=$2 nonce=$3
@@ -192,6 +194,14 @@ case $key in ????????????????) ;; *) exit 2 ;; esac
 case $key in *[!0-9a-f]*) exit 2 ;; esac
 case $nonce in '' | *[!0-9a-f-]*) exit 2 ;; esac
 case $work in /*) ;; *) exit 2 ;; esac
+running() { local st; read -r -a st 2>/dev/null < "/proc/$pid/stat" && [ "${st[21]-}" = "$began" ]; }
+c=$work/tmp/$nonce/cli pid= began=
+if [ -f "$c" ] && [ ! -L "$c" ] && read -r pid began < "$c"; then
+  case $pid:$began in :* | *: | *[!0-9:]*) ;; *)
+    for _ in {1..30}; do running || break; sleep 0.1; done
+    running && kill -TERM "$pid" 2>/dev/null ;;
+  esac
+fi
 mkdir -p -- "$work/locks" || exit 1
 exec 9>"$work/locks/$key" || exit 1
 flock -w 25 9 || exit 1
@@ -466,7 +476,7 @@ static PLACE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The words of a `tailscale` call as the port runs them (R58): `/usr/bin/env -i` with the four
 /// variables of this process that a `tailscale` child may have, then `tailscale` and its words.
-fn through_env(s: &impl System, words: &[&str]) -> (String, Vec<String>) {
+pub(super) fn through_env(s: &impl System, words: &[&str]) -> (String, Vec<String>) {
     let mut args = vec!["-i".to_owned()];
     args.extend(environment(s).into_iter().map(|(k, v)| format!("{k}={v}")));
     args.push("tailscale".to_owned());
@@ -504,6 +514,20 @@ fn key_of(cwd: &str) -> String {
 }
 fn host_of(ssh: &str) -> &str {
     ssh.split_once('@').map_or("", |(_, h)| h)
+}
+
+/// Whether the PC answers a ping, which waits 10 seconds (R58, R96).
+pub(super) fn ping(s: &mut impl System, stages: &Stages) -> bool {
+    let words = [
+        "ping",
+        "--c",
+        "1",
+        "--timeout",
+        "10s",
+        "--until-direct=false",
+        host_of(&stages.ssh),
+    ];
+    call(s, &words, 12_000).is_some()
 }
 
 /// What the probe printed (R58).
@@ -1006,16 +1030,7 @@ fn decide(
         Some(true) => return Place::Here("pc_held"),
         None => return Place::Here("pc_hold_unread"),
     }
-    let ping = [
-        "ping",
-        "--c",
-        "1",
-        "--timeout",
-        "10s",
-        "--until-direct=false",
-        host_of(&stages.ssh),
-    ];
-    if call(s, &ping, 12_000).is_none() {
+    if !ping(s, stages) {
         return Place::Here("pc_unreachable");
     }
     let key = key_of(&q.cwd);

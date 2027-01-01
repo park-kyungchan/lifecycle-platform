@@ -187,6 +187,8 @@ struct Fake {
     /// apply --check` runs, this text is written over the file it is given. Whether that was so.
     swap: Option<String>,
     swapped: Option<bool>,
+    /// Once the link of a launch is dead (`Fake::link`), every short pause moves the clock so many seconds.
+    pace: u64,
 }
 /// The renewal home of an `agy` launch as the call `agy --print /usage` finds it
 /// (`specs/ap/run-limits.md` R21): the modes of the copy, of its directory and of the home, the
@@ -517,6 +519,7 @@ impl Fake {
             rev_parse: None,
             swap: None,
             swapped: None,
+            pace: 0,
             git_calls: vec![],
             launches: vec![],
             dirs: BTreeMap::new(),
@@ -1136,6 +1139,11 @@ impl System for Fake {
     /// no time.
     fn pause(&mut self, d: std::time::Duration) {
         if d < std::time::Duration::from_secs(1) {
+            if self.pace > 0 && self.t.join("ts/dead").exists() {
+                let at = self.shift().as_secs() + self.pace;
+                std::fs::write(self.t.join("clock.pace"), format!("{at}\n")).unwrap();
+                std::fs::rename(self.t.join("clock.pace"), self.t.join("clock")).unwrap();
+            }
             return std::thread::sleep(d);
         }
         self.pauses.push(d);
@@ -11132,8 +11140,10 @@ st=@T@/ts
 n=$(( $(cat "$st/count" 2>/dev/null || echo 0) + 1 )); echo $n > "$st/count"
 printf '%s\n' "$*" > "$st/args.$n"
 tr '\0' '\n' < /proc/$$/environ | sort > "$st/env.$n"
+# Moves the fake clock on by that many seconds.
+tick() { _ct=@T@/clock.tmp.$$; echo $(( $(cat @T@/clock 2>/dev/null || echo 0) + $1 )) > "$_ct" && mv -f "$_ct" @T@/clock; }
 case $1 in
-  ping) [ ! -e "$st/noping" ] || exit 1; exit 0 ;;
+  ping) [ ! -e "$st/away" ] || [ ! -e "$st/dead" ] || { tick 10; exit 1; }; [ ! -e "$st/noping" ] || exit 1; exit 0 ;;
   ssh)
     shift; echo "$1" > "$st/login.$n"; shift
     text="$*"
@@ -11159,6 +11169,14 @@ case $1 in
         [ ! -e "$st/patch-fail" ] || exit 255
         if [ -e "$st/patch-text" ]; then run > /dev/null; printf 'patch %s\n' "$(wc -c < "$st/patch-text")"; cat "$st/patch-text"; exit 0; fi
         run | tee "$st/out.$n" ;;
+      # A question (R95, R96): `asks` counts them, the file `on-ask` is read first (the count is `$a`), with
+      # `away` question and ping wait in vain, and with `refuse` the login is refused at once.
+      *ap-stage-ask*)
+        a=$(( $(cat "$st/asks" 2>/dev/null || echo 0) + 1 )); echo $a > "$st/asks"
+        [ ! -e "$st/on-ask" ] || . "$st/on-ask"
+        [ ! -e "$st/away" ] || { tick 15; exit 255; }
+        [ ! -e "$st/refuse" ] || exit 255
+        run | tee "$st/out.$n" ;;
       *)
         [ ! -e "$st/launch-fail" ] || exit 255
         if [ -e "$st/launch-lost" ]; then echo '{"type":"system","subtype":"init"}'; echo 'connection to pc-1 lost' >&2; exit 255; fi
@@ -11167,7 +11185,25 @@ case $1 in
         if [ -e "$st/silent-cut" ]; then
           tee "$st/stdin.$n" | setsid bash -c 'IFS= read -r s < /proc/$$/stat; r=${s##*) }; IFS=" " read -r -a a <<< "$r"; printf "%s %s\n" "$$" "${a[19]}" >> "$1"; exec env -i HOME=@T@/pchome PATH=@T@/pcsys sh -c "$2"' _ "$st/silent.pids" "$text" 2>> "$st/stderr.$n"; exit
         fi
-        tee "$st/stdin.$n" | run 2> >(tee "$st/stderr.$n" >&2) ;;
+        # With `link-lines` the link of this one launch gives so many lines and is dead from then on, while the
+        # PC's side runs on out of reach. What the file `link-then` says follows: `break` ends the link,
+        # `hang` leaves it open, `stall` too and takes nothing more, `finish` lets a waiting CLI go and ends the link once the side has ended.
+        if [ -e "$st/link-lines" ]; then
+          mv -f "$st/link-lines" "$st/link-lines.used"
+          cat > "$st/stdin.$n"; mkfifo "$st/link.$n"
+          setsid bash -c 'IFS= read -r s < /proc/$$/stat; r=${s##*) }; IFS=" " read -r -a a <<< "$r"; printf "%s %s\n" "$$" "${a[19]}" >> "$1"; exec env -i HOME=@T@/pchome PATH=@T@/pcsys sh -c "$2"' _ "$st/silent.pids" "$text" < "$st/stdin.$n" > "$st/link.$n" 2> "$st/stderr.$n" &
+          exec 7< "$st/link.$n"
+          [ "$(cat "$st/link-then")" = stall ] || exec 7<&-
+          head -n "$(cat "$st/link-lines.used")" < "$st/link.$n"
+          : > "$st/dead"
+          case $(cat "$st/link-then") in
+            hang | stall) sleep 600 ;;
+            finish) : > @T@/pcbin/go; for _ in $(seq 1 300); do kill -0 $! 2>/dev/null || break; sleep 0.1; done ;;
+          esac
+          exit 255
+        fi
+        # Both outputs are whole before the link ends, as `ssh` leaves them.
+        tee "$st/stdin.$n" | { run 2>&1 >&3 | tee "$st/stderr.$n" >&2; } 3>&1 ;;
     esac ;;
 esac
 "#;
@@ -11306,6 +11342,10 @@ case $(cat "$here/mode" 2>/dev/null) in
       author-moved) echo moved > "$dir/moved.txt" ;;
       author-fe) printf 'ok\n' > "$tree/n.txt"; mkdir -p -- "$tree/web"; printf 'body{}\n' > "$tree/web/a.css" ;;
       author-fail) exit 1 ;;
+      # Waits for the file `go`, then says more than a pipe holds.
+      author-wait)
+        for _ in $(seq 1 600); do [ ! -e "$here/go" ] || break; sleep 0.1; done
+        printf '{"type":"pad","pad":"%0200000d"}\n' 0 ;;
       author-cut) result 'You have hit your 5-hour limit · resets 6:30pm (UTC)' true error_during_execution; exit 1 ;;
       author-tokens)
         printf '{"type":"assistant","message":{"id":"m1","role":"assistant","content":[],"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":1200000,"cache_creation_input_tokens":0}},"session_id":"%s"}\n' "$sid"
@@ -11313,6 +11353,7 @@ case $(cat "$here/mode" 2>/dev/null) in
       author-hang) _ct="@T@/clock.tmp.$$"; printf '%s\n' 120 > "$_ct" && mv -f "$_ct" "@T@/clock"; sleep 600 ;;
     esac
     result 'done' ;;
+  linger) init; result 'Verdict: accept\nhead'; sleep 600 ;;
   *) init; result 'Verdict: accept\nhead' ;;
 esac
 "#;
@@ -11382,11 +11423,11 @@ printf '{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_toke
 "#;
 /// Programs of the system that the PC's side needs, linked into `pcsys`: the stage account's `PATH`
 /// holds these and the stand-ins, so a program the test removes is missing there.
-const PC_TOOLS: [&str; 37] = [
+const PC_TOOLS: [&str; 38] = [
     "bash", "sh", "git", "tar", "od", "tr", "find", "timeout", "nice", "cat", "mkdir", "cp",
     "chmod", "touch", "rm", "date", "sleep", "seq", "head", "readlink", "mv", "dirname", "id",
     "env", "ls", "grep", "wc", "sort", "uname", "rmdir", "basename", "tail", "true", "tee", "stat",
-    "mktemp", "sync",
+    "mktemp", "sync", "mkfifo",
 ];
 fn on_path(name: &str) -> String {
     let path = std::env::var("PATH").unwrap_or_default();
@@ -11589,6 +11630,7 @@ impl Fake {
             !a.contains("ap-stage-probe")
                 && !a.contains("ap-stage-fetch")
                 && !a.contains("ap-stage-patch")
+                && !a.contains("ap-stage-ask")
                 && a.starts_with("ssh")
         };
         self.ts_calls()
@@ -13299,6 +13341,7 @@ fn pc_r60_the_proxys_lines_are_fetched_and_appended_with_run() {
     let names: Vec<_> = std::fs::read_dir(f.t.join("pcwork/egress"))
         .unwrap()
         .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "lines"))
         .collect();
     assert!(names.is_empty(), "{names:?}");
     assert_eq!(f.ts_call("ap-stage-fetch").len(), 1);
@@ -13329,6 +13372,7 @@ fn pc_r60_a_failed_fetch_and_one_without_the_lock_give_null_and_change_nothing_e
             let names: Vec<_> = std::fs::read_dir(f.t.join("pcwork/egress"))
                 .unwrap()
                 .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "lines"))
                 .collect();
             assert_eq!(names.len(), 1, "{names:?}");
         }
@@ -24582,4 +24626,241 @@ fn host_r94_cli_exits_2_with_host_unnamed_json() {
     assert_eq!(err["error"]["detail"], HOST_UNNAMED_DETAIL);
     assert!(out.stdout.is_empty());
     assert!(std::fs::symlink_metadata(f.p("cli.md.run.json")).is_err());
+}
+
+// ---- A cut order is not lost (specs/ap/run.md R95) ----------------------------------------------
+
+const PC_ASK: &str = include_str!("../src/check/ask.sh");
+impl Fake {
+    /// The link of the next launch on the PC gives `lines` lines and is dead from then on; `then` is
+    /// what follows (the stand-in `tailscale` says it).
+    fn link(&self, lines: u32, then: &str) {
+        std::fs::write(self.t.join("ts/link-then"), then).unwrap();
+        std::fs::write(self.t.join("ts/link-lines"), lines.to_string()).unwrap();
+    }
+    /// The nonce of the launch `n` (from 0) on the PC.
+    fn nonce(&self, n: usize) -> String {
+        self.launch_words(self.ts_launches()[n].0)[6].clone()
+    }
+    /// The PC's answer to a question, asked there without a link.
+    fn ask_pc(&self, nonce: &str, from: &str) -> String {
+        let out = forks::forking(|| {
+            Command::new("bash")
+                .args(["-c", PC_ASK, "ap-stage-ask", &self.p("pcwork"), nonce, from])
+                .env_clear()
+                .env("PATH", self.p("pcsys"))
+                .output()
+        })
+        .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+    /// What the PC keeps of a launch: `<work>/egress/<nonce>.<end>`.
+    fn pc_kept(&self, nonce: &str, end: &str) -> Vec<u8> {
+        std::fs::read(self.p(&format!("pcwork/egress/{nonce}.{end}"))).unwrap_or_default()
+    }
+}
+
+// spec: specs/ap/run.md#R95
+#[test]
+fn pc_r95_a_cli_whose_link_closed_ends_and_leaves_its_stream_its_patch_and_its_exit() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author-wait");
+    f.link(1, "finish");
+    f.run(&f.pc_author("implementer", "x.md")).unwrap();
+    let nonce = f.nonce(0);
+    let stream = f.pc_kept(&nonce, "stream");
+    let text = String::from_utf8(stream.clone()).unwrap();
+    assert_eq!(text.lines().count(), 4, "{}", text.len());
+    assert!(text.lines().last().unwrap().contains(r#""result":"done""#));
+    assert_eq!(
+        String::from_utf8(f.pc_kept(&nonce, "exit")).unwrap(),
+        format!("0 {}\n", stream.len())
+    );
+    assert!(f.pc_kept(&nonce, "patch").starts_with(b"diff --git "));
+    assert_eq!(f.ask_pc(&nonce, "-"), format!("done 0 {}\n", stream.len()));
+    // From an offset the rest follows, and nothing at its end.
+    let first = text.find('\n').unwrap() + 1;
+    let answer = f.ask_pc(&nonce, &first.to_string());
+    assert_eq!(
+        answer,
+        format!("done 0 {}\n{}", stream.len(), &text[first..])
+    );
+    let end = f.ask_pc(&nonce, &stream.len().to_string());
+    assert_eq!(end, format!("done 0 {}\n", stream.len()));
+    for end in ["stream", "cli.err", "exit"] {
+        let path = f.p(&format!("pcwork/egress/{nonce}.{end}"));
+        assert_eq!(mode_of(&path), 0o600, "{path}");
+    }
+    // The link had closed: this side did not say that the caller got everything.
+    let said = f.ts(&format!("stderr.{}", f.ts_launches()[0].0));
+    assert!(!said.contains("stage: pc: ended"), "{said}");
+}
+
+// spec: specs/ap/run.md#R95
+#[test]
+fn pc_r95_the_stream_that_arrives_is_the_kept_one_byte_for_byte_and_the_last_line_says_so() {
+    for mode in ["author", "forge", "author-fail"] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode(mode);
+        f.run(&f.pc_author("implementer", "x.md")).unwrap();
+        let nonce = f.nonce(0);
+        let kept = f.pc_kept(&nonce, "stream");
+        assert!(!kept.is_empty(), "{mode}");
+        let came = std::fs::read(f.p("x.md.stream.jsonl")).unwrap();
+        assert!(came == kept, "{mode}: {} {}", came.len(), kept.len());
+        let err = std::fs::read(f.p("x.md.err")).unwrap();
+        let own = f.pc_kept(&nonce, "cli.err");
+        assert_eq!(own.is_empty(), mode != "forge", "{mode}");
+        let inside = own.is_empty() || err.windows(own.len()).any(|w| w == own);
+        assert!(inside, "{mode}: the CLI's error text arrives whole");
+        let exit = i32::from(mode == "author-fail");
+        let said = format!("stage: pc: ended {nonce} {exit} {}\n", kept.len());
+        assert!(
+            err.ends_with(said.as_bytes()),
+            "{mode}: {}",
+            String::from_utf8_lossy(&err)
+        );
+    }
+    // A side that refuses before any CLI says its end too, and keeps no exit.
+    let mut f = Fake::new();
+    f.pc();
+    std::fs::write(f.t.join("pchome/.claude/.credentials.json"), "{}").unwrap();
+    f.credentials(3_600_000, 90_000_000);
+    let bad = f.t.join("pcwork/used");
+    std::fs::create_dir_all(f.t.join("pcwork")).unwrap();
+    std::fs::write(&bad, "").unwrap();
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    f.run(&f.look("x.md")).unwrap();
+    let err = std::fs::read_to_string(f.p("x.md.pc.err")).unwrap();
+    assert!(
+        err.ends_with(&format!("ended {} 3 0\n", f.nonce(0))),
+        "{err}"
+    );
+    assert!(f.pc_kept(&f.nonce(0), "exit").is_empty());
+}
+
+// spec: specs/ap/run.md#R95
+#[test]
+fn pc_r95_a_question_tells_a_living_launch_from_one_that_is_gone_and_holds_nobody() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author-wait");
+    // The link stays open and takes nothing: the PC's side is asked while it runs, and ends in seconds.
+    f.link(1, "stall");
+    let (work, pcbin) = (f.t.join("pcwork"), f.t.join("pcbin"));
+    let (asked, text) = (f.t.clone(), PC_ASK.to_owned());
+    let asking = std::thread::spawn(move || {
+        let ask = |nonce: &str| {
+            let out = forks::forking(|| {
+                Command::new("bash")
+                    .args([
+                        "-c",
+                        &text,
+                        "ap-stage-ask",
+                        work.to_str().unwrap(),
+                        nonce,
+                        "0",
+                    ])
+                    .env_clear()
+                    .env("PATH", asked.join("pcsys"))
+                    .output()
+            });
+            String::from_utf8(out.unwrap().stdout).unwrap()
+        };
+        let wait = |what: &dyn Fn() -> Option<String>| {
+            for _ in 0..400 {
+                if let Some(found) = what() {
+                    return found;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("the PC's side did not get there");
+        };
+        let nonce = wait(&|| {
+            let dir = std::fs::read_dir(work.join("egress")).ok()?;
+            let file = dir.flatten().find(|e| {
+                e.path().extension().is_some_and(|x| x == "stream")
+                    && e.metadata().is_ok_and(|m| m.len() > 0)
+            })?;
+            Some(file.path().file_stem()?.to_str()?.to_owned())
+        });
+        let lives = ask(&nonce);
+        // The same number with another start time, and another boot, are not this launch.
+        let side = work.join("tmp").join(&nonce).join("side");
+        let own = std::fs::read_to_string(&side).unwrap();
+        let w: Vec<&str> = own.split_whitespace().collect();
+        std::fs::write(&side, format!("{} 1 {}\n", w[0], w[2])).unwrap();
+        let other_start = ask(&nonce);
+        std::fs::write(&side, format!("{} {} 00000000-0000\n", w[0], w[1])).unwrap();
+        let other_boot = ask(&nonce);
+        std::fs::write(&side, &own).unwrap();
+        std::fs::write(pcbin.join("go"), "").unwrap();
+        let began = Instant::now();
+        let done = wait(&|| Some(ask(&nonce)).filter(|a| a.starts_with("done")));
+        wait(&|| (!side.exists()).then(String::new));
+        (lives, other_start, other_boot, done, began.elapsed())
+    });
+    let mut r = f.pc_author("implementer", "x.md");
+    r["timeout_seconds"] = json!(30);
+    f.run(&r).unwrap();
+    let (lives, other_start, other_boot, done, took) = asking.join().unwrap();
+    let (head, rest) = lives.split_once('\n').unwrap();
+    assert!(head.starts_with("lives ") && head != "lives 0", "{lives}");
+    assert!(rest.starts_with(r#"{"type":"system""#), "{lives}");
+    assert_eq!((&*other_start, &*other_boot), ("gone\n", "gone\n"));
+    assert!(done.starts_with("done 0 "), "{done}");
+    assert!(
+        took.as_secs() < 12,
+        "a dead link held the PC's side {took:?}"
+    );
+
+    // The PC's side is killed and can write nothing any more.
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author-wait");
+    f.link(1, "hang");
+    let t = f.t.clone();
+    let killing = std::thread::spawn(move || {
+        for _ in 0..400 {
+            let found = std::fs::read_dir(t.join("pcwork/tmp")).ok().and_then(|d| {
+                d.flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.join("cli").exists())
+            });
+            if let Some(dir) = found {
+                let side = std::fs::read_to_string(dir.join("side")).unwrap();
+                let pid = side.split_whitespace().next().unwrap().to_owned();
+                let _ = forks::forking(|| Command::new("kill").args(["-KILL", &pid]).status());
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                return dir.file_name().unwrap().to_str().unwrap().to_owned();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the PC's side did not start its CLI");
+    });
+    let mut r = f.pc_author("implementer", "x.md");
+    r["timeout_seconds"] = json!(8);
+    f.run(&r).unwrap();
+    assert_eq!(f.ask_pc(&killing.join().unwrap(), "-"), "gone\n");
+}
+
+// spec: specs/ap/run.md#R60
+#[test]
+fn pc_r60_a_look_that_goes_on_after_its_result_is_ended_by_the_fetch() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("linger");
+    f.ts_flag("silent-cut");
+    let (v, status) = f.run(&f.look("x.md")).unwrap();
+    assert_eq!((status, &v["host"]), (0, &json!("pc")), "{v}");
+    assert_eq!(
+        v["attempts"][0]["egress_lines"], 0,
+        "the key's lock came free: {v}"
+    );
+    let left = std::fs::read_dir(f.t.join("pcwork/tmp")).unwrap().count();
+    assert_eq!(left, 0, "nothing of the look is left on the PC");
 }
