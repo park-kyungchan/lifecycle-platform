@@ -272,6 +272,16 @@ while True:
     if head == tip: break
     if time.monotonic() >= end: fail("head_lags", f"pr head {head} != origin tip {tip} ({br})")
     time.sleep(min(wait, max(0, end - time.monotonic())))
+if author_family != "google":
+    # What `ap run` recorded for this branch stands above what the caller says: a plan is asked of Gemini's work only.
+    ar = run(["ont", "search"], input=json.dumps({"object_type": "run", "where": {"all": [{"eq": ["trace_id", f"branch:{repo}#{br}"]}]}, "select": ["role", "model"], "limit": 1000}))
+    try: found = json.loads(ar.stdout)["result"] if ar.returncode == 0 else None
+    except (ValueError, KeyError, TypeError): found = None
+    if not isinstance(found, dict) or not isinstance(found.get("objects"), list) or found.get("continuation"):
+        fail("author_unread", f"the store did not say who worked on {br}")
+    wrote = [{k: v.get("value") for k, v in o.get("head", {}).get("fields", {}).items()} for o in found["objects"]]
+    wrote = sorted({str(w.get("model")) for w in wrote if w.get("role") in ("implementer", "fixer") and family_of(str(w.get("model"))) == "google"})
+    if wrote: fail("author_not_true", f"--author-model {a.author_model}, but ap run recorded {', '.join(wrote)} as an author of {br}: name that model")
 mb_r = run(git + ["merge-base", "origin/main", head]); base = mb_r.stdout.strip()
 if mb_r.returncode or not base: fail("merge_base_failed", mb_r.stderr.strip())
 # Narrow the diff to what came after --since only when main was not merged in between and the earlier report read every part.
