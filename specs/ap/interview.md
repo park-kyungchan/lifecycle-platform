@@ -56,6 +56,7 @@ Each rule is one behaviour. The words of the skill are in `content/skills/interv
 - R23 [draft]: `interview criterion` draws a criterion from one or more other decided questions of an intent, once for the same words; a question that is open, or that he never had on his screen, is refused.
 - R24 [draft]: `interview thread` prints what became of an answer and stores nothing: the question, its state, the choice, his words and how they were read, when he answered, or that he gave no reason, what is expected of it, until when, and what came, or that nothing is expected, each criterion that rests on it with its check, its state, the evidence and the time of the check, or that no criterion rests on it, and for the act named as its use how often, first and last it was applied since the criterion was added, read from the log of that store.
   Which change served the criterion is not recorded, and the output says so.
+  Where he typed a short word that only chooses, it reads his message from the request that the row names and prints it as his: whole up to 300 bytes, else the first 300 with the key of the request, and it says that the part which answers this item was not kept.
 - R25 [draft]: The store holds the same rules against every caller.
   `settle_question` and `settle_question_again` belong to the role `lead` and refuse an item that is not settled by a current request of the user with verified words, one that is decided although `differs` is filled, one that is `answered` without his press or his words, one that is `withdrawn` without his words and their reading, one that was asked outside a round, and one that is replaced.
   `answered_at` of an item is `said_at` of the request by which its state stands, never the time of writing; an open item has it too, because the engine clears no value.
@@ -90,9 +91,12 @@ Each rule is one behaviour. The words of the skill are in `content/skills/interv
   `interview check` refuses a round without a session's record (`proposer_unknown`), a question that names neither an option as today's way nor `none` (`now_missing`, `now_malformed`), and one that leaves out what speaks against its recommendation (`against_missing`).
   Rounds from before stay readable.
   A maker who found nothing leaves `against` empty or writes nothing, none or 없음. The page, what is kept and `thread` then say in words that nobody found anything against it, never the bare word; no other wording is judged or changed.
+  In a round asked by message `because`, `against` and `now` may be null, which says that it was not shown to him. `seen` then names it apart, as not shown, and `thread` prints that on a line of its own.
+  On a page all is shown: `interview check`, `interview page`, and `interview settle` of a round that has a page refuse null (`not_shown_on_a_page`). A member that is left out is not null, and an empty one is not either.
 - R38 [draft]: What is expected of an answer is made from its parts.
-  `interview expect <question>` keeps a `decision` that names the question, with `expected` and `due_at` made from what is counted, its value until now, the first and the last day, the least number of cases, and which result would show it right;
+  `interview expect <question>` keeps a `decision` that names the question, with `expected` and `due_at` made from what is counted, its value until now, the first and the last day, the least number of cases looked at, and which result would show it right;
   a missing part, an end before the start and a least number below 1 are refused.
+  The sentence leaves three outcomes and no fourth: not known below the least number of cases, else right, and otherwise wrong.
   An item that is open, that he never saw, or that is our default beside a decision of his is refused, by the store too but for the last (`question_not_decided`).
   No word of the round is copied into it, because the texts of a decision are not restricted.
   `interview settle` ends by naming the answers of the round of which nothing is expected yet.
