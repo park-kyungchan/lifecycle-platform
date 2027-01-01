@@ -23090,8 +23090,8 @@ fn r93_agy_failed_renewal_and_no_turn_vs_renewed_token() {
 
 // spec: specs/ap/run.md#R93
 #[test]
-fn r93_pc_ssh_255_is_connection_lost_and_unsafe_patch_keeps_patch_level() {
-    // ssh ends 255 => connection_lost at launch.
+fn r93_a_launch_that_is_gone_is_order_gone_and_unsafe_patch_keeps_patch_level() {
+    // ssh ends 255 and the PC answers that it knows nothing of the launch => order_gone at launch.
     let mut f = Fake::new();
     f.pc();
     f.pc_mode("author");
@@ -23104,7 +23104,7 @@ fn r93_pc_ssh_255_is_connection_lost_and_unsafe_patch_keeps_patch_level() {
     assert_eq!(v["host_reason"], "pc_lost");
     assert_eq!(
         v["cause"],
-        json!({"code": "connection_lost", "at": "launch"}),
+        json!({"code": "order_gone", "at": "launch"}),
         "{v}"
     );
     assert_eq!(v["attempts"][0]["cause"], v["cause"]);
@@ -24863,4 +24863,196 @@ fn pc_r60_a_look_that_goes_on_after_its_result_is_ended_by_the_fetch() {
     );
     let left = std::fs::read_dir(f.t.join("pcwork/tmp")).unwrap().count();
     assert_eq!(left, 0, "nothing of the look is left on the PC");
+}
+
+// ---- `ap run` asks whether a launch on the PC lives (specs/ap/run.md R96) --------------------------
+
+impl Fake {
+    /// The stand-in `tailscale` reads this shell text at each question; `$a` counts them.
+    fn on_ask(&self, text: &str) {
+        std::fs::write(self.t.join("ts/on-ask"), text).unwrap();
+    }
+    fn asks(&self) -> u32 {
+        std::fs::read_to_string(self.t.join("ts/asks")).map_or(0, |n| n.trim().parse().unwrap())
+    }
+    /// An author on the PC that waits, over a link that gives one line and then does `then`.
+    fn cut_author(then: &str) -> Self {
+        let mut f = Self::new();
+        f.pc();
+        f.pc_mode("author-wait");
+        f.link(1, then);
+        f
+    }
+    /// The author's edits are in `cwd`, by the one launch on the PC, and nothing is owed.
+    fn taken(&self, v: &Value, status: u8) {
+        assert_eq!((status, &v["state"]), (0, &json!("ok")), "{v}");
+        assert_eq!(v["attempts"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!((&v["host"], &v["cause"]), (&json!("pc"), &Value::Null));
+        assert_ne!(v["patch"]["applied"], false, "{v}");
+        assert_eq!(std::fs::read(self.p("cwd/a.txt")).unwrap(), b"changed\n");
+        assert!(self.t.join("cwd/c.bin").exists() && !self.t.join("cwd/b.txt").exists());
+        assert_eq!((self.ts_launches().len(), self.here_launches()), (1, 0));
+        let kept = self.pc_kept(&self.nonce(0), "stream");
+        let held = std::fs::read(self.p("x.md.stream.jsonl")).unwrap();
+        assert!(held == kept, "{} of {} bytes", held.len(), kept.len());
+        assert!(self.owed().is_empty());
+    }
+}
+
+// spec: specs/ap/run.md#R96
+#[test]
+fn pc_r96_an_order_that_finished_during_the_cut_gives_its_result_and_runs_once() {
+    // The link breaks; or it stays open and brings nothing more, and is asked after a minute.
+    for then in ["finish", "hang"] {
+        let mut f = Fake::cut_author(then);
+        if then == "hang" {
+            std::fs::write(f.t.join("pcbin/go"), "").unwrap();
+            f.pace = 15;
+        }
+        let (v, status) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+        f.taken(&v, status);
+        assert!(f.asks() >= 1, "{then}");
+    }
+}
+
+// spec: specs/ap/run.md#R96
+#[test]
+fn pc_r96_an_order_that_lives_after_its_link_broke_is_waited_for_and_not_ended() {
+    let mut f = Fake::cut_author("break");
+    // One `gone` between two answers that it lives counts for nothing.
+    let go = f.p("pcbin/go");
+    f.on_ask(&format!(
+        "tick 45; [ $a != 2 ] || {{ echo gone; exit 0; }}; [ $a -lt 4 ] || : > {go}"
+    ));
+    let (v, status) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+    f.taken(&v, status);
+    assert!(f.asks() >= 5, "{}", f.asks());
+    assert!(f.pauses.contains(&std::time::Duration::from_secs(30)));
+    let exit = String::from_utf8(f.pc_kept(&f.nonce(0), "exit")).unwrap();
+    assert!(exit.starts_with("0 "), "nobody ended it there: {exit}");
+}
+
+// spec: specs/ap/run.md#R96
+#[test]
+fn pc_r96_an_order_gone_twice_ends_at_once_and_its_tree_is_kept() {
+    let mut f = Fake::cut_author("hang");
+    f.pace = 15;
+    f.on_ask("echo gone; exit 0");
+    let before = f.cwd_state();
+    let mut r = f.pc_author("implementer", "x.md");
+    r["timeout_seconds"] = json!(3000);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, &v["state"]), (3, &json!("failed")), "{v}");
+    assert_eq!(v["cause"], json!({"code": "order_gone", "at": "launch"}));
+    assert_eq!(f.asks(), 2);
+    assert!(f.shift().as_secs() < 1000, "not at its time");
+    assert_eq!(f.cwd_state(), before);
+    f.kept(&v, "failed");
+    assert!(f.owed().is_empty());
+}
+
+// spec: specs/ap/run.md#R96
+#[test]
+fn pc_r96_a_quick_failure_or_an_answered_ping_is_neither_silence_nor_gone() {
+    // A refused login; a PC that answers the ping and is too loaded for the question; `tailscale` that is
+    // down here, where question and ping both fail at once.
+    for case in ["refused", "loaded", "down"] {
+        let mut f = Fake::cut_author("break");
+        f.pace = 15;
+        let noping = f.p("ts/noping");
+        let fail = match case {
+            "refused" => "exit 255".to_owned(),
+            "loaded" => "tick 15; exit 255".to_owned(),
+            _ => format!(": > {noping}; exit 255"),
+        };
+        let go = f.p("pcbin/go");
+        f.on_ask(&format!(
+            "[ $(cat {}) -gt 1500 ] || {{ {fail}; }}; : > {go}",
+            f.p("clock")
+        ));
+        let mut r = f.pc_author("implementer", "x.md");
+        r["timeout_seconds"] = json!(14_000);
+        let (v, status) = f.run(&r).unwrap();
+        f.taken(&v, status);
+        assert!(f.shift().as_secs() > 1500 && f.asks() > 15, "{}", f.asks());
+    }
+}
+
+// spec: specs/ap/run.md#R96
+#[test]
+fn pc_r96_a_look_is_given_to_this_host_after_five_silent_minutes_or_at_half_its_time() {
+    // The PC is away whether the question waits for its bound or its dial fails at once.
+    for (flag, early, code) in [
+        ("away", false, "machine_silent"),
+        ("away", true, "machine_silent"),
+        ("refuse", false, "connection_lost"),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.mode("a1", "answer");
+        std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+        f.pc_mode("nores");
+        f.link(0, "break");
+        f.ts_flag(flag);
+        if early {
+            f.on_ask("exit 255");
+        }
+        f.pace = 5;
+        let mut r = f.look("x.md");
+        r["timeout_seconds"] = json!(3000);
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!((status, &v["host"]), (0, &json!("local")), "{v}");
+        assert_eq!(v["host_reason"], "pc_lost");
+        assert_eq!(v["attempts"].as_array().unwrap().len(), 2, "{v}");
+        assert_eq!(
+            v["attempts"][0]["cause"],
+            json!({"code": code, "at": "launch"}),
+            "{v}"
+        );
+        let at = f.shift().as_secs();
+        if flag == "away" {
+            assert!((300..450).contains(&at), "{at}");
+            assert_eq!(
+                f.ts_call("ap-stage-fetch").len(),
+                0,
+                "no fetch from a silent PC"
+            );
+        } else {
+            assert!((1450..1700).contains(&at), "{at}");
+        }
+    }
+}
+
+/// What this test binary prints on standard error when it runs the test `name` alone with `case` set.
+fn said_by(name: &str, case: &str) -> String {
+    let out = forks::forking(|| {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env("AP_TEST_SAID", case)
+            .output()
+    })
+    .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{said}");
+    said
+}
+
+// spec: specs/ap/run.md#R96
+#[test]
+fn pc_r96_a_pc_that_is_away_before_the_start_is_said_in_one_line() {
+    if std::env::var_os("AP_TEST_SAID").is_none() {
+        let said = said_by(
+            "pc_r96_a_pc_that_is_away_before_the_start_is_said_in_one_line",
+            "away",
+        );
+        let line = "ap run: the PC does not answer; the order did not start. Give it again when `ap status pc` says `well`, or with \"host\": \"vps\" if it is urgent.";
+        assert_eq!(said.lines().filter(|l| *l == line).count(), 1, "{said}");
+        return;
+    }
+    let mut f = Fake::new();
+    f.pc();
+    f.ts_flag("noping");
+    let (v, status) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+    assert_eq!((status, &v["unmet"]), (3, &json!("pc_unreachable")));
+    assert_eq!((f.ts_launches().len(), f.here_launches()), (0, 0));
 }

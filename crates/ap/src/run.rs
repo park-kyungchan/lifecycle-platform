@@ -13,6 +13,7 @@ macro_rules! cause {
         const { $crate::run::cause_of($code) }
     };
 }
+mod lost;
 pub(crate) mod pc;
 use std::{
     ffi::OsString,
@@ -129,7 +130,7 @@ const CAUSES: [(&str, &str); 6] = [
     ),
     (
         "launch",
-        "session_id_failed stream_file_failed err_file_failed record_write_failed home_create_failed scratch_failed door_failed egress_failed api_key_refused claude_home_failed claude_home_unsafe claude_sign_in_unfit claude_sign_in_write_failed agy_home_failed agy_token_unreadable agy_token_invalid agy_token_write_failed agy_renewal_failed codex_home_failed codex_auth_mount_failed codex_config_read_failed codex_config_write_failed codex_auth_unreadable codex_auth_invalid codex_auth_write_failed claude_home_missing debt_write_failed spawn_failed connection_lost stop_unconfirmed sign_in_revoked answer_write_failed",
+        "session_id_failed stream_file_failed err_file_failed record_write_failed home_create_failed scratch_failed door_failed egress_failed api_key_refused claude_home_failed claude_home_unsafe claude_sign_in_unfit claude_sign_in_write_failed agy_home_failed agy_token_unreadable agy_token_invalid agy_token_write_failed agy_renewal_failed codex_home_failed codex_auth_mount_failed codex_config_read_failed codex_config_write_failed codex_auth_unreadable codex_auth_invalid codex_auth_write_failed claude_home_missing debt_write_failed spawn_failed connection_lost order_gone machine_silent stop_unconfirmed sign_in_revoked answer_write_failed",
     ),
     (
         "model",
@@ -3794,6 +3795,14 @@ fn follow(file: &File, offset: &mut u64, partial: &mut Vec<u8>, seen: &mut Seen)
         }
     }
 }
+/// The bytes of a launch's stream that are held here.
+fn stream_len(file: &File) -> u64 {
+    file.metadata().map_or(0, |m| m.len())
+}
+/// Adds what an answer brought to the end of the stream; whether there was anything and it was written.
+fn append(file: &File, bytes: &[u8]) -> bool {
+    !bytes.is_empty() && file.write_all_at(bytes, stream_len(file)).is_ok()
+}
 /// The members of the record that come from the `result` events, and the state the LAST
 /// result gives: turns and tokens are the session's totals; the answer and `expect` are the last.
 fn judge(
@@ -3875,9 +3884,21 @@ fn judge(
         }
     }
 }
+/// How a launch ended (`specs/ap/run.md` R96). What follows is decided from this value, never from the
+/// record's `cause`, which only reports it.
+#[derive(Clone, Copy, PartialEq)]
 enum End {
     Result,
+    /// The CLI ended here, or the PC's side said that it ended there and everything arrived.
     Exit,
+    /// The launch on the PC was done, and its result was taken by the answers after the link broke.
+    Taken,
+    /// The PC answers, twice, that nothing of the launch runs and that it left no result.
+    Gone,
+    /// The PC has answered neither question nor ping for 5 minutes.
+    Silent,
+    /// The link of a look broke, and half of its time passed without an answer or silence.
+    Unheard,
     Timeout,
     /// The call's tokens passed the role's ceiling (`specs/ap/run.md` R86).
     Ceiling,
@@ -5437,34 +5458,29 @@ fn attempt(
         ..Seen::default()
     };
     let (mut offset, mut partial, mut kept) = (0, vec![], true);
-    let (mut err_offset, mut err_partial, mut err_skip) = (0u64, vec![], false);
     let mut place_locked = pc.is_none();
+    let mut watch = pc
+        .zip(staged.as_ref())
+        .map(|(p, made)| lost::Watch::new(&p.stages, &made.nonce, started));
+    let author = pc::author(&q.role);
+    // Set when the link is ended here before the launch is judged (R96).
+    let mut stopped_link: Option<bool> = None;
     // The launch's CPU is read every 30 seconds from its start, for every launch (R64).
     let mut cpu_last = started;
-    let mut exit_code: Option<i32> = None;
     let end = loop {
-        let exited = match child.try_wait() {
-            Ok(None) => false,
-            Ok(Some(status)) => {
-                exit_code = status.code();
-                true
-            }
-            Err(_) => true,
-        };
-        if !place_locked
-            && let (Some(p), Some(made)) = (pc, &staged)
-            && saw_pc_locked(
-                errs,
-                &mut err_offset,
-                &mut err_partial,
-                &mut err_skip,
-                &made.nonce,
-            )
+        let exited = !matches!(child.try_wait(), Ok(None));
+        if let (Some(p), Some(w)) = (pc, &mut watch)
+            && w.read(errs, s.now())
+            && !place_locked
         {
             p.release_hold();
             place_locked = true;
         }
+        let read = offset;
         follow(reader, &mut offset, &mut partial, &mut seen);
+        if let Some(w) = watch.as_mut().filter(|_| offset > read) {
+            w.byte(s.now());
+        }
         kept &= named(&q.out, &mut record, &seen);
         if seen.over() {
             break End::Ceiling;
@@ -5472,15 +5488,72 @@ fn attempt(
         if seen.done() {
             break End::Result;
         }
-        if exited {
-            break if s.now().duration_since(started) >= bound {
-                End::Timeout
-            } else {
-                End::Exit
-            };
-        }
         if s.now().duration_since(started) >= bound {
             break End::Timeout;
+        }
+        if exited {
+            match &mut watch {
+                // A link that ends before the PC's side said so is broken: whether the launch lives is
+                // asked (R96).
+                Some(w) if !w.cut && !w.ended(stream_len(reader)) => w.link_over(),
+                Some(w) if w.cut => {}
+                _ => break End::Exit,
+            }
+        }
+        if let Some(w) = watch.as_mut().filter(|w| w.due(s.now())) {
+            let mut heard = w.ask(s, stream_len(reader));
+            if matches!(heard, lost::Heard::Gone) {
+                s.pause(lost::GONE_AGAIN);
+                heard = w.ask(s, stream_len(reader));
+                if matches!(heard, lost::Heard::Gone) {
+                    break End::Gone;
+                }
+            }
+            match heard {
+                lost::Heard::Done { size, bytes } => {
+                    let more = w.cut && append(reader, &bytes);
+                    if stream_len(reader) >= size {
+                        break End::Taken;
+                    }
+                    if !w.cut {
+                        // What this link still held back comes by the answers: it is ended first, so
+                        // that nothing else writes into the stream.
+                        read_cpu(&*s, &unit, &mut record, earlier.len());
+                        stopped_link = Some(stop(s, &unit, &mut child));
+                        w.link_over();
+                    } else if more {
+                        w.more();
+                    }
+                }
+                lost::Heard::Lives { size, bytes } => {
+                    let more = w.cut && append(reader, &bytes);
+                    if more && stream_len(reader) < size {
+                        w.more();
+                    }
+                }
+                _ => {}
+            }
+            if w.silent(s.now()) {
+                if !author {
+                    break End::Silent;
+                }
+                if w.tell_silent() {
+                    eprintln!(
+                        "ap run: {}: the PC has not answered for 5 minutes; the order waits to the end of its time, for the PC may come back with its result",
+                        record_path(&q.out)
+                    );
+                }
+            }
+            if w.tell_neither() {
+                eprintln!(
+                    "ap run: {}: whether the order lives on the PC cannot be asked now (no login, or no answer within 15 seconds); asking goes on",
+                    record_path(&q.out)
+                );
+            }
+            if !author && w.unheard() && s.now().duration_since(started) >= bound / 2 {
+                break End::Unheard;
+            }
+            continue;
         }
         if s.now().duration_since(cpu_last) >= CPU_READING {
             read_cpu(&*s, &unit, &mut record, earlier.len());
@@ -5498,8 +5571,16 @@ fn attempt(
         s.pause(Duration::from_millis(100));
     };
     // A last reading before the stop, after which the scope is collected (R64).
-    read_cpu(&*s, &unit, &mut record, earlier.len());
-    let stopped = stop(s, &unit, &mut child);
+    let stopped = match stopped_link {
+        Some(stopped) => stopped,
+        None => {
+            read_cpu(&*s, &unit, &mut record, earlier.len());
+            stop(s, &unit, &mut child)
+        }
+    };
+    // A PC that is silent now gets no closing fetch, which would only wait: the debt stays (R88, R96).
+    let silent = end == End::Silent || watch.as_ref().is_some_and(|w| w.silent(s.now()));
+    let lost = matches!(end, End::Gone | End::Silent | End::Unheard);
     // The launch has ended: its pending-place hold and derived sign-in go (R15, R58, R67).
     if let Some(p) = pc {
         p.release_hold();
@@ -5519,13 +5600,12 @@ fn attempt(
     // An author's one patch, fetched once the launch on the PC has ended (R84): before the lines,
     // since it ends what still runs there and holds the key's lock (R88).
     let fetched = match (pc, &staged) {
-        (Some(p), Some(made)) if pc::author(&q.role) => {
-            Some(pc::take_patch(s, &p.stages, &p.key, &made.nonce))
-        }
+        (Some(_), Some(_)) if author && silent => Some(pc::Fetched::Silent),
+        (Some(p), Some(made)) if author => Some(pc::take_patch(s, &p.stages, &p.key, &made.nonce)),
         _ => None,
     };
     // The proxy's lines of a launch on the PC, fetched once the launch has ended (R60).
-    if let (Some(p), Some(made)) = (pc, &staged) {
+    if let (Some(p), Some(made)) = (pc.filter(|_| !silent), &staged) {
         let lines = pc::fetch(s, q, p, &made.nonce);
         record["attempts"][earlier.len()]["egress_lines"] = json!(lines);
     }
@@ -5543,7 +5623,7 @@ fn attempt(
     kept &= named(&q.out, &mut record, &seen);
     // A pending Codex `error` with no turn end after it becomes a failed turn's result when the
     // CLI ended by itself (`specs/ap/run.md` R68).
-    if matches!(end, End::Exit)
+    if matches!(end, End::Exit | End::Taken)
         && seen.results.is_empty()
         && let Some(message) = seen.codex_error.take()
     {
@@ -5556,7 +5636,8 @@ fn attempt(
     record["results"] = json!(seen.results.len());
     let mut write_failed = false;
     let mut is_error_result = false;
-    let state = match chosen(q, &seen) {
+    // A result that a lost launch had streamed is not its end: the launch is lost (R96).
+    let state = match chosen(q, &seen).filter(|_| !lost) {
         None if timed_out => "timeout",
         None => {
             record["unmet"] = json!("result_event");
@@ -5760,7 +5841,11 @@ fn attempt(
         Some(cause!("token_ceiling"))
     } else if let Some(c) = patch_level_cause {
         Some(c)
-    } else if pc.is_some() && matches!(end, End::Exit) && exit_code == Some(255) {
+    } else if end == End::Gone {
+        Some(cause!("order_gone"))
+    } else if end == End::Silent {
+        Some(cause!("machine_silent"))
+    } else if end == End::Unheard {
         Some(cause!("connection_lost"))
     } else if timed_out {
         Some(cause!("timeout"))
@@ -6470,6 +6555,8 @@ impl Deadline {
         Some(self.remaining(s)).filter(|left| *left >= self.floor)
     }
 }
+/// What an author's order whose PC is away before it starts says (`specs/ap/run.md` R96).
+const PC_AWAY: &str = "ap run: the PC does not answer; the order did not start. Give it again when `ap status pc` says `well`, or with \"host\": \"vps\" if it is urgent.";
 /// The call ends out of its deadline: `timeout` with `unmet` `deadline`; its attempts stay.
 fn out_of_deadline(out: &str, last: &mut Value) -> bool {
     last["state"] = json!("timeout");
@@ -6514,48 +6601,6 @@ fn agy_resume_reason_text(text: &str) -> Option<&'static str> {
         Some("token_expired")
     } else {
         None
-    }
-}
-/// Reads newly appended bytes of `errs` (without moving the file offset) looking for
-/// `stage: pc: locked <nonce>` (R58). Caps incomplete line buffering so a noisy stderr cannot grow.
-fn saw_pc_locked(
-    errs: &File,
-    offset: &mut u64,
-    partial: &mut Vec<u8>,
-    skip: &mut bool,
-    nonce: &str,
-) -> bool {
-    const MAX_LINE: usize = 4096;
-    let marker = format!("stage: pc: locked {nonce}");
-    let mut buf = [0u8; 4096];
-    loop {
-        let Ok(n) = errs.read_at(&mut buf, *offset) else {
-            return false;
-        };
-        if n == 0 {
-            return false;
-        }
-        *offset += n as u64;
-        for &b in &buf[..n] {
-            if b == b'\n' {
-                if !*skip {
-                    let line = partial.strip_suffix(b"\r").unwrap_or(partial);
-                    if line == marker.as_bytes() {
-                        partial.clear();
-                        return true;
-                    }
-                }
-                partial.clear();
-                *skip = false;
-            } else if !*skip {
-                if partial.len() < MAX_LINE {
-                    partial.push(b);
-                } else {
-                    partial.clear();
-                    *skip = true;
-                }
-            }
-        }
     }
 }
 /// Releases a PC placement's local hold when an attempt exits (or fails before launching).
@@ -6896,6 +6941,9 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             }
         }
         if author_pc_only && placed.is_none() {
+            if reason == Some("pc_unreachable") {
+                eprintln!("{PC_AWAY}");
+            }
             let now = stamp(SystemTime::now());
             last = json!({
                 "role": q.role, "runtime": q.runtime.word(), "model": q.model, "effort": q.effort,
@@ -8497,8 +8545,25 @@ mod tests {
                 } else {
                     r#"{"type":"result","subtype":"success","is_error":false,"result":"done","num_turns":1,"usage":{"input_tokens":1,"output_tokens":1}}"#
                 };
+                // The PC's side says at its end that it ended and how much it sent (R95).
+                let nonce = std::fs::read_dir(&self.owed_dir)
+                    .ok()
+                    .and_then(|d| {
+                        d.flatten()
+                            .map(|e| e.path())
+                            .find(|p| p.extension().is_some_and(|x| x == "json"))
+                    })
+                    .and_then(|p| p.file_stem().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_default();
+                let said = format!("stage: pc: ended {nonce} 0 {}", line.len() + 1);
                 std::process::Command::new("sh")
-                    .args(["-c", &format!("printf '%s\\n' '{line}'")])
+                    .args([
+                        "-c",
+                        "printf '%s\\n' \"$1\"; printf '%s\\n' \"$2\" >&2",
+                        "sh",
+                        line,
+                        &said,
+                    ])
                     .current_dir(cwd)
                     .stdin(stdin)
                     .stdout(stdout)
@@ -8891,8 +8956,25 @@ mod tests {
             ) -> std::io::Result<std::process::Child> {
                 let [stdin, stdout, stderr] = files;
                 let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","num_turns":1,"usage":{"input_tokens":1,"output_tokens":1}}"#;
+                // The PC's side says at its end that it ended and how much it sent (R95).
+                let nonce = std::fs::read_dir(&self.owed_dir)
+                    .ok()
+                    .and_then(|d| {
+                        d.flatten()
+                            .map(|e| e.path())
+                            .find(|p| p.extension().is_some_and(|x| x == "json"))
+                    })
+                    .and_then(|p| p.file_stem().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_default();
+                let said = format!("stage: pc: ended {nonce} 0 {}", line.len() + 1);
                 std::process::Command::new("sh")
-                    .args(["-c", &format!("printf '%s\\n' '{line}'")])
+                    .args([
+                        "-c",
+                        "printf '%s\\n' \"$1\"; printf '%s\\n' \"$2\" >&2",
+                        "sh",
+                        line,
+                        &said,
+                    ])
                     .current_dir(cwd)
                     .stdin(stdin)
                     .stdout(stdout)
