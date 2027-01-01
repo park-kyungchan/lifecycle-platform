@@ -33,6 +33,6 @@ He decides from this text alone, so it is the one part that is told in full. Wri
 - `대신` (reading: "in return"): what is given up and the worst that can come of it, never softened. When the words to type hold `gate 변경 포함` (reading: "the gate change included"), say which safeguard becomes looser, what still watches, and whether an alarm still reaches him. When nothing is given up, say that.
 - `되돌리기` (reading: "undo"): how, or that it cannot be undone.
 - `권장` (reading: "recommended"): your advice with its reason, the alternative if there is one, and what happens without an answer.
-- `입력` (reading: "type"): the exact words, alone on the last line of the block. They name the act and its target; for a gate change the target is the pull request and its head, shortened to eight characters. Say that they hold for this version alone and for 24 hours, so that a later version is asked for again.
+- `입력` (reading: "type"): the exact words, alone on the last line of the block. They name the act and its target; for a pull request with a gate change the target is its number and its head, shortened to eight characters. Say there that the words hold for this version alone and for 24 hours, so that a later version is asked for again.
 
 Put the everyday word first and the term in brackets after it. Tell it in full each time you ask, also when you asked before: "as I said earlier" makes him search. The most urgent one comes first; say when one needs another. Leave out a line only when it would be empty, never `대신`.
