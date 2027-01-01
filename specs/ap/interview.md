@@ -76,7 +76,8 @@ Each rule is one behaviour. The words of the skill are in `content/skills/interv
 - R32: How his words were understood is kept beside them in one sentence (`reading`), with who read and who confirmed it (`read_by`); a reading without a reader is refused (`reader_missing`).
   `reason` holds words of his alone. A typed word that only chooses ("a", "as recommended") is read as `picks: <what it points to, by its name>`: the choice is kept and `reason` stays empty; beside a tick that reading is refused, for there his note would be lost.
 - R33: What we recommended is kept in `default_answer` in the form of `answer`, for every kind of item, so that where he departs from us is one comparison of two properties.
-- R34: One number, one round. `interview settle` refuses a round when items with another wording stand under its number in the intent, and writes nothing (`round_of_another_wording`); the same wording is the same round, wherever its file lies and whatever changed in the fields of the round itself.
+- R34: One number, one round.
+  `interview settle` refuses a round when items with another wording stand under its number in the intent, and writes nothing (`round_of_another_wording`); the same wording is the same round, wherever its file lies and whatever changed in the fields of the round itself.
   The store refuses another text for an item that stands (`another_question`).
 - R35: He may take none of the options. The page offers it, and the reading `own: <how>` says it for words that he wrote or typed without a tick: the item is `answered`, `choice` is empty and `answer` holds his own words.
   Beside a tick of his, or one of an old page that may be his, `own` is refused (`reading_impossible`): there words that differ decide nothing.
@@ -86,7 +87,9 @@ Each rule is one behaviour. The words of the skill are in `content/skills/interv
   Said once, it stays; what the round file says itself cannot be said otherwise (`beside_known`).
 - R37: A question says who proposes, the way until now and what speaks against the recommendation, and all three are shown to him and kept in `seen`.
   `interview check` and `interview page` write who proposes into each item that does not say it, from the record of the session that asks: its last model and its id; a key of `people` names a person instead. Said once, it stays.
-  `interview check` refuses a round without a session's record (`proposer_unknown`), a question that names neither an option as today's way nor `none` (`now_missing`, `now_malformed`), and one that says nothing against its recommendation (`against_missing`). Rounds from before stay readable.
+  `interview check` refuses a round without a session's record (`proposer_unknown`), a question that names neither an option as today's way nor `none` (`now_missing`, `now_malformed`), and one that leaves out what speaks against its recommendation (`against_missing`).
+  Rounds from before stay readable.
+  A maker who found nothing leaves `against` empty or writes nothing, none or 없음. The page, what is kept and `thread` then say in words that nobody found anything against it, never the bare word; no other wording is judged or changed.
 - R38: What is expected of an answer is made from its parts.
   `interview expect <question>` keeps a `decision` that names the question, with `expected` and `due_at` made from what is counted, its value until now, the first and the last day, the least number of cases, and which result would show it right;
   a missing part, an end before the start and a least number below 1 are refused.
