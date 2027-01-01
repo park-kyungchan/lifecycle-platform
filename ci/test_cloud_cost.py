@@ -1,7 +1,9 @@
 """Stand-in tests for scripts/cloud-cost/ (watch.py, caps.py, ledger.py)."""
+import contextlib
 import datetime as dt
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import stat
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import zoneinfo
 from pathlib import Path
 
@@ -30,6 +33,14 @@ def _load_ledger():
 def _load_caps():
     loader = importlib.machinery.SourceFileLoader("cc_caps", str(CAPS_PY))
     spec = importlib.util.spec_from_loader("cc_caps", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _load_hours():
+    loader = importlib.machinery.SourceFileLoader("cc_hours", str(CC_DIR / "hours.py"))
+    spec = importlib.util.spec_from_loader("cc_hours", loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
@@ -134,6 +145,7 @@ def request_of(item):
         vm_state_file = tmp / "vm_state.txt"
         vm_state_file.write_text("RUNNING", encoding="utf-8")
         vm_last_start_file = tmp / "vm_last_start.txt"
+        vm_last_stop_file = tmp / "vm_last_stop.txt"
         vm_describe_fail_file = tmp / "vm_describe_fail.txt"
         ops_file = tmp / "ops.json"
 
@@ -161,6 +173,9 @@ elif args[:3] == ["compute", "instances", "describe"]:
             ts = lsp.read_text(encoding="utf-8").strip()
             if ts:
                 obj["lastStartTimestamp"] = ts
+        lep = pathlib.Path({str(vm_last_stop_file)!r})
+        if lep.exists():
+            obj["lastStopTimestamp"] = lep.read_text(encoding="utf-8").strip()
         print(json.dumps(obj))
     else:
         print(st)
@@ -1000,6 +1015,108 @@ else:
                     env=env, capture_output=True, text=True, timeout=20,
                 )
                 self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+
+    def _spans(self, tmp: Path, ops, *, status="TERMINATED", last_start=None, last_stop=None, cached=None, now=None):
+        """effective_spans over the stand-in of Google: its operations, and what describe says (status None: unreadable)."""
+        env, state_dir, _, _ = self._make_env(tmp)
+        (tmp / "ops.json").write_text(json.dumps([
+            {"operationType": kind, "insertTime": _iso(a), "endTime": _iso(b)} for kind, a, b in ops
+        ]), encoding="utf-8")
+        if cached is not None:
+            (state_dir / "events.json").write_text(json.dumps(cached), encoding="utf-8")
+        if status is None:
+            (tmp / "vm_describe_fail.txt").write_text("1", encoding="utf-8")
+        else:
+            (tmp / "vm_state.txt").write_text(status, encoding="utf-8")
+        for name, at in (("vm_last_start.txt", last_start), ("vm_last_stop.txt", last_stop)):
+            if at is not None:
+                (tmp / name).write_text(_iso(at), encoding="utf-8")
+        hours = _load_hours()
+        with unittest.mock.patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()):
+            return hours.effective_spans({"name": "test-vm", "zone": "test-zone"}, hours.spans("test-vm", str(state_dir)), now=now)
+
+    def test_deferred_stop_ends_the_run(self) -> None:
+        # Google's own sequence of 2026-12-30 and 12-31: a run the guest ended, the timer of 3 hours that then finds the VM off,
+        # and a run that the timer ended (the operation takes 50 s; its end is the end of the run).
+        t = [dt.datetime.fromisoformat(s).timestamp() for s in (
+            "2026-12-31T04:48:13+00:00", "2026-12-31T06:15:41+00:00", "2026-12-31T07:48:07+00:00",
+            "2026-12-31T10:37:38+00:00", "2026-12-31T10:37:44+00:00", "2026-12-31T13:37:39+00:00", "2026-12-31T13:38:29+00:00")]
+        ops = [
+            ("start", t[0] - 8, t[0]),
+            ("compute.instances.guestTerminate", t[1], t[1]),
+            ("compute.instances.deferredStop", t[2], t[2]),
+            ("start", t[3], t[4]),
+            ("compute.instances.deferredStop", t[5], t[6]),
+        ]
+        want = [[t[0], t[1]], [t[4], t[6]]]
+        # The event alone ends the run: describe gives no time here.
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._spans(Path(tmp), ops), want)
+        # The next start is a run of its own, and the hours the VM was off are in no run.
+        later = ops + [("start", t[6] + 36000, t[6] + 36000)]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._spans(Path(tmp), later, status="RUNNING"), want + [[t[6] + 36000, None]])
+
+    def test_unknown_stop_type_ends_where_google_says(self) -> None:
+        now = time.time() // 1 - 10
+        start, stop = now - 20 * 3600, now - 17 * 3600
+        ops = [("start", start - 6, start), ("compute.instances.stopNobodyKnowsYet", stop - 50, stop)]
+        for name, cached in (("read", None), ("kept_reading_from_before_the_stop", [[start, None]])):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                got = self._spans(Path(tmp), ops, last_start=start, last_stop=stop, cached=cached, now=now)
+                self.assertEqual(got, [[start, stop]])
+        # No stop time at or after the start: off, and every hour until now counts.
+        # Nor is a stop from before a restart taken, which would lose the hours after it.
+        for name, last_start, last_stop in (("none", None, None), ("of_an_older_run", None, start - 3600), ("before_a_restart", stop + 3600, stop)):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(self._spans(Path(tmp), ops, last_start=last_start, last_stop=last_stop, now=now), [[start, now]])
+        # Only TERMINATED ends a run: any other state, a state nobody knows and an unreadable one go on counting.
+        for status in ("RUNNING", "STOPPING", "PENDING_STOP", "SUSPENDING", "SUSPENDED", "PROVISIONING", "STAGING", "REPAIRING", "NEW_STATE", "", None):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(self._spans(Path(tmp), ops, status=status, last_start=start, last_stop=stop, now=now), [[start, None]])
+
+    def test_unknown_start_type_still_counts_after_its_stop(self) -> None:
+        now = time.time() // 1 - 10
+        ops = [
+            ("start", now - 30 * 3600, now - 30 * 3600),
+            ("stop", now - 29 * 3600, now - 29 * 3600),
+            ("compute.instances.startNobodyKnowsYet", now - 9 * 3600, now - 9 * 3600),
+            ("stop", now - 7 * 3600, now - 7 * 3600),
+        ]
+        first = [now - 30 * 3600, now - 29 * 3600]
+        with tempfile.TemporaryDirectory() as tmp:
+            got = self._spans(Path(tmp), ops, last_start=now - 9 * 3600, last_stop=now - 7 * 3600, now=now)
+            self.assertEqual(got, [first, [now - 9 * 3600, now - 7 * 3600]])
+        # The run that the events already hold is not counted twice, though describe's start lies a moment before the event's end.
+        with tempfile.TemporaryDirectory() as tmp:
+            got = self._spans(Path(tmp), ops[:2], last_start=now - 30 * 3600 - 1, last_stop=now - 29 * 3600 - 1, now=now)
+            self.assertEqual(got, [first])
+
+    def test_unknown_stop_does_not_close_the_gate_while_the_export_stalls(self) -> None:
+        for name, unreadable in (("terminated", False), ("unreadable", True)):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                now = time.time()
+                lg = {
+                    "at_ts": now - 5 * 86400, "through": now - 5 * 86400, "left_billed": 72000.0, "size": 400000.0, "net": 0.0,
+                    "earliest_expires_ts": now + 60 * 86400, "earliest_expires_iso": _iso(now + 60 * 86400),
+                }
+                env, state_dir, _, _ = self._make_env(Path(tmp), bq_mode="403", last_good=lg)
+                begin = now - 5 * 86400 + 3600
+                (Path(tmp) / "ops.json").write_text(json.dumps([
+                    {"operationType": "start", "insertTime": _iso(begin), "endTime": _iso(begin)},
+                    {"operationType": "compute.instances.stopNobodyKnowsYet", "insertTime": _iso(begin + 7200), "endTime": _iso(begin + 7200)},
+                ]), encoding="utf-8")
+                (Path(tmp) / "vm_state.txt").write_text("TERMINATED", encoding="utf-8")
+                (Path(tmp) / "vm_last_stop.txt").write_text(_iso(begin + 7200), encoding="utf-8")
+                if unreadable:
+                    (Path(tmp) / "vm_describe_fail.txt").write_text("1", encoding="utf-8")
+                r = subprocess.run([sys.executable, "-I", "-B", str(CC_DIR / "hours.py")], env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(json.loads(r.stdout)["running"], unreadable, r.stdout + r.stderr)
+                r = subprocess.run([sys.executable, "-I", "-B", str(WATCH_PY), "--dry"], env=env, capture_output=True, text=True, timeout=20)
+                out = json.loads(r.stdout.splitlines()[0])
+                # 5 days of disk (3500) and 2 hours (600), against 119 hours (35700).
+                self.assertEqual(out["closes_now"], ["90"] if unreadable else [], out)
+                self.assertAlmostEqual(out["not_billed_yet"], 3500 + (35700 if unreadable else 600), delta=5)
 
     def test_n2_ledger_unread_positive_exits_1_with_and_without_dry_and_still_stops(self) -> None:
         # Below 90%: both live and --dry exit 1 when ledger_unread > 0.
