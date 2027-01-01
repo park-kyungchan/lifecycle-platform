@@ -2171,9 +2171,9 @@ class RunbooksTest(unittest.TestCase):
         lines = text.splitlines()
         self.assertLessEqual(len(lines), 70, f"recover-host.md has {len(lines)} lines, limit is 70")
         self.assertIn(
-            "proven on 2026-12-22 up to step 10 in 13 minutes on an empty cloud machine; "
-            "steps 4-5, 7 (`ap-pg restore`, no manual role) and 13 changed since (step 7 proven only by the drill); "
-            "steps 11 to 14 not yet",
+            "followed by a stranger on 2027-01-01 on an empty machine with invented stores: "
+            "steps 1, 3 to 10 and 13 as written in 10 minutes; the delivery of step 14 was refused; "
+            "2, 11, 12 and the real sizes still not shown",
             text,
         )
         self.assertNotIn("not yet proven as a whole", text.lower())
@@ -2305,8 +2305,11 @@ class RunbooksTest(unittest.TestCase):
                 d.mkdir(parents=True, exist_ok=True)
             dump_src = root / "corpus.dump"
             dump_src.write_bytes(b"dump-bytes")
+            counts_src = root / "corpus.counts.json"
+            counts_src.write_text('{"schema":1,"database":"corpus","tables":{"\\"work\\".\\"heads\\"":3}}\n', encoding="utf-8")
             with tarfile.open(work_w / "f.tar", "w") as tf:
                 tf.add(dump_src, arcname="corpus.dump")
+                tf.add(counts_src, arcname="corpus.counts.json")
             calls_log = root / "calls.log"
             (bins / "systemctl").write_text(
                 f'#!/bin/sh\necho "systemctl $*" >> "{calls_log}"\nexit 0\n', encoding="utf-8"
@@ -2315,7 +2318,15 @@ class RunbooksTest(unittest.TestCase):
                 f'#!/bin/sh\necho "docker $*" >> "{calls_log}"\n'
                 'case " $* " in\n'
                 '  *" pg_restore "*) cat >/dev/null 2>&1 || true; exit 0 ;;\n'
-                '  *" psql "*) cat >/dev/null 2>&1 || true; echo "0\t${STUB_NS_COUNT:-0}"; exit 0 ;;\n'
+                '  *" psql "*)\n'
+                '    sql=$(cat)\n'
+                '    case "$sql" in\n'
+                '      *pg_depend*) printf \'0\\t%s\\n\' "${STUB_NS_COUNT:-0}" ;;\n'
+                '      *relpersistence*) printf \'"work"."heads"\\n\' ;;\n'
+                '      *"SELECT count(*) FROM "*) printf \'3\\n\' ;;\n'
+                '      *) printf \'0\\t%s\\n\' "${STUB_NS_COUNT:-0}" ;;\n'
+                '    esac\n'
+                '    exit 0 ;;\n'
                 'esac\n'
                 'exit 0\n',
                 encoding="utf-8",
@@ -2371,6 +2382,23 @@ class RunbooksTest(unittest.TestCase):
             self.assertIn("target_not_empty", cp_c.stdout)
             calls = calls_log.read_text(encoding="utf-8") if calls_log.exists() else ""
             self.assertNotIn("pg_restore", calls)
+            self.assertFalse((var_ont / "v2" / "backend.json").exists())
+
+            # Subcase C2: differing corpus.counts.json must stop Steps 6-8 BEFORE backend.json is written.
+            work_w_bad = root / "w-bad"
+            work_w_bad.mkdir()
+            bad_counts = root / "bad.counts.json"
+            bad_counts.write_text('{"schema":1,"database":"corpus","tables":{"\\"work\\".\\"heads\\"":99}}\n', encoding="utf-8")
+            with tarfile.open(work_w_bad / "f.tar", "w") as tf:
+                tf.add(dump_src, arcname="corpus.dump")
+                tf.add(bad_counts, arcname="corpus.counts.json")
+            calls_log.unlink()
+            cp_diff = subprocess.run(
+                ["bash", "-c", b2_sub], cwd=REPO_ROOT, env={**b2_env, "W": str(work_w_bad)},
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(cp_diff.returncode, 0, "differing counts must fail Steps 6-8 before backend.json")
+            self.assertIn("DIFFERS", cp_diff.stdout)
             self.assertFalse((var_ont / "v2" / "backend.json").exists())
 
             # Subcase D: bare host (no pg/data, no backend.json, empty corpus) completes Steps 6-8 cleanly via real scripts/ap-pg restore.

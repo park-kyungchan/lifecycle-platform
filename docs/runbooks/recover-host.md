@@ -30,11 +30,11 @@ W=$(umask 077 && mktemp -d /dev/shm/r.XXXXXX)
 ( set -euo pipefail
   test ! -e /var/lib/agent-platform/pg/data; test ! -L /var/lib/agent-platform/pg/data; test ! -e /var/lib/ontology-platform/ont/v2/backend.json; test ! -L /var/lib/ontology-platform/ont/v2/backend.json; test -s "$W/f.tar"   # bare-host guard
   # 6. Install host config, pull pinned image, and start empty ap-pg (roles creates ont_engine, kcpalantir_ro, empty corpus):
-  install -d -m 755 /etc/agent-platform /var/lib/agent-platform && install -m 644 host/etc/agent-platform/policy.json deploy/deliver.json /etc/agent-platform/
+  install -d -m 755 /etc/agent-platform /var/lib/agent-platform; install -m 644 host/etc/agent-platform/policy.json deploy/deliver.json /etc/agent-platform/
   install -m 644 deploy/ap-pg.service /etc/systemd/system/; systemctl daemon-reload
   docker pull pgvector/pgvector@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061; systemctl start ap-pg; systemctl enable ap-pg   # enable: a delivery enables only units that are new to the host
   # 7. Restore into empty corpus via ap-pg restore (refuses non-empty target, --exit-on-error --single-transaction, never --clean), then count work against corpus.counts.json:
-  python3 -I -B scripts/ap-pg restore --file "$W/f.tar" --database corpus --into corpus && python3 -I -B scripts/recover-counts "$W/f.tar" corpus   # must print equal before step 13 (else the next backup makes a bad restore newest)
+  python3 -I -B scripts/ap-pg restore --file "$W/f.tar" --database corpus --into corpus; python3 -I -B scripts/recover-counts "$W/f.tar" corpus   # must print equal before step 13 (else the next backup makes a bad restore newest)
   # 8. Install roles.json and write the PostgreSQL backend marker:
   S=/var/lib/ontology-platform/ont; test ! -e "$S/v2/backend.json"; install -d -m 700 "$S" "$S/v2"
   install -m 644 deploy/roles.json "$S/roles.json"; install -m 644 deploy/roles.json "$S/v2/roles.json"

@@ -6,11 +6,11 @@ Status: **followed by a stranger on 2027-01-01 on an empty machine with invented
 
 - The old host is off, and the newest `pg-hot-*` on the remote is the one that step 13 wrote.
 - What happened after the dump is missing in the store: compare `git log --merges --since=<stamp of the dump>` of each repository with `ap merge status`. A merge that the store still calls queued but `main` already holds is withdrawn (`ap merge withdraw`) before the train wakes.
-- The key was removed in step 10. Fetch it again into its own 0700 directory for parts 2 and 3 (removed at the end of part 3): `K=$(umask 077; mktemp -d /dev/shm/key.XXXXXX); mkdir -m 700 "$K/g"; gcloud secrets versions access latest --secret vps-store-backup-key-2026-12 --project project-7a7ef156-6ea9-43dd-a46 | GNUPGHOME="$K/g" gpg --batch --no-tty --import`
+- Fetch the backup key into its own 0700 directory for parts 2 and 3: `K=$(umask 077; mktemp -d /dev/shm/key.XXXXXX); mkdir -m 700 "$K/g"; gcloud secrets versions access latest --secret vps-store-backup-key-2026-12 --project project-7a7ef156-6ea9-43dd-a46 | GNUPGHOME="$K/g" gpg --batch --no-tty --import`
 
 ## 2. The Academy store
 
-Fetch, decrypt and verify as in steps 4-5, with `B=gdrive-lifecycle:vps-academy-backup-enc` and `pg-academy-` in place of `pg-hot-`, to `$W/f.tar`. Then:
+Make `W=$(umask 077; mktemp -d /dev/shm/r.XXXXXX)` (step 10 removed the old one), then fetch, decrypt with `GNUPGHOME="$K/g"` and verify as in steps 4-5, with `B=gdrive-lifecycle:vps-academy-backup-enc` and `pg-academy-` in place of `pg-hot-`, to `"$W/f.tar"`. Then:
 
 ```bash
 ( set -euo pipefail; cd /root/workspace/platforms/lifecycle-platform; A=/var/lib/ontology-platform/academy; test ! -e "$A/backend.json"
@@ -32,20 +32,29 @@ Read back: the block says `equal` and `"ok":true`. It counts the tables of `acad
 ## 3. Work, private rows and host settings
 
 1. `host-state/` was unpacked before step 12 (`recover-host.md`, the command under step 14). Put back by `RESTORE.txt` (keeping the mode each line of `RESTORE.txt` names) what it lists for `/etc/agent-platform` (`deliver.json` from here, not from `deploy/`: the two differ), `/etc/host-firewall.d`, `held-paths.json` and the drop-ins; not the two `backend.json`, which step 8 and part 2 wrote, and not `/etc/gitconfig` (part 5). Then clone the repositories that `checkouts` in `deliver.json` names, and those of `host/programs.json`: to `/root/workspace/platforms/<name>` from `https://github.com/park-kyungchan/<name>`, except `lifecycle-corpus`, which goes to `/root/workspace/external/reference-docs` (the private ones need `gh` sign-in first).
-2. That command unpacks nothing else. The work lies in the same archive, `live-copy.tar.gz` beside `extract/`: unpack it whole into an empty 0700 directory and follow steps 2 to 4 of `RESTORE.txt` (`work/`, `archive/`, `bundles/`, `EQUAL.txt`; "below `<dest>`" in step 4 is the directory ABOVE the copied one).
-3. The private copies, `vps-private-copy-enc`: for each set the newest `<set>-<stamp>.tar.zst.gpg` (the sets: `copy` in `host/private-copy.json`, each private program of `host/programs.json`, and `open-refused` when present). `GNUPGHOME="$K/g" gpg -d | zstd -d | tar --no-same-owner -x -C <empty 0700 directory>`; the paths inside are those below `/`, but for databases: these lie in `db/<file name>`, without their place. `databases` of the set in `host/private-copy.json` names it: the entry whose last path part is exactly the file name is where the SQLite file goes, and `db/<database>.pgdump` belongs to `postgres:<container>/<user>/<database>` and goes in with `pg_restore`. The set `studio-data` is not moved here: follow `docs/runbooks/restore-studio.md` with it. Look, then move. The program `learning` has its only history here. Owners: service users do not exist yet and a UID on the new machine can belong to somebody else, so unpack as root and set the owner after the program's installer in part 4 creates its user; check the archive's numeric owners with `tar -tv --numeric-owner` (non-root service trees in `host/private-copy.json`: `/var/lib/academy-gated-writes`, `/var/lib/academy-read/edu-ops/cards`, `/var/lib/gang-a/runner`, `/var/lib/gang-a/service`, `/var/lib/learn-backend-arch`, `/var/lib/learn-tutor`, and the two `academy-read` SQLite databases).
+2. Make one 0700 directory for every unpacked archive of part 3: `U=$(umask 077; mktemp -d /var/tmp/unpack.XXXXXX)`. The work lies in `live-copy.tar.gz` beside `extract/`: unpack it whole into `"$U/live-copy"` (`mkdir -m 700 "$U/live-copy"`) and follow steps 2 to 4 of `RESTORE.txt` (`work/`, `archive/`, `bundles/`, `EQUAL.txt`; "below `<dest>`" in step 4 is the directory ABOVE the copied one).
+3. The private copies, `vps-private-copy-enc`: for each set the newest `<set>-<stamp>.tar.zst.gpg` (the sets: `copy` in `host/private-copy.json`, each private program of `host/programs.json`, and `open-refused` when present). Unpack each set into `"$U/<set>"` (`mkdir -m 700 "$U/<set>"`): `GNUPGHOME="$K/g" gpg -d | zstd -d | tar --no-same-owner -x -C "$U/<set>"`; the paths inside are those below `/`, except databases, which lie in `db/<file name>`. `databases` of the set in `host/private-copy.json` names their place: the entry whose last path part is the file name for SQLite, and `postgres:<container>/<user>/<database>` for `db/<database>.pgdump` (`pg_restore`). Do not move `studio-data` here: follow `docs/runbooks/restore-studio.md` with `SSET` set to the path of `"$U/studio-data"`. Look, then move; `learning` has its only history here. Service owners are set at the end of part 4.
 4. Host settings of `host/deployments/`: slices, cron, update hour, firewall (`nft -c -f` first; it includes `/etc/host-firewall.d/tailnet.nft`). The SSH files and the login path are the owner's, with a second session open.
 5. `gcloud`, `tailscale`, `bun`, Node, `nftables`, `bubblewrap`, `adb` and `cryptsetup` are not in step 1.
 6. Corpus vectors: in no hot dump. `docs/runbooks/ap-pg.md`, "The first use", builds them from a served release of `lifecycle-corpus`.
-7. **Remove the key and every unpacked archive.** These are private rows: this block is no advice; part 3 is not done without it (list every unpacked set directory by name):
+7. **Remove the key and every unpacked archive.** These are private rows; part 3 is not done until this block succeeds:
 ```bash
-GNUPGHOME="$K/g" gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf -- "$K" "$W" "$S" "$SSET"   # plus every other unpacked set directory by name
-ls /dev/shm; ls /var/tmp
+for d in /dev/shm/key.*/g /dev/shm/r.*/g /dev/shm/lc-key.*/g; do [ -d "$d" ] && GNUPGHOME="$d" gpgconf --kill gpg-agent 2>/dev/null || true; done
+rm -rf -- /dev/shm/key.* /dev/shm/r.* /dev/shm/lc-key.* /var/tmp/unpack.* /var/tmp/lc-restore.*
+left=$(for p in '/dev/shm/key.*' '/dev/shm/r.*' '/dev/shm/lc-key.*' '/var/tmp/unpack.*' '/var/tmp/lc-restore.*'; do compgen -G "$p" || true; done); [ -z "$left" ] || { printf 'LEFT BEHIND:\n%s\n' "$left" >&2; false; }
 ```
 
 ## 4. The programs
 
 Each by its own installer, effects off: `scripts/gang-a-install` and `scripts/install-edu-ops.sh` of academy-tools, `deploy/install.sh` of learning, `tools/install_host.sh` and `tools/install_agent.sh` of phone-harness-workspace, the observatory release of kcpalantir-dashboard, the LINE gateway from the set `small`. What acts on people (the teacher's runner, the LINE gateway, the phone) is switched on last, one by one, with group E and by its own installer, after the owner has seen its page or a test message; write each into the store, because the check of part 6 does not name these units. Then `tailscale serve` for each page and the funnel for `/line/webhook` and `/line/media` alone.
+
+After the installers create the service users, set the non-root owners (`academy-mcp` is uid and gid 10000; all else stays root's):
+```bash
+if getent passwd academy-mcp >/dev/null; then chown -R academy-mcp:academy-mcp /var/lib/academy-gated-writes /var/lib/academy-read/edu-ops; fi
+if getent passwd learn-page >/dev/null; then chown -R learn-page:learn-page /var/lib/learn-backend-arch; chown -R root:learn-page /var/lib/learn-tutor; fi
+if getent passwd phoneagent >/dev/null; then chown -R phoneagent:phoneagent /var/lib/phoneagent; fi
+if getent passwd phoneworker >/dev/null; then chown -R phoneworker:phoneworker /var/lib/phoneworker; fi
+```
 
 ## 5. The timers, group by group
 

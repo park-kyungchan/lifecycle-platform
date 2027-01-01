@@ -2,12 +2,12 @@
 
 Status: **blocks 2 and 3 were run with other variable names by a stranger on 2027-01-01, rows, files and orphans right; block 0 and the apt line not tried.**
 
-**Begins** where part 3, step 3 ends: the newest set `studio-data` lies unpacked in an empty 0700 directory, called SSET here. The key is the one named in step 4 of recover-host.md and is removed after this part. **`deploy/install` of studio runs only here**, so it is taken out of part 4. Part 3 must not have moved this set into /var/lib/studio: block 2 stops when files lie there.
+**Begins** where part 3, step 3 ends: the newest set `studio-data` lies unpacked at `$U/studio-data` (called SSET here; print `"$U/studio-data"` first and type that path into `SSET` below). The key is the one fetched in part 1 of `recover-services.md` and is removed at the end of part 3. **`deploy/install` of studio runs only here**, so it is taken out of part 4. Part 3 must not have moved this set into /var/lib/studio: block 2 stops when files lie there.
 
-**0. A shell of its own, and its names.** Type `bash` first, then this; `exit` at the end. When a block stops, that shell closes: type `bash` and this block again, then the block that stopped. The names are studio's own, so that the `$W` (the key's directory) and `$C` of the host's pages stay as they are. This page neither uses nor removes the key: remove it where recover-services.md says so, and look that nothing of it is left in /dev/shm.
+**0. A shell of its own, and its names.** Type `bash` first, then this; `exit` at the end. When a block stops, that shell closes: type `bash` and this block again, then the block that stopped. The names are studio's own, so that the `$K` (the key's directory), `$W`, `$U` and `$C` of the host's pages stay as they are. This page neither uses nor removes the key: remove it where recover-services.md says so, and look that nothing of it is left in /dev/shm.
 ```bash
 set -euo pipefail; umask 077
-SSET=<directory of the unpacked set>; SREPO=/root/workspace/platforms/studio; SVAR=/var/lib/studio; SPG=studio-pg
+SSET="<directory of the unpacked set>"; SREPO=/root/workspace/platforms/studio; SVAR=/var/lib/studio; SPG=studio-pg
 sql() { docker exec "$SPG" psql -X -At -v ON_ERROR_STOP=1 -U studio -d studio -c "$1"; }
 ```
 
