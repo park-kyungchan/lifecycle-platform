@@ -5247,7 +5247,7 @@ fn attempt(
             // variables a `tailscale` child gets, and nothing else of this host.
             if let (Some(p), Some(made)) = (pc, &staged) {
                 argv.push("--".into());
-                argv.extend(pc::launch_words(p, made));
+                argv.extend(pc::launch_words(p, made, &q.role));
             }
             env = pc::environment(s);
         }
@@ -5791,6 +5791,14 @@ fn attempt(
         None
     };
     record["cause"] = ended_cause.map_or(Value::Null, Cause::value);
+    if pc.is_some() && matches!(end, End::Exit) {
+        let last = std::fs::metadata(format!("{}.stream.jsonl", q.out)).ok();
+        let last = last.filter(|m| m.len() > 0).and_then(|m| m.modified().ok());
+        let (name, last) = (record_path(&q.out), last.map(stamp));
+        if let Some(line) = pc::lost_line(&q.role, exit_code, &name, last.as_deref(), &record) {
+            eprintln!("{line}");
+        }
+    }
     mirror(&mut record, seen.worked);
     let saved = persist(&q.out, &record);
     let may_settle = saved || !bytes_not_held;
