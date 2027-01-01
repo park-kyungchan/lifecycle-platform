@@ -918,8 +918,11 @@ impl Credentials {
                 .map_or(&[][..], |(_, keys)| keys)
         };
         for (member, value) in found {
+            let mut ls = bytes.0.split(|b| *b == b'\n');
             let sec = member.strip_suffix(".client_id");
-            if let Some(s) = sec.filter(|_| path.ends_with(RCLONE) && !value.0.is_empty()) {
+            if let Some(s) = sec.filter(|_| path.ends_with(RCLONE) && !value.0.is_empty())
+                && ls.any(|l| trim(l) == format!("[{s}]").as_bytes())
+            {
                 self.clients.push((s.to_owned(), value));
                 continue;
             }
@@ -1567,17 +1570,15 @@ mod tests {
     #[test]
     fn google_refresh_form_and_order() {
         let t = ["1", "//", "0", &"Gr4Marker".repeat(4)].concat();
-        let (b30, b29) = (&t.as_bytes()[..34], &t.as_bytes()[..33]);
-        let bad = |p: &str| form(format!("{p}{}", &t[..34]).as_bytes()).is_none();
-        assert!(google_refresh_end(b30, 0) == Some(34) && form(b30) == Some(GOOGLE_REFRESH));
-        assert!(form(b29).is_none() && bad("x") && bad("/") && bad("https://h/"));
-        assert!(google_refresh_end(format!("a\\n{t}").as_bytes(), 3).is_some());
+        let f = |x: &str| form(x.as_bytes());
+        let end = |x: &str, i| google_refresh_end(x.as_bytes(), i);
+        let bad = |p: &str| f(&format!("{p}{}", &t[..34])).is_none();
+        assert!(end(&t[..34], 0) == Some(34) && f(&t[..34]) == Some(GOOGLE_REFRESH));
+        assert!(f(&t[..33]).is_none() && bad("x") && bad("/") && bad("https://h/"));
         let s = format!("use \"{t}\"!");
-        assert_eq!(google_refresh_end(s.as_bytes(), 5), Some(45));
-        assert!(spans(s.as_bytes()).iter().any(|x| x.0 == t.as_bytes()));
-        let gs = ["GOC", "SPX-", &"Gs6Marker".repeat(3), "_"].concat();
-        assert_eq!(form(format!("{t} {gs}").as_bytes()), Some(GOOGLE_SECRET));
+        assert!(end(&s, 5) == Some(45) && spans(s.as_bytes()).iter().any(|x| x.0 == t.as_bytes()));
         let av = format!("tok{} = {}01.json {t}", "en", "path_".repeat(6));
-        assert_eq!(form(av.as_bytes()), Some(GOOGLE_REFRESH));
+        assert!(end(&format!("a\\n{t}"), 3).is_some() && f(&av) == Some(GOOGLE_REFRESH));
+        assert!(f(&format!("{t} {}SPX-{}_", "GOC", "Gs6Marker".repeat(3))) == Some(GOOGLE_SECRET));
     }
 }
