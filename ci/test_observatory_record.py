@@ -4165,6 +4165,7 @@ class TestHostsGateAlertsTotalsLimits(ObservatoryTestBase):
         }
 
         orig_save = mod.save_state
+        disk = os.statvfs(self.root)
 
         def run_collect(state_dir: Path, now_iso: str, fail_at: int | None = None) -> tuple[list[str], bytes]:
             seen: list[str] = []
@@ -4178,7 +4179,8 @@ class TestHostsGateAlertsTotalsLimits(ObservatoryTestBase):
             old_env = dict(os.environ)
             os.environ.update(self.env)
             try:
-                with mock.patch.object(mod, "save_state", side_effect=wrapped_save):
+                # The free space is the one number read from the machine itself: another job's files must not look like lost data.
+                with mock.patch.object(mod, "save_state", side_effect=wrapped_save), mock.patch.object(mod.os, "statvfs", return_value=disk):
                     inp, fatal = mod.do_collect(str(state_dir), parse_iso(now_iso))
                 self.assertFalse(fatal)
                 return seen, mod.serialize_record(mod.project_inputs(inp))
