@@ -140,12 +140,39 @@
    "on": [
     "question"
    ],
-   "name": "default",
+   "name": "shows",
    "property": "seen",
    "list": false,
+   "label": "고르면",
+   "fill": "round",
+   "example": [
+    "what follows from one",
+    "what follows from other"
+   ]
+  },
+  {
+   "on": [
+    "question"
+   ],
+   "name": "default",
+   "property": "default_answer",
+   "list": false,
+   "max": 1200,
    "label": "추천",
    "fill": "round",
-   "example": 0
+   "example": 0,
+   "restricted": true
+  },
+  {
+   "on": [
+    "question"
+   ],
+   "name": "because",
+   "property": "seen",
+   "list": false,
+   "label": "추천하는 까닭",
+   "fill": "round",
+   "example": "why we recommend it"
   },
   {
    "on": [
@@ -203,6 +230,19 @@
    "list": false,
    "label": null,
    "fill": "round"
+  },
+  {
+   "on": [
+    "proposal",
+    "criterion"
+   ],
+   "name": null,
+   "property": "default_answer",
+   "list": false,
+   "max": 1200,
+   "label": null,
+   "fill": "program",
+   "restricted": true
   },
   {
    "on": [
@@ -304,6 +344,51 @@
    "max": 24000,
    "label": null,
    "fill": "answer",
+   "restricted": true
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion",
+    "whole"
+   ],
+   "name": null,
+   "property": "reading",
+   "list": false,
+   "max": 1200,
+   "label": null,
+   "fill": "reading",
+   "restricted": true
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion",
+    "whole"
+   ],
+   "name": null,
+   "property": "read_by",
+   "list": false,
+   "max": 200,
+   "label": null,
+   "fill": "reading",
+   "restricted": true
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion",
+    "whole"
+   ],
+   "name": null,
+   "property": "given",
+   "list": true,
+   "max": 2000,
+   "label": null,
+   "fill": "program",
    "restricted": true
   },
   {

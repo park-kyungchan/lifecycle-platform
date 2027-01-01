@@ -83,7 +83,7 @@ class Definition(unittest.TestCase):
     # spec: specs/ap/interview.md#R4
     def test_every_text_of_a_round_is_restricted(self):
         properties = json.loads((ROOT / SCHEMA).read_text(encoding="utf-8"))["object_types"]["question"]["properties"]
-        for name in ("text", "answer", "seen", "options", "choice", "reason", "differs", "asked", "said_by"):
+        for name in ("text", "answer", "default_answer", "seen", "options", "choice", "reason", "reading", "read_by", "given", "differs", "asked", "said_by"):
             self.assertIs(properties[name].get("restricted"), True, name)
 
     # spec: specs/ap/interview.md#R1

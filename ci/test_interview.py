@@ -63,6 +63,7 @@ class Check(Case):
             "default_missing@questions/1-1": lambda r: r["questions"][0].pop("default"),
             "default_malformed@questions/1-1": lambda r: r["questions"][0].update(default=2),
             "default_malformed@questions/1-2": lambda r: r["questions"][1].update(default=[2, 0]),
+            "shows_malformed@questions/1-2": lambda r: r["questions"][1].update(shows=["one alone"]),
             "options_malformed@questions/1-1": lambda r: r["questions"][0].update(options=["one", "one "]),
             "field_missing@questions/1-3: why": lambda r: r["questions"][2].update(why=" "),
             "field_missing@criteria/C1: fail": lambda r: r["criteria"][0].pop("fail"),
@@ -216,7 +217,7 @@ console.log(Interview.text());""")
         status, out, err = run("read", self.round(), self.dir / "a.txt")
         self.assertEqual(status, 0, err)
         for line in ("6 items. 6 he chose", "Open: none.", "sees the default? → that", "**His words on the whole:** the whole", "options? → other", "hold? → b / c",
-                     '→ {"order": ["b", "a"]}', "not ask for → out", "→ feels wrong to him. His words: two lines #1-1"):
+                     '→ {"order": ["b", "a"]}', "not ask for → out", "→ feels wrong to him. His words: two ⏎ lines #1-1"):
             self.assertIn(line, out)
 
     def test_what_he_did_not_see_or_answer_comes_back_by_name(self):
@@ -235,17 +236,31 @@ console.log(Interview.text());""")
 console.log(JSON.stringify([Interview.changes(), Interview.pressed('1-1'), Interview.pressed('1-2'), Interview.get('1-2'), Interview.missing()]));""")
         self.assertEqual(json.loads(out), [["1-1"], True, False, [0, 2], ["1-2", "1-3", "1-4", "P1", "C1"]])
 
+    # spec: specs/ap/interview.md#R11
+    def test_his_line_breaks_come_back_as_he_made_them(self):
+        text = self.node("Interview.note('1-1', 'one line\\nand  another\\n\\nthe last '); Interview.note('all', 'a\\nb'); console.log(Interview.text());")
+        paste = MODULE.Paste(self.form, text)
+        self.assertEqual((paste.of("1-1")["note"], paste.changed["all"]["note"]), ("one line\nand another\n\nthe last", "a\nb"))
+        (self.dir / "a.txt").write_text(text, encoding="utf-8")
+        self.assertIn("His words: one line ⏎ and another ⏎  ⏎ the last", run("read", self.round(), self.dir / "a.txt")[1])
+
+    # spec: specs/ap/interview.md#R26
+    def test_a_question_to_answer_first_hides_what_we_recommend_and_why(self):
+        names = "console.log(JSON.stringify(Interview.parts('1-4').map(p => p.name)));"
+        before, after = json.loads(self.node(names)), json.loads(self.node("Interview.set('1-4', 1);" + names))
+        self.assertEqual((set(after) - set(before), {"shows", "options"} <= set(before)), ({"default", "because"}, True))
+
     # spec: specs/ap/interview.md#R9
     def test_words_beside_a_default_that_he_did_not_press_are_not_his_tick(self):
         text = self.node("Interview.note('1-1', 'do not do that'); Interview.note('1-4', 'later'); Interview.set('1-2', [0, 2]); console.log(Interview.text());")
         self.assertIn("  → 안 누름, 추천은 (1) one\n  덧붙임: do not do that", text)
         paste = MODULE.Paste(self.form, text)
-        self.assertEqual([(key, paste.of(key)["pressed"]) for key in paste.items], [("1-1", "no"), ("1-2", "yes"), ("1-3", "no"), ("1-4", "no"), ("P1", "no"), ("C1", "no")])
+        self.assertEqual([(key, paste.of(key)["pressed"]) for key in paste.items], [("1-1", "no"), ("1-2", "yes"), ("1-3", "not_seen"), ("1-4", "no"), ("P1", "not_seen"), ("C1", "not_seen")])
         (self.dir / "a.txt").write_text(text, encoding="utf-8")
         self.assertIn("- 1-1 *our default, he only wrote* a question with options? → one. His words: do not do that", run("read", self.round(), self.dir / "a.txt")[1])
         before = text.replace("누르거나", "고르거나").replace("안 누름, 추천은 ", "")  # the page before the press was kept
         paste = MODULE.Paste(self.form, before)
-        self.assertEqual([paste.of(key)["pressed"] for key in ("1-1", "1-2", "1-3", "1-4")], ["not_known", "not_known", "not_known", "no"])
+        self.assertEqual([paste.of(key)["pressed"] for key in ("1-1", "1-2", "1-3", "1-4")], ["not_known", "not_known", "not_seen", "no"])
 
     # spec: specs/ap/interview.md#R7
     # spec: specs/ap/interview.md#R8
@@ -255,7 +270,7 @@ Interview.parts('C1').map(p => p.text), Interview.title('P1')]));"""))
         named = [row["name"] for row in MODULE.FIELDS if row["label"] and "question" in row["on"]]
         self.assertEqual([name for name, _ in out[0]], named)
         self.assertEqual(dict(out[0])["default"], "one")
-        self.assertEqual(out[1:], [[name for name in named if name != "default"], ["a case that passes", "a case that fails"], "a function he did not ask for"])
+        self.assertEqual(out[1:], [[name for name in named if name not in ("default", "because")], ["a case that passes", "a case that fails"], "a function he did not ask for"])
         for name in named:
             value = {"options": "['one', 'new']", "default": "1"}.get(name, "'another'")
             out = self.node(f"Interview.set('1-1', 1); Interview.round.questions[0].{name} = {value}; console.log(Interview.pressed('1-1'));")

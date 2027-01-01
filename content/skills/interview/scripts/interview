@@ -5,12 +5,23 @@
   interview check r<N>.json               refuses a round that he could not answer by leaving it alone, or without its basis and counsels
   interview page r<N>.json [design.html]  prints the design (or the plain page) with the questions and assets/answers.js at its marker
   interview read r<N>.json answer.txt     prints every decision of the round as Markdown, from the text he pasted
-  interview settle r<N>.json answer.txt --request KEY [--readings f.json] [--said-by PERSON] [--dry-run]
+  interview settle r<N>.json answer.txt --request KEY [--readings f.json --read-by WHO] [--page FILE] [--said-by PERSON] [--dry-run]
                                           stores what came back, each item as a question, and the criteria he agreed to; KEY is the request
-                                          that holds his message. f.json: {"<item>": "same" | "differs: <how>" | "adds: <request key>"} for
-                                          each item with words or a free answer, and "all" for his words on the whole
-  interview criterion QUESTION --statement TEXT --check TEXT [--use STORE:ACTION]
-                                          draws a criterion from any other answer
+                                          that holds his message, WHO read his words and who confirmed it, FILE the page as he was given it
+                                          (default: r<N>.html beside the round). f.json gives for each item with words or a free answer, and
+                                          for "all", his words on the whole, a reading or a list of readings:
+                                            "same: <how you understood him, one sentence>"   he agrees with what was chosen
+                                            "differs: <how>"       nothing is decided, it is asked again
+                                            "drops: <how>"         his words make the question pointless
+                                            "adds: <request key>"  an order of its own beside it
+                                          answer.txt may also be a message he typed. Then f.json names the items that it settles, and no other
+                                          is touched: {"<item>": {"choice": "(2)", "words": "<his words for it>", "reading": "same: ..."}} with
+                                          the choice as the copied text writes it: (1), (1,3), = "text", 넣기, 빼기, 맞음, 이상함; or
+                                          {"<item>": "left alone"}
+  interview criterion QUESTION... --statement TEXT --check TEXT [--use STORE:ACTION]
+                                          draws a criterion from any other answers
+  interview criterion QUESTION... --add-to CRITERION
+                                          names the answers that an existing criterion rests on, beside those it names already
   interview thread QUESTION               prints what became of an answer: options, choice, words, criteria and use (changes: once a review names criteria)
 
 The fields of an item stand in assets/fields.json, built from ontology/contract/question.ts; no field is named here that is only carried.
@@ -42,7 +53,7 @@ STORES = {"work": (STORE, "lead"), "academy": ("/var/lib/ontology-platform/acade
 USE = re.compile(r"[a-z][a-z0-9_]*:[a-z][a-z0-9_]*")
 NOT_KNOWN = "not known"
 UNLIKE = "two people answered unlike: "
-BATCH = 50  # items of one batch: the engine takes 64
+BATCH, BATCH_BYTES = 50, 60000  # one batch: the engine takes 64 actions, and 65536 bytes of a request
 
 
 def rows(kind, **having):
@@ -59,7 +70,8 @@ def form():
     def question(key, ask, **other):
         return {"id": key, **example("question"), "ask": ask, **other}
     free = question("1-3", "a question for a slider, an order or a drawing?", default=10)
-    free.pop("options")
+    for name in ("options", "shows"):
+        free.pop(name)
     return {
         "id": "the-key-of-the-intent", "round": 1, "stage": "intent", "title": "the title he sees",
         "whole": "what this work is a part of, and which part this round settles", "basis": ["palantir/<path>:<line> what follows from it, or: searched in vain for <words>"],
@@ -67,7 +79,7 @@ def form():
         "settled": ["what earlier rounds decided, one sentence each; the page shows it first"],
         "questions": [
             question("1-1", "a question with options?"),
-            question("1-2", "a question where several may hold?", options=["a", "b", "c"], many=True, default=[0, 2]),
+            question("1-2", "a question where several may hold?", options=["a", "b", "c"], shows=["what follows from a", "from b", "from c"], many=True, default=[0, 2]),
             free,
             question("1-4", "a question that decides the design: he answers before he sees the default?", options=["this", "that"], default=1, first=True),
         ],
@@ -204,6 +216,8 @@ def default_faults(item, place):
         return []
     if not isinstance(options, list) or len(options) < 2 or len({one(o) for o in options}) != len(options):
         return [f"options_malformed@{place}: at least two, all different"]
+    if item.get("shows") is not None and not (isinstance(item["shows"], list) and len(item["shows"]) == len(options)):
+        return [f"shows_malformed@{place}: one text for each option, in their order"]
     picked = item["default"] if item.get("many") else [item["default"]]
     if not isinstance(picked, list) or any(type(i) is not int or not 0 <= i < len(options) for i in picked) or picked != sorted(set(picked)):
         return [f"default_malformed@{place}: the index of an option from 0, or with many a rising list of them"]
@@ -312,15 +326,17 @@ class Paste:
             else:  # a terminal broke a long line
                 parts[key][part] += " " + line
         for key, part in parts.items():
+            note = re.sub(r" *⏎ *", "\n", part.get("note", ""))  # the page writes his line breaks so, for a terminal breaks lines too
             if key == "all":
-                self.changed[key] = {"value": None, "pressed": "no", "note": part.get("note", "")}
+                self.changed[key] = {"value": None, "pressed": "no", "note": note}
                 continue
             if "value" not in part:
                 raise Refused(f"answer_unreadable@{key}: the line with → is missing")
-            self.changed[key] = {**self.choice(key, part["value"]), "note": part.get("note", "")}
+            self.changed[key] = {**self.choice(key, part["value"]), "note": note}
         count = len([key for key in self.changed if key != "all"])
         if int(declared.group(2)) != count:
             raise Refused(f"answer_cut@answer: it declares {declared.group(2)} changed items and holds {count}")
+        self.covers = [*self.items, *(["all"] if "all" in self.changed else [])]  # what it says something about
 
     def choice(self, key, text):
         kind, item = self.items[key]
@@ -339,7 +355,41 @@ class Paste:
             return self.changed[key]
         kind, item = self.items[key]
         value = default_of(kind, item)
-        return {"value": value, "pressed": "no" if self.records_press or value is None else "not_known", "note": ""}
+        return {"value": value, "pressed": "not_seen" if key in self.unseen else "no" if self.records_press or value is None else "not_known", "note": ""}
+
+
+class Typed(Paste):
+    """A message that he typed: the readings file says which items it settles, what he chose there and with which of his words."""
+
+    def __init__(self, round_, text, given):
+        self.items, self.changed, self.unseen, self.who, self.outside, self.records_press = items_of(round_), {}, [], None, [], True
+        self.covers, faults = [], []
+        alone = len([said for said in given.values() if isinstance(said, dict)]) == 1  # then the whole message is about it
+        for key, said in given.items():
+            if key != "all" and key not in self.items:
+                raise Refused(f"unknown_item@{key}: not in this round")
+            self.covers.append(key)
+            if said == "left alone" and key != "all":
+                continue
+            if not isinstance(said, dict) or set(said) - {"choice", "words", "reading"}:
+                faults.append(f'answer_malformed@{key}: {{"choice", "words", "reading"}} or "left alone", for this is a typed message')
+                continue
+            words = str(said.get("words") or (text if alone else "")).strip()
+            if not words:
+                faults.append(f"words_missing@{key}: the part of his message that answers it")
+            value = value_of(*self.items[key], str(said["choice"]), key) if said.get("choice") and key != "all" else None
+            self.changed[key] = {"value": value, "pressed": "no" if value is None else "yes", "note": words}
+        if faults:
+            raise Refused("\n".join(faults))
+
+
+def answer_of(round_, text, given):
+    """What came back, and the reading of each item with words."""
+    if "[인터뷰 답]" in text:
+        return Paste(round_, text), given
+    if not any(isinstance(said, dict) or said == "left alone" for said in given.values()):
+        raise Refused("answer_without_head@answer: this is no copied text; for a typed message the readings file names what it settles (see the usage)")
+    return Typed(round_, text, given), {key: said.get("reading") for key, said in given.items() if isinstance(said, dict)}
 
 
 def default_of(kind, item):
@@ -397,6 +447,11 @@ def title_of(kind, item):
     return one(item["ask"] if kind == "questions" else item["name"] if kind == "proposals" else item["text"])
 
 
+def flat(note):
+    """His words in one line, each break of his shown."""
+    return " ⏎ ".join(part.strip() for part in note.splitlines())
+
+
 def read(round_, text):
     paste = Paste(round_, text)
     items, changed, unseen = paste.items, paste.changed, paste.unseen
@@ -410,7 +465,7 @@ def read(round_, text):
     if paste.who:
         out += ["", f"Answered by: {paste.who}"]
     if "all" in changed:
-        out += ["", f"**His words on the whole:** {changed['all']['note']}"]
+        out += ["", f"**His words on the whole:** {flat(changed['all']['note'])}"]
     heading = None
     for key, (kind, item) in items.items():
         title = one(item.get("group") or kind.capitalize())
@@ -420,7 +475,7 @@ def read(round_, text):
         answer = paste.of(key)
         mark = " **his**" if answer["pressed"] == "yes" else " *our default, he only wrote*" if key in changed and answer["pressed"] == "no" and answer["value"] is not None \
             else " *our default or his tick, the page did not say*" if key in changed and answer["pressed"] == "not_known" else " *not seen*" if key in unseen else ""
-        out.append(f"- {key}{mark} {title_of(kind, item)} → {shown(kind, item, answer['value'])}" + (f". His words: {answer['note']}" if answer["note"] else ""))
+        out.append(f"- {key}{mark} {title_of(kind, item)} → {shown(kind, item, answer['value'])}" + (f". His words: {flat(answer['note'])}" if answer["note"] else ""))
     if paste.outside:
         out += ["", "Outside the copied text: " + " | ".join(paste.outside)]
     return "\n".join(out)
@@ -428,19 +483,24 @@ def read(round_, text):
 
 # The way into the store.
 
+def written(value):
+    """JSON as it goes to the engine, which counts bytes: three to a letter of his, not the six of an escape."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+
 class Store:
-    """The work store through `ont`: reads, and one batch of actions at a time, which is written whole or not at all."""
+    """The work store through `ont`: reads, and batches of actions."""
 
     def __init__(self, path, role=None):
         self.path, self.env = path, {**os.environ, "ONT_ROLE": role or os.environ.get("ONT_ROLE") or "lead"}
 
     def call(self, args, body):
-        done = subprocess.run([os.environ.get("ONT_BIN") or "ont", "--sql-store", str(self.path), *args], input=json.dumps(body), env=self.env,
-                              capture_output=True, text=True, timeout=300)
+        done = subprocess.run([os.environ.get("ONT_BIN") or "ont", "--sql-store", str(self.path), *args], input=written(body), env=self.env,
+                              capture_output=True, timeout=300)
         try:
             answer = json.loads(done.stdout)
         except ValueError:
-            raise Refused(f"store_unreadable@{args[0]}: exit {done.returncode}, {one(done.stderr)[:300]}")
+            raise Refused(f"store_unreadable@{args[0]}: exit {done.returncode}, {one(done.stderr.decode(errors='replace'))[:300]}")
         if done.returncode or answer.get("status") != "ok":
             told = answer.get("result") if isinstance(answer.get("result"), dict) else answer
             raise Refused(f"store_refused@{args[-1]}: " + json.dumps({k: told[k] for k in ("code", "failed", "messages", "field", "rule", "hint", "item") if k in told}, ensure_ascii=False))
@@ -469,8 +529,19 @@ class Store:
         return self.rows(result["objects"][0]["id"]["object_type"], [row["id"]["native_key"] for row in result["objects"]]) if result["objects"] else {}
 
     def batch(self, name, actions):
-        digest = hashlib.sha256(json.dumps(actions, sort_keys=True).encode()).hexdigest()
-        return self.call(["action", "batch"], {"request_id": f"{name}-{digest[:16]}", "actions": actions})
+        """Written whole or not at all. More than one request can hold go in several, one after the other."""
+        groups, size = [[]], 0
+        for action_ in actions:
+            own = len(written(action_)) + 2
+            if groups[-1] and (len(groups[-1]) == BATCH or size + own > BATCH_BYTES):
+                groups.append([])
+                size = 0
+            groups[-1].append(action_)
+            size += own
+        for group in groups:
+            digest = hashlib.sha256(json.dumps(group, sort_keys=True).encode()).hexdigest()
+            result = self.call(["action", "batch"], {"request_id": f"{name}-{digest[:16]}", "actions": group})
+        return result
 
     def one(self, object_type, key):
         found = self.rows(object_type, [key])
@@ -498,35 +569,42 @@ def has_words(kind, item, answer):
     return bool(texts(answer["value"]) - texts(item["default"]))
 
 
-def readings_of(paste, given):
+READING = re.compile(r"(same|differs|drops|adds):\s*(\S.*)", re.S)
+
+
+def readings_of(paste, given, read_by):
     """One reading for every item with words. Nobody guesses: a missing one is refused, with his words beside it."""
     faults, out = [], {}
     needed = [key for key in paste.changed if key == "all" or has_words(*paste.items[key], paste.changed[key])]
     for key in needed:
         said = given.get(key)
-        reading = {"differs": "", "adds": []}
+        reading = {"kind": None, "differs": "", "adds": [], "reading": ""}
         for line in said if isinstance(said, list) else [said]:
-            differs, adds = re.fullmatch(r"differs:\s*(\S.*)", line or "", re.S), re.fullmatch(r"adds:\s*(\S.*)", line or "", re.S)
+            found = READING.fullmatch(line) if isinstance(line, str) else None
             if line is None:
                 answer = paste.changed[key]
-                faults.append(f"reading_missing@{key}: " + ("" if key == "all" else f"→ {shown(*paste.items[key], answer['value'])} (pressed: {answer['pressed']}); ") + f"his words: {answer['note'] or 'the answer itself'}")
-            elif differs:
-                reading["differs"] = one(differs.group(1))
-            elif adds:
-                reading["adds"] += re.split(r"[\s,]+", adds.group(1).strip())
-            elif line == "same":
-                if key != "all" and paste.changed[key]["value"] is None:
-                    faults.append(f"reading_impossible@{key}: he chose nothing, so his words agree with nothing: 'differs: ...' or 'adds: ...'")
+                faults.append(f"reading_missing@{key}: " + ("" if key == "all" else f"→ {shown(*paste.items[key], answer['value'])} (pressed: {answer['pressed']}); ") + f"his words: {flat(answer['note']) or 'the answer itself'}")
+            elif not found or (found[1] != "adds" and reading["kind"]) or (key == "all" and found[1] == "drops"):
+                faults.append(f"reading_malformed@{key}: one of 'same: <how you understood him>', 'differs: <how>' or 'drops: <how>', and 'adds: <request key>' beside it or alone")
+            elif found[1] == "adds":
+                reading["adds"] += re.split(r"[\s,]+", found[2].strip())
             else:
-                faults.append(f"reading_malformed@{key}: 'same', 'differs: <how>' or 'adds: <request key>'")
+                reading["kind"] = found[1]
+                reading["differs" if found[1] == "differs" else "reading"] = one(found[2])
+                if found[1] == "same" and key != "all" and paste.changed[key]["value"] is None:
+                    faults.append(f"reading_impossible@{key}: he chose nothing, so his words agree with nothing: 'differs: ...', 'drops: ...' or 'adds: ...'")
         out[key] = reading
     faults += [f"reading_without_words@{key}: he wrote nothing there" for key in given if key not in needed]
+    if needed and not one(read_by or ""):
+        faults.append("reader_missing@--read-by: who read his words, and who confirmed it")
     if faults:
         raise Refused("\n".join(faults))
     return out
 
 
 def state_of(kind, answer, reading):
+    if reading["kind"] == "drops":
+        return "withdrawn"
     if reading["differs"] or (answer["value"] is None and kind != "whole"):
         return "open"
     if kind == "whole" or answer["pressed"] == "yes":
@@ -535,7 +613,20 @@ def state_of(kind, answer, reading):
     return "answered" if answer["note"] and not reading["adds"] else "assumed"
 
 
-def rows_of(round_, paste, readings, request, who):
+def given_of(round_, path, page_path, typed):
+    """The page and the round file as he was given them: where they lie and what they are. The page has to hold the wording he answered."""
+    page_file = Path(page_path) if page_path else Path(path).with_suffix(".html")
+    files = [Path(path)]
+    if page_file.is_file():
+        if digest_of(round_).encode() not in page_file.read_bytes():
+            raise Refused(f"page_of_another_wording@{page_file}: it does not hold {digest_of(round_)}, the wording of the round file")
+        files.insert(0, page_file)
+    elif page_path or not typed:
+        raise Refused(f"page_missing@{page_file}: name the page as he was given it with --page")
+    return [f"{file.resolve()} sha256:{hashlib.sha256(file.read_bytes()).hexdigest()}" for file in files]
+
+
+def rows_of(round_, paste, readings, request, who, read_by, given):
     """The rows of the round as they shall stand: key -> property -> value, references as bare keys."""
     people, out = round_.get("people") or {}, {}
 
@@ -546,33 +637,36 @@ def rows_of(round_, paste, readings, request, who):
                 raise Refused(f"not_asked_of@{key}: {who} answered, asked is {', '.join(asked)}")
             return
         person = who or asked[0]
-        reading = readings.get(key, {"differs": "", "adds": []})
+        reading = readings.get(key, {"kind": None, "differs": "", "adds": [], "reading": ""})
         state = state_of(kind, answer, reading)
         row = {"text": title}
         if kind != "whole":
             for field in rows(KIND[kind], fill="round"):  # every field that is only carried goes this way
                 value = item.get(field["name"])
-                if field["property"] in (None, "asked", "again_of", "text") or value is None:
+                if field["property"] in (None, "asked", "again_of", "text", "default_answer") or value is None:
                     continue
                 if field["property"] == "seen":
-                    if field["label"]:
-                        late = " (답한 뒤에 보임)" if field["name"] == "default" and item.get("first") else ""
-                        words = choice_words(kind, item, value) if field["name"] == "default" else [one(v) for v in value] if isinstance(value, list) else [one(value)]
-                        row.setdefault("seen", []).append(f"{field['label']}{late}: {' / '.join(words)}")
+                    row.setdefault("seen", []).append(f"{field['label']}: {' / '.join(map(one, value)) if isinstance(value, list) else one(value)}")
                 else:
                     row[field["property"]] = [one(v) for v in value] if field["list"] else value
+            # What we recommended has a property of its own, in the form of the answer, so that the two can be compared.
+            row["default_answer"] = cut(" / ".join(choice_words(kind, item, item["default"] if kind == "questions" else default_of(kind, item))), BOUND["default_answer"])
+            if item.get("first"):
+                row.setdefault("seen", []).append("추천: 답한 뒤에 보임")
             if item.get("again_of"):
                 row["again_of"] = f"{round_['id']}-{item['again_of']}"
         choice = [] if kind == "whole" else choice_words(kind, item, answer["value"])
         text = " / ".join(choice) if kind != "whole" else answer["note"]
         row.update(round=round_["round"], item_kind=KIND.get(kind, kind), asked=person, choice=choice, pressed=answer["pressed"] if kind != "whole" else "yes",
                    said_by=who or paste.said_by or NOT_KNOWN, reason=answer["note"], differs=reading["differs"], adds=reading["adds"],
+                   reading=reading["reading"], read_by=one(read_by) if key in readings else "", given=given,
                    answer=cut(text, BOUND["answer"]) if state == "answered" else "", answered_by_request=request, state=state)
         name = f"{round_['id']}-r{round_['round']}-{key}"
         out[f"{name}-{person}" if len(asked) > 1 else name] = {"row": row, "name": name, "asked": asked, "item": item, "kind": kind}
 
     for key, (kind, item) in paste.items.items():
-        put(key, kind, item, paste.of(key), title_of(kind, item))
+        if key in paste.covers:
+            put(key, kind, item, paste.of(key), title_of(kind, item))
     if "all" in paste.changed:
         put("all", "whole", {"asked": list(people) if len(people) > 1 else None}, paste.changed["all"], f"{one(round_['title'])}: 전체에 덧붙인 말")
     for key, made in out.items():
@@ -601,14 +695,15 @@ def unlike(made, stored, want):
                 decided = theirs["pressed"] == "yes" or (theirs.get("reason") and not theirs.get("adds"))
                 theirs.update(differs="", state="answered" if decided else "assumed", answer=cut(" / ".join(theirs.get("choice") or []), BOUND["answer"]) if decided else "")
                 want[other] = {**theirs, "asked_at": his["fields"]["asked_at"]}
-            if "open" in (theirs["state"], want[key]["state"]) or (theirs["state"], want[key]["state"]) == ("assumed", "assumed"):
+            if {"open", "withdrawn"} & {theirs["state"], want[key]["state"]} or (theirs["state"], want[key]["state"]) == ("assumed", "assumed"):
                 continue
             if (theirs.get("choice") or []) != want[key]["choice"]:
                 want[key].update(state="open", answer="", differs=cut(f"{UNLIKE}{theirs['asked']}: {' / '.join(theirs.get('choice') or [])}; {want[key]['asked']}: {' / '.join(want[key]['choice'])}", BOUND["differs"]))
 
 
-def settle(round_, text, given, request, store, said_by=None, dry=False):
-    paste, people = Paste(round_, text), round_.get("people") or {}
+def settle(round_, text, given, request, store, place, said_by=None, dry=False, read_by=None, page_path=None):
+    (paste, given), people = answer_of(round_, text, given), round_.get("people") or {}
+    lies = given_of(round_, place, page_path, isinstance(paste, Typed))
     faults = bound_faults(round_)
     if faults:
         raise Refused("\n".join(faults))
@@ -618,10 +713,14 @@ def settle(round_, text, given, request, store, said_by=None, dry=False):
         raise Refused(f"answerer_unknown@answer: {who or 'the copied text names nobody'}; say --said-by with one of {', '.join(people)}")
     if said_by and paste.who and said_by != paste.who:
         raise Refused(f"answerer_unlike@answer: the page says {paste.who}, --said-by {said_by}")
-    readings = readings_of(paste, given)
+    readings = readings_of(paste, given, read_by)
     word = store.one("request", request)
     if word["fields"]["status"] != "current" or word["fields"]["words_verified"] is not True:
         raise Refused(f"request_not_his_word@{request}: it must be current and its words verified")
+    if isinstance(paste, Typed):  # held against what the store has as his words, not against a file of ours
+        strange = [key for key, answer in paste.changed.items() if one(answer["note"]) not in one(word["fields"]["words"])]
+        if strange:
+            raise Refused("\n".join(f"words_not_his@{key}: {flat(paste.changed[key]['note'])} does not stand in {request}" for key in strange))
     store.one("intent", round_["id"])
     added = sorted({key for reading in readings.values() for key in reading["adds"]})
     if request in added:
@@ -630,7 +729,7 @@ def settle(round_, text, given, request, store, said_by=None, dry=False):
     if missing:
         raise Refused("\n".join(f"request_unknown@{key}: record the order first" for key in sorted(missing)))
 
-    made = rows_of(round_, paste, readings, request, who)
+    made = rows_of(round_, paste, readings, request, who, read_by, lies)
     keys = set(made) | {f"{m['name']}-{person}" for m in made.values() for person in m["asked"] if len(m["asked"]) > 1}
     stored = store.rows("question", keys)
     again = store.rows("question", [name for m in made.values() if "again_of" in m["row"] for name in earlier_names(m)])
@@ -642,6 +741,9 @@ def settle(round_, text, given, request, store, said_by=None, dry=False):
             if row["again_of"] is None:
                 raise Refused(f"again_unknown@{key}: {m['row']['again_of']} is not in the store; settle that round first")
         row["asked_at"] = stored[key]["fields"]["asked_at"] if key in stored else word["fields"]["said_at"]
+        before = {name: plain(value) for name, value in stored[key]["fields"].items()} if key in stored else {}
+        if before.get("given") and {line.rsplit(" ", 1)[-1] for line in lies} <= {line.rsplit(" ", 1)[-1] for line in before["given"]}:
+            row.update({name: before.get(name) for name in ("given", "seen")})  # the same page: what he saw stays as it was written down
         want[key] = row
     unlike(made, stored, want)
     later = store.rows("request", [s["fields"]["answered_by_request"]["native_key"] for key, s in stored.items() if key in made and "answered_by_request" in s["fields"]])
@@ -655,9 +757,9 @@ def settle(round_, text, given, request, store, said_by=None, dry=False):
         if old and old["state"] == "replaced":
             skipped.append(key)
             continue
-        # A later message with the same answer is no change: the row keeps the request that brought it.
-        unlike_now = [name for name, value in row.items() if name != "answered_by_request" and plain(value) != (old or {}).get(name)]
-        closes = row["state"] == "answered" and row.get("again_of")
+        # A later message with the same answer is no change: the row keeps the request that brought it and its reader.
+        unlike_now = [name for name, value in row.items() if name not in ("answered_by_request", "read_by") and plain(value) != (old or {}).get(name)]
+        closes = row["state"] != "open" and row["pressed"] != "not_seen" and row.get("again_of")
         if old and not unlike_now:
             continue
         write = {name: value for name, value in row.items() if plain(value) is not None or (old or {}).get(name) is not None}
@@ -667,20 +769,22 @@ def settle(round_, text, given, request, store, said_by=None, dry=False):
             closed.append(row["again_of"])
     report = {"written": [], "open": [], "criteria": [], "waive": [], "waits": []}
     if not dry:
-        for start in range(0, len(actions), BATCH):
-            store.batch(f"settle-r{round_['round']}", actions[start:start + BATCH])
+        if actions:
+            store.batch(f"settle-r{round_['round']}", actions)
     for key, old, row in touched:
         report["written"].append(f"{key}: {row['state']}" + (f", was {old['state']}" if old else "") + (f", differs: {row['differs']}" if row["differs"] else ""))
     criteria(round_, paste, made, want, stored, word, store, report, dry)
-    moved = [key for key, old, row in touched if old and (plain(row["choice"]) != old.get("choice") or row["state"] == "open")] + closed
+    moved = [key for key, old, row in touched if old and (plain(row["choice"]) != old.get("choice") or row["state"] in ("open", "withdrawn"))] + closed
     of_intent = criteria_of(store, round_["id"], word) if moved else {}
-    report["waive"] = [f"{key} came from {plain(c['fields']['question'])}, whose answer was replaced: {c['fields']['statement']}" for key, c in of_intent.items()
-                       if plain(c["fields"].get("question")) in moved and c["fields"]["state"] != "waived"]
+    report["waive"] = [f"{key} came from {question}, whose answer was replaced: {c['fields']['statement']}" for key, c in of_intent.items()
+                       for question in rests_on(c) if question in moved and c["fields"]["state"] != "waived"]
     known = {row["name"] for kind in KIND.values() for row in rows(kind, fill="round")} | {"id"}
     strange = sorted({name for _, item in paste.items.values() for name in item} - known)
     out = [f"{len(made)} items of round {round_['round']}; {len(touched)} {'would be written' if dry else 'written'}, {len(want) - len(touched) - len(skipped)} stood already."]
     for title, lines in (("Written", report["written"]), ("Open, to be asked again", sorted(key for key, row in want.items() if row["state"] == "open" and key not in skipped)),
-                         ("Asked again and answered", closed), ("Left alone, a later round answered them", skipped), ("Waits for the other one", report["waits"]),
+                         ("Never on his screen, ask again what the design rests on", sorted(key for key, row in want.items() if row["pressed"] == "not_seen")),
+                         ("Not named, left as they stand", [", ".join(key for key in paste.items if key not in paste.covers)] if len(paste.covers) < len(paste.items) and isinstance(paste, Typed) else []),
+                         ("Asked again, the later one holds", closed), ("Left alone, a later round answered them", skipped), ("Waits for the other one", report["waits"]),
                          ("Criteria made", report["criteria"]), ("Criteria to waive, by his word", report["waive"]),
                          ("Not carried", [f"field {name} of the round file" for name in strange] + [f"words outside the copied text: {words}" for words in paste.outside])):
         if lines:
@@ -719,11 +823,15 @@ def criteria_of(store, intent, like):
     return store.search("criterion", {"eq": ["intent", {**like["id"], "object_type": "intent", "native_key": intent}]})
 
 
-def new_criterion(like, intent, question, statement, check, use, there):
+def rests_on(criterion_):
+    return plain(criterion_["fields"].get("questions")) or []
+
+
+def new_criterion(like, intent, questions, statement, check, use, there):
     """The action that makes it; `there` are the criteria of the intent. The same one is made once, and anew after a waiver."""
-    waived = len([c for c in there.values() if plain(c["fields"].get("question")) == question and c["fields"]["state"] == "waived"])
+    waived = len([c for c in there.values() if rests_on(c) == questions and c["fields"]["state"] == "waived"])
     parameters = {"intent": {**like, "object_type": "intent", "native_key": intent}, "statement": statement, "check": check,
-                  "question": {**like, "object_type": "question", "native_key": question}, **({"use_action": use} if use else {})}
+                  "questions": [{**like, "object_type": "question", "native_key": key} for key in questions], **({"use_action": use} if use else {})}
     digest = hashlib.sha256(json.dumps([parameters, waived], sort_keys=True).encode()).hexdigest()[:24]
     return {"action_type": "add_criterion", "request_id": f"criterion-{digest}", "parameters": parameters}
 
@@ -739,7 +847,7 @@ def criteria(round_, paste, made, want, stored, word, store, report, dry):
         rows_ = {name: want.get(name) or ({n: plain(v) for n, v in stored[name]["fields"].items()} if name in stored else None) for name in group}
         if None in rows_.values():
             report["waits"].append(f"{m['name']}: {', '.join(name for name, row in rows_.items() if row is None)}")
-        elif all(row["state"] in ("answered", "assumed") and plain(row["choice"]) == ["맞음"] for row in rows_.values()):
+        elif all(row["state"] in ("answered", "assumed") and row["pressed"] != "not_seen" and plain(row["choice"]) == ["맞음"] for row in rows_.values()):
             ready.append((group[0], m["item"], "assumed" in [row["state"] for row in rows_.values()]))
     for key, m in made.items():
         if m["kind"] in ("questions", "proposals") and len(m["asked"]) > 1:
@@ -749,26 +857,39 @@ def criteria(round_, paste, made, want, stored, word, store, report, dry):
             report["criteria"] = [f"none: this page is from before the press was kept; {len(ready)} agreed or untouched criteria are left as they stand in the intent"]
         return
     there = criteria_of(store, round_["id"], word) if ready else {}
-    made_for = {plain(c["fields"].get("question")) for c in there.values() if c["fields"]["state"] != "waived"}
-    actions = [new_criterion(word["id"], round_["id"], key, one(item["text"]), check_of(item), item.get("use_action"), there) for key, item, _ in ready if key not in made_for]
+    made_for = {question for c in there.values() if c["fields"]["state"] != "waived" for question in rests_on(c)}
+    actions = [new_criterion(word["id"], round_["id"], [key], one(item["text"]), check_of(item), item.get("use_action"), there) for key, item, _ in ready if key not in made_for]
     assumed = {key for key, _, left_alone in ready if left_alone}
     if not dry:
-        for start in range(0, len(actions), BATCH):
-            store.batch(f"criteria-r{round_['round']}", actions[start:start + BATCH])
-    report["criteria"] = [f"{a['parameters']['question']['native_key']}: {a['parameters']['statement']}" + (" (assumed: he left it alone)" if a["parameters"]["question"]["native_key"] in assumed else "")
-                          for a in actions]
+        if actions:
+            store.batch(f"criteria-r{round_['round']}", actions)
+    report["criteria"] = [f"{key}: {a['parameters']['statement']}" + (" (assumed: he left it alone)" if key in assumed else "")
+                          for a in actions for key in [a["parameters"]["questions"][0]["native_key"]]]
 
 
-def criterion(store, question, statement, check, use):
-    asked = store.one("question", question)
-    fields = asked["fields"]
-    if "intent" not in fields:
-        raise Refused(f"question_without_intent@{question}: a criterion belongs to an intent")
+def criterion(store, questions, statement, check, use, add_to):
+    questions = list(dict.fromkeys(questions))
+    asked = store.one("question", questions[0])
+    if add_to:
+        if statement or check or use:
+            raise Refused("criterion_kept@--add-to: it names more questions and changes nothing else")
+        held = store.one("criterion", add_to)
+        new = [key for key in questions if key not in rests_on(held)]
+        if not new:
+            return f"nothing to add: {add_to} names them already"
+        whole = [{**asked["id"], "native_key": key} for key in rests_on(held) + new]
+        store.batch("criterion-add", [{"action_type": "add_criterion_questions", "request_id": f"add-{hashlib.sha256(json.dumps([add_to, held['revision'], new]).encode()).hexdigest()[:24]}",
+                                       "parameters": {"criterion": held["id"], "questions": whole}}])
+        return f"{add_to} rests on {', '.join(rests_on(held) + new)}"
+    if not statement or not check:
+        raise Refused("criterion_empty@--statement: a new criterion needs --statement and --check; --add-to names an existing one")
+    if "intent" not in asked["fields"]:
+        raise Refused(f"question_without_intent@{questions[0]}: a criterion belongs to an intent")
     if use and not USE.fullmatch(use):
         raise Refused(f"use_malformed@{use}: <store>:<action type>")
-    intent = plain(fields["intent"])
-    result = store.batch("criterion", [new_criterion(asked["id"], intent, question, one(statement), check.strip(), use, criteria_of(store, intent, asked))])
-    return f"{result['outcome']}: {question} → {one(statement)}"
+    intent = plain(asked["fields"]["intent"])
+    result = store.batch("criterion", [new_criterion(asked["id"], intent, questions, one(statement), check.strip(), use, criteria_of(store, intent, asked))])
+    return f"{result['outcome']}: {', '.join(questions)} → {one(statement)}"
 
 
 def thread(store, question, stores):
@@ -780,6 +901,8 @@ def thread(store, question, stores):
         out.append(f"round {fields['round']}, {fields['item_kind']}, asked of {fields['asked']}, filled in by {fields.get('said_by') or NOT_KNOWN}")
         said = store.rows("request", [fields["answered_by_request"]])
         out.append(f"answered by {fields['answered_by_request']}" + "".join(f", said at {row['fields']['said_at']}" for row in said.values()))
+        if fields.get("pressed") == "not_seen":
+            out.append("he never had it on his screen: this is no answer of his")
     for row in FIELDS:  # a field of its own property shows itself
         name = row["property"]
         if name and row.get("list") is not None and name not in ("text", "answer", "round", "item_kind", "asked", "said_by", "answered_by_request") and fields.get(name) not in (None, [], ""):
@@ -791,7 +914,7 @@ def thread(store, question, stores):
         out.append(f"asked again: {key}, {later['fields']['state']}")
     found = store.linked("question", question, "question_criteria")
     if not found:
-        out.append("criteria: none")
+        out.append("criteria: none is linked to it; one that names it only in its words is linked with interview criterion QUESTION --add-to CRITERION")
     for key, one_ in found.items():
         c = {name: plain(value) for name, value in one_["fields"].items()}
         out += ["", f"criterion {key}: {c['state']}", f"  {c['statement']}", *[f"  {line}" for line in c["check"].splitlines()]]
@@ -827,7 +950,7 @@ def arguments(argv):
     def verb(name, *places, **options):
         made = verbs.add_parser(name, usage=__doc__.strip(), add_help=False)
         for place in places:
-            made.add_argument(place, **({"nargs": "?"} if place == "design" else {}))
+            made.add_argument(place, **({"design": {"nargs": "?"}, "questions": {"nargs": "+"}}.get(place, {})))
         for option, settings in options.items():
             made.add_argument("--" + option.replace("_", "-"), **settings)
     at = {"store": {"default": STORE}}
@@ -835,8 +958,8 @@ def arguments(argv):
     verb("check", "round")
     verb("page", "round", "design")
     verb("read", "round", "answer")
-    verb("settle", "round", "answer", request={"required": True}, readings={}, said_by={}, dry_run={"action": "store_true"}, **at)
-    verb("criterion", "question", statement={"required": True}, check={"required": True}, use={}, **at)
+    verb("settle", "round", "answer", request={"required": True}, readings={}, read_by={}, page={}, said_by={}, dry_run={"action": "store_true"}, **at)
+    verb("criterion", "questions", statement={}, check={}, use={}, add_to={}, **at)
     verb("thread", "question", use_store={"action": "append", "default": []}, **at)
     return parser.parse_args(argv)
 
@@ -861,9 +984,9 @@ def main(argv):
                 given = json.loads(text(args.readings)) if args.readings else {}
             except ValueError as error:
                 raise Refused(f"readings_unreadable@{args.readings}: {error}")
-            print(settle(load(args.round), text(args.answer), given, args.request, Store(args.store), args.said_by, args.dry_run))
+            print(settle(load(args.round), text(args.answer), given, args.request, Store(args.store), args.round, args.said_by, args.dry_run, args.read_by, args.page))
         elif args.verb == "criterion":
-            print(criterion(Store(args.store), args.question, args.statement, args.check, args.use))
+            print(criterion(Store(args.store), args.questions, args.statement, args.check, args.use, args.add_to))
         else:
             other = {name: (path, name) for name, _, path in (pair.partition("=") for pair in args.use_store)}
             print(thread(Store(args.store), args.question, {**STORES, **other}))

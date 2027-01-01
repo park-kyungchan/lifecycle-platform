@@ -5,8 +5,9 @@
 //                                    proposals, criteria}, as in r<N>.json
 //   Interview.parts(id)              what he has to see beside the item, in order: [{name, label, value, text}], one for each
 //                                    field that has a label. Draw them all in a loop, so that a new field needs no new design;
-//                                    only `options` is better drawn as what he presses. The recommendation of a question with
-//                                    "first" is missing until he has answered
+//                                    only `options`, with the text of `shows` that belongs to each, is better drawn as what he
+//                                    presses. The recommendation of a question with "first" and its reason are missing until he
+//                                    has answered
 //   Interview.title(id)              the question, the name of the proposal or the claim
 //   Interview.get(id)                the present answer: an option's index, a list of indexes (many), or the value of a
 //                                    question without options; for a proposal true while it stays in; for a criterion
@@ -35,6 +36,7 @@ const Interview = ((round, fields) => {
   const people = round.people && Object.keys(round.people).length > 1 ? round.people : null;
   const place = 'interview:' + round.id + ':' + round.round;
   const one = text => String(text).replace(/\s+/g, ' ').trim();
+  const his = text => text.split('\n').map(one).join(' ⏎ ').trim();  // his own line breaks: a terminal may break lines too
   const held = value => value !== undefined && value !== null && value !== '';
   const name = id => { const { kind, item } = items[id]; return one(kind === 'question' ? item.ask : kind === 'proposal' ? item.name : item.text); };
   const shown = id => fields.filter(f => f.label && f.name && f.on.includes(items[id].kind) && held(items[id].item[f.name]));
@@ -73,7 +75,8 @@ const Interview = ((round, fields) => {
     title(id) { known(id); return name(id); },
     parts(id) {
       known(id);
-      return shown(id).filter(f => f.name !== 'default' || api.get(id) !== null)
+      // The recommendation and our reason for it lean him: a question with "first" shows neither before his answer.
+      return shown(id).filter(f => !['default', 'because'].includes(f.name) || api.get(id) !== null)
         .map(f => ({ name: f.name, label: f.label, value: items[id].item[f.name], text: plain(id, f) }));
     },
     get(id) { known(id); return api.pressed(id) ? kept.answers[id].value : byDefault(id); },
@@ -123,9 +126,9 @@ const Interview = ((round, fields) => {
       for (const id of changes) {
         lines.push('#' + id + ' ' + name(id));
         lines.push('  → ' + (api.pressed(id) ? words(id, api.get(id)) : byDefault(id) === null ? '아직 안 정함' : '안 누름, 추천은 ' + words(id, byDefault(id))));
-        if (api.note(id)) lines.push('  덧붙임: ' + one(api.note(id)));
+        if (api.note(id)) lines.push('  덧붙임: ' + his(api.note(id)));
       }
-      if (api.note('all')) lines.push('#all', '  덧붙임: ' + one(api.note('all')));
+      if (api.note('all')) lines.push('#all', '  덧붙임: ' + his(api.note('all')));
       if (open.length) lines.push('[꼭 답할 것 중 남음] ' + open.join(' '));
       if (unseen.length) lines.push('[화면에서 보지 않음] ' + unseen.join(' '));
       return lines.concat('[답 끝]').join('\n');

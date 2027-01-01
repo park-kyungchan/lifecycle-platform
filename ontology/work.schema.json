@@ -594,6 +594,7 @@
    "enum": [
     "yes",
     "no",
+    "not_seen",
     "not_known"
    ]
   },
@@ -1624,13 +1625,6 @@
      "required": true,
      "description": "When the criterion was added."
     },
-    "question": {
-     "type": {
-      "ref": "question"
-     },
-     "required": false,
-     "description": "The question whose answer it came from (version 66)."
-    },
     "use_action": {
      "type": {
       "value_type": "store_action"
@@ -1638,6 +1632,15 @@
      "required": false,
      "max_bytes": 130,
      "description": "The act that is its use, <store>:<action type>; its first and last application are read from the log of that store and never kept (version 66)."
+    },
+    "questions": {
+     "type": {
+      "array": {
+       "ref": "question"
+      }
+     },
+     "required": false,
+     "description": "The questions whose answers it rests on; add_criterion_questions adds more, and no action takes one out (version 66)."
     }
    }
   },
@@ -3499,13 +3502,7 @@
       "value_type": "question_state"
      },
      "required": true,
-     "description": "open, answered, withdrawn; of an item of a round also assumed (he left it alone: our default holds) and replaced (asked again and answered there)."
-    },
-    "default_answer": {
-     "type": "string",
-     "required": false,
-     "max_bytes": 600,
-     "description": "The answer taken when none comes by due_at."
+     "description": "open, answered, withdrawn; of an item of a round also assumed (he left it alone: our default holds) and replaced (asked again: the later item holds); withdrawn also by words of his that make it pointless."
     },
     "answered_by_session": {
      "type": "string",
@@ -3569,6 +3566,13 @@
      "description": "The options as he saw them, in their order.",
      "restricted": true
     },
+    "default_answer": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1200,
+     "description": "The answer taken when none comes by due_at; of an item of a round what we recommended, in the same form as `answer`.",
+     "restricted": true
+    },
     "asked": {
      "type": "string",
      "required": false,
@@ -3616,7 +3620,7 @@
       "value_type": "question_pressed"
      },
      "required": false,
-     "description": "Whether he chose it himself: yes, no (the default of ours stood), or not_known (a page that did not record the press)."
+     "description": "Whether he chose it himself: yes, no (our default stood), not_seen (our default stood and he never had the item on his screen), or not_known (a page that did not record the press)."
     },
     "said_by": {
      "type": "string",
@@ -3629,7 +3633,29 @@
      "type": "string",
      "required": false,
      "max_bytes": 24000,
-     "description": "His own words beside it, verbatim.",
+     "description": "His own words beside it, or the part of his message that answers it, verbatim.",
+     "restricted": true
+    },
+    "reading": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1200,
+     "description": "How his words were understood where they agree with the choice or make the question pointless, in one sentence; where they differ, `differs` says it.",
+     "restricted": true
+    },
+    "read_by": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 200,
+     "description": "Who read his words that way, and who confirmed it.",
+     "restricted": true
+    },
+    "given": {
+     "type": {
+      "array": "string"
+     },
+     "required": false,
+     "description": "The page and the round file as he was given them, one entry '<path> sha256:<digest>' each; a round asked by message has the file alone.",
      "restricted": true
     },
     "differs": {
@@ -5155,13 +5181,13 @@
     "reverse": "request_added_by_questions"
    }
   },
-  "criterion_question": {
+  "criterion_questions": {
    "from": "criterion",
-   "via": "question",
+   "via": "questions",
    "to": "question",
-   "cardinality": "many_to_one",
+   "cardinality": "many_to_many",
    "names": {
-    "forward": "criterion_question",
+    "forward": "criterion_questions",
     "reverse": "question_criteria"
    }
   }
@@ -7733,18 +7759,20 @@
      "required": false,
      "max_bytes": 300
     },
-    "question": {
-     "type": {
-      "ref": "question"
-     },
-     "required": false
-    },
     "use_action": {
      "type": {
       "value_type": "store_action"
      },
      "required": false,
      "max_bytes": 130
+    },
+    "questions": {
+     "type": {
+      "array": {
+       "ref": "question"
+      }
+     },
+     "required": false
     }
    },
    "submission_criteria": [
@@ -7796,38 +7824,25 @@
     },
     {
      "code": "question_not_decided",
-     "message": "Name a question of this intent that is answered or assumed.",
+     "message": "Name questions of this intent that are answered, or assumed and seen by him, and leave out none that the criterion holds.",
      "none": [
       {
        "all": [
         {
-         "present": "$question"
+         "present": "$questions"
         },
         {
          "none": [
           {
-           "all": [
+           "eq": [
             {
-             "exists": "$question"
+             "fn": "sql_criterion_questions_unfit",
+             "args": {
+              "intent": "$intent",
+              "questions": "$questions"
+             }
             },
-            {
-             "in": [
-              "$question.state",
-              [
-               "answered",
-               "assumed"
-              ]
-             ]
-            },
-            {
-             "present": "$question.intent"
-            },
-            {
-             "eq": [
-              "$question.intent",
-              "$intent"
-             ]
-            }
+            0
            ]
           }
          ]
@@ -7847,8 +7862,8 @@
       "baseline": "$baseline",
       "state": "open",
       "added_at": "$now",
-      "question": "$question",
-      "use_action": "$use_action"
+      "use_action": "$use_action",
+      "questions": "$questions"
      }
     }
    ]
@@ -13321,6 +13336,22 @@
        "present": "$session"
       }
      ]
+    },
+    {
+     "code": "item_of_a_round",
+     "message": "An item of an interview round is settled from his words with interview settle.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$question"
+        },
+        {
+         "present": "$question.round"
+        }
+       ]
+      }
+     ]
     }
    ],
    "rules": [
@@ -13378,7 +13409,7 @@
     },
     {
      "code": "user_question_cannot_be_withdrawn",
-     "message": "A question addressed to the user cannot be withdrawn; answer it with answer_question.",
+     "message": "A question addressed to the user cannot be withdrawn; answer it with answer_question, an item of a round with interview settle.",
      "none": [
       {
        "eq": [
@@ -15672,7 +15703,7 @@
    ]
   },
   "settle_question": {
-   "description": "Settle one item of an interview round as it came back: what he saw, what was ticked and by whom, his words and how they were read. A corrected paste settles it anew.",
+   "description": "Settle one item of an interview round as it came back: what he saw, what was ticked and by whom, his words and how they were read. A corrected paste or a typed answer settles it anew.",
    "parameters": {
     "question": {
      "type": {
@@ -15717,6 +15748,11 @@
       "array": "string"
      },
      "required": false
+    },
+    "default_answer": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1200
     },
     "asked": {
      "type": "string",
@@ -15766,6 +15802,22 @@
      "type": "string",
      "required": false,
      "max_bytes": 24000
+    },
+    "reading": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1200
+    },
+    "read_by": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 200
+    },
+    "given": {
+     "type": {
+      "array": "string"
+     },
+     "required": false
     },
     "differs": {
      "type": "string",
@@ -15824,7 +15876,7 @@
     },
     {
      "code": "question_closed",
-     "message": "The item was asked again and answered there, or withdrawn.",
+     "message": "The item was asked again, and the later one holds.",
      "none": [
       {
        "all": [
@@ -15839,7 +15891,8 @@
             [
              "open",
              "answered",
-             "assumed"
+             "assumed",
+             "withdrawn"
             ]
            ]
           }
@@ -15851,7 +15904,7 @@
     },
     {
      "code": "state_not_settled",
-     "message": "An item is settled as open, answered or assumed.",
+     "message": "An item is settled as open, answered, assumed or withdrawn.",
      "all": [
       {
        "in": [
@@ -15859,7 +15912,8 @@
         [
          "open",
          "answered",
-         "assumed"
+         "assumed",
+         "withdrawn"
         ]
        ]
       }
@@ -15909,6 +15963,56 @@
          "ne": [
           "$state",
           "open"
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "code": "dropped_without_his_words",
+     "message": "Only his own words, and how they were read, make a question pointless.",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$state",
+          "withdrawn"
+         ]
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "all": [
+              {
+               "present": "$reason"
+              },
+              {
+               "ne": [
+                "$reason",
+                ""
+               ]
+              }
+             ]
+            },
+            {
+             "all": [
+              {
+               "present": "$reading"
+              },
+              {
+               "ne": [
+                "$reading",
+                ""
+               ]
+              }
+             ]
+            }
+           ]
+          }
          ]
         }
        ]
@@ -15963,7 +16067,7 @@
     },
     {
      "code": "earlier_left_open",
-     "message": "An answer to an item asked again closes the earlier one: use settle_question_again.",
+     "message": "An item asked again that he saw and that is not open closes the earlier one: use settle_question_again.",
      "none": [
       {
        "all": [
@@ -15971,9 +16075,26 @@
          "present": "$again_of"
         },
         {
-         "eq": [
+         "ne": [
           "$state",
-          "answered"
+          "open"
+         ]
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "present": "$pressed"
+            },
+            {
+             "eq": [
+              "$pressed",
+              "not_seen"
+             ]
+            }
+           ]
+          }
          ]
         }
        ]
@@ -15993,6 +16114,7 @@
       "asked_at": "$asked_at",
       "text": "$text",
       "options": "$options",
+      "default_answer": "$default_answer",
       "asked": "$asked",
       "again_of": "$again_of",
       "round": "$round",
@@ -16002,6 +16124,9 @@
       "pressed": "$pressed",
       "said_by": "$said_by",
       "reason": "$reason",
+      "reading": "$reading",
+      "read_by": "$read_by",
+      "given": "$given",
       "differs": "$differs",
       "adds": "$adds",
       "answer": "$answer",
@@ -16011,7 +16136,7 @@
    ]
   },
   "settle_question_again": {
-   "description": "Settle one item of an interview round that asks an earlier one again and was answered: the earlier one is replaced in the same step.",
+   "description": "Settle one item of an interview round that asks an earlier one again and is no longer open: the earlier one is replaced in the same step.",
    "parameters": {
     "question": {
      "type": {
@@ -16056,6 +16181,11 @@
       "array": "string"
      },
      "required": false
+    },
+    "default_answer": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1200
     },
     "asked": {
      "type": "string",
@@ -16105,6 +16235,22 @@
      "type": "string",
      "required": false,
      "max_bytes": 24000
+    },
+    "reading": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 1200
+    },
+    "read_by": {
+     "type": "string",
+     "required": false,
+     "max_bytes": 200
+    },
+    "given": {
+     "type": {
+      "array": "string"
+     },
+     "required": false
     },
     "differs": {
      "type": "string",
@@ -16163,7 +16309,7 @@
     },
     {
      "code": "question_closed",
-     "message": "The item was asked again and answered there, or withdrawn.",
+     "message": "The item was asked again, and the later one holds.",
      "none": [
       {
        "all": [
@@ -16178,7 +16324,8 @@
             [
              "open",
              "answered",
-             "assumed"
+             "assumed",
+             "withdrawn"
             ]
            ]
           }
@@ -16190,7 +16337,7 @@
     },
     {
      "code": "state_not_settled",
-     "message": "An item is settled as open, answered or assumed.",
+     "message": "An item is settled as open, answered, assumed or withdrawn.",
      "all": [
       {
        "in": [
@@ -16198,7 +16345,8 @@
         [
          "open",
          "answered",
-         "assumed"
+         "assumed",
+         "withdrawn"
         ]
        ]
       }
@@ -16255,6 +16403,56 @@
      ]
     },
     {
+     "code": "dropped_without_his_words",
+     "message": "Only his own words, and how they were read, make a question pointless.",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$state",
+          "withdrawn"
+         ]
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "all": [
+              {
+               "present": "$reason"
+              },
+              {
+               "ne": [
+                "$reason",
+                ""
+               ]
+              }
+             ]
+            },
+            {
+             "all": [
+              {
+               "present": "$reading"
+              },
+              {
+               "ne": [
+                "$reading",
+                ""
+               ]
+              }
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
      "code": "answer_not_his",
      "message": "Only what he chose or wrote is answered; a default that he left alone is assumed.",
      "none": [
@@ -16302,7 +16500,7 @@
     },
     {
      "code": "again_unknown",
-     "message": "Name the earlier item of a round of the same intent, and answer this one.",
+     "message": "Name the earlier item of a round of the same intent; this one is not open, and he had it on his screen.",
      "all": [
       {
        "present": "$again_of"
@@ -16330,14 +16528,25 @@
       },
       {
        "ne": [
-        "$again_of.state",
-        "withdrawn"
+        "$state",
+        "open"
        ]
       },
       {
-       "eq": [
-        "$state",
-        "answered"
+       "none": [
+        {
+         "all": [
+          {
+           "present": "$pressed"
+          },
+          {
+           "eq": [
+            "$pressed",
+            "not_seen"
+           ]
+          }
+         ]
+        }
        ]
       }
      ]
@@ -16355,6 +16564,7 @@
       "asked_at": "$asked_at",
       "text": "$text",
       "options": "$options",
+      "default_answer": "$default_answer",
       "asked": "$asked",
       "again_of": "$again_of",
       "round": "$round",
@@ -16364,6 +16574,9 @@
       "pressed": "$pressed",
       "said_by": "$said_by",
       "reason": "$reason",
+      "reading": "$reading",
+      "read_by": "$read_by",
+      "given": "$given",
       "differs": "$differs",
       "adds": "$adds",
       "answer": "$answer",
@@ -16375,6 +16588,66 @@
      "target": "$again_of",
      "set": {
       "state": "replaced"
+     }
+    }
+   ]
+  },
+  "add_criterion_questions": {
+   "description": "Name more questions that a criterion rests on: the whole list, those it holds and the new ones. It changes nothing else.",
+   "parameters": {
+    "criterion": {
+     "type": {
+      "ref": "criterion"
+     },
+     "required": true
+    },
+    "questions": {
+     "type": {
+      "array": {
+       "ref": "question"
+      }
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "criterion_unknown",
+     "message": "Name an existing criterion.",
+     "all": [
+      {
+       "exists": "$criterion"
+      }
+     ]
+    },
+    {
+     "code": "question_not_decided",
+     "message": "Name questions of this intent that are answered, or assumed and seen by him, and leave out none that the criterion holds.",
+     "all": [
+      {
+       "exists": "$criterion"
+      },
+      {
+       "eq": [
+        {
+         "fn": "sql_criterion_questions_unfit",
+         "args": {
+          "intent": "$criterion.intent",
+          "questions": "$questions",
+          "criterion": "$criterion"
+         }
+        },
+        0
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "criterion",
+     "set": {
+      "questions": "$questions"
      }
     }
    ]
@@ -17100,6 +17373,36 @@
    "returns": "string",
    "answer_bytes": 128,
    "sql": "SELECT CASE WHEN :verification_profile != 'v3_host_restore' THEN 'disregarded_holds_profile_invalid' WHEN (SELECT count(*) FROM json_each(:disregarded_holds) AS dh) > 2 THEN 'disregarded_holds_too_many' WHEN EXISTS (SELECT 1 FROM json_each(:disregarded_holds) AS dh WHERE NOT EXISTS (SELECT 1 FROM object_hold AS h WHERE h._key = json_extract(dh.value, '$.native_key') AND h.status = 'active')) THEN 'disregarded_hold_not_active' WHEN NOT EXISTS (SELECT 1 FROM object_owner_word AS w JOIN object_request AS r ON r._key = json_extract(w.request, '$.native_key') WHERE w._key = json_extract(:owner_word, '$.native_key')) THEN 'disregarded_hold_word_missing' WHEN EXISTS (SELECT 1 FROM json_each(:disregarded_holds) AS dh WHERE NOT EXISTS (SELECT 1 FROM object_hold AS h JOIN object_owner_word AS w ON w._key = json_extract(:owner_word, '$.native_key') JOIN object_request AS r ON r._key = json_extract(w.request, '$.native_key') WHERE h._key = json_extract(dh.value, '$.native_key') AND h.set_at < r.said_at)) THEN 'disregarded_hold_after_word' ELSE 'ok' END"
+  },
+  "sql_criterion_questions_unfit": {
+   "kind": "sql",
+   "description": "How many questions of a list a criterion cannot rest on: those new to it that are not answered or assumed items of the intent that he saw, and those it holds that the list leaves out. 0: the list may be written.",
+   "parameters": {
+    "intent": {
+     "type": {
+      "ref": "intent"
+     },
+     "required": true
+    },
+    "questions": {
+     "type": {
+      "array": {
+       "ref": "question"
+      }
+     },
+     "required": true
+    },
+    "criterion": {
+     "type": {
+      "ref": "criterion"
+     },
+     "required": false,
+     "description": "The criterion that holds questions already; absent for a new one."
+    }
+   },
+   "returns": "integer",
+   "answer_bytes": 64,
+   "sql": "SELECT (SELECT count(*) FROM json_each(:questions) AS e WHERE NOT EXISTS (SELECT 1 FROM object_criterion AS c, json_each(c.questions) AS o WHERE c._key = json_extract(:criterion, '$.native_key') AND json_extract(o.value, '$.native_key') = json_extract(e.value, '$.native_key')) AND NOT EXISTS (SELECT 1 FROM object_question AS q WHERE q._key = json_extract(e.value, '$.native_key') AND json_extract(q.intent, '$.native_key') = json_extract(:intent, '$.native_key') AND q.state IN ('answered', 'assumed') AND coalesce(q.pressed, '') != 'not_seen')) + (SELECT count(*) FROM object_criterion AS c, json_each(c.questions) AS o WHERE c._key = json_extract(:criterion, '$.native_key') AND NOT EXISTS (SELECT 1 FROM json_each(:questions) AS e WHERE json_extract(e.value, '$.native_key') = json_extract(o.value, '$.native_key'))) AS unfit"
   }
  },
  "grants": [
@@ -17174,6 +17477,7 @@
     "sql_auto_prune_gate_ok",
     "sql_builder_outcomes",
     "sql_check_host",
+    "sql_criterion_questions_unfit",
     "sql_decisions_due",
     "sql_design_rounds_spent",
     "sql_front_door",
@@ -17232,6 +17536,7 @@
    "derive": [],
    "actions": [
     "add_criterion",
+    "add_criterion_questions",
     "amend_intent",
     "amend_intent_metadata",
     "amend_principle",
@@ -17320,6 +17625,7 @@
     "sql_auto_prune_gate_ok",
     "sql_builder_outcomes",
     "sql_check_host",
+    "sql_criterion_questions_unfit",
     "sql_decisions_due",
     "sql_design_rounds_spent",
     "sql_front_door",
@@ -17716,6 +18022,7 @@
     "sql_auto_prune_gate_ok",
     "sql_builder_outcomes",
     "sql_check_host",
+    "sql_criterion_questions_unfit",
     "sql_decisions_due",
     "sql_design_rounds_spent",
     "sql_front_door",

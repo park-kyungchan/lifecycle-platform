@@ -46,6 +46,7 @@ const ITEMS: Kind[] = ["question", "proposal", "criterion"];
 const ALL: Kind[] = [...ITEMS, "whole"];
 const text = { value_type: "nonempty_text" };
 const list = { array: "string" };
+const DEFAULT = "The answer taken when none comes by due_at; of an item of a round what we recommended, in the same form as `answer`.";
 
 export const FIELDS: Row[] = [
   // What stands on the page. The title of an item is its `text`, which work@65 had already.
@@ -69,8 +70,12 @@ export const FIELDS: Row[] = [
     description: "A case that fails.", since: 66 },
   { on: ["question"], name: "options", property: "options", type: list, max: 6000, restricted: true, label: "고를 수 있는 것", fill: "round",
     example: ["one", "other"], description: "The options as he saw them, in their order.", since: 66 },
-  { on: ["question"], name: "default", property: "seen", label: "추천", fill: "round", example: 0,
-    description: "What holds when he leaves it alone.", since: 66 },
+  { on: ["question"], name: "shows", property: "seen", label: "고르면", fill: "round", example: ["what follows from one", "what follows from other"],
+    description: "What follows from each option, in the order of the options.", since: 66 },
+  { on: ["question"], name: "default", property: "default_answer", type: "string", max: 1200, restricted: true, label: "추천", fill: "round", example: 0,
+    description: DEFAULT, since: 42 },
+  { on: ["question"], name: "because", property: "seen", label: "추천하는 까닭", fill: "round", example: "why we recommend it",
+    description: "Our reason for the recommendation.", since: 66 },
   // Marks of the round file that the page does not show.
   { on: ["question"], name: "many", property: null, label: null, fill: "round", description: "Several options may hold.", since: 66 },
   { on: ["question"], name: "first", property: null, label: null, fill: "round",
@@ -82,6 +87,8 @@ export const FIELDS: Row[] = [
   { on: ["criterion"], name: "use_action", property: null, label: null, fill: "round",
     description: "The act that is its use, <store>:<action type>; goes to criterion.use_action.", since: 66 },
   // What came back.
+  { on: ["proposal", "criterion"], name: null, property: "default_answer", type: "string", max: 1200, restricted: true, label: null, fill: "program",
+    description: DEFAULT, since: 42 },
   { on: ALL, name: null, property: "round", type: "integer", restricted: "a number", label: null, fill: "program",
     description: "The number of the round of the interview it was an item of.", since: 66 },
   { on: ALL, name: null, property: "item_kind", type: { value_type: "question_item_kind" }, restricted: "a word of ours", label: null, fill: "program",
@@ -91,11 +98,17 @@ export const FIELDS: Row[] = [
   { on: ALL, name: null, property: "choice", type: list, max: 12000, restricted: true, label: null, fill: "answer",
     description: "What holds or was ticked: the texts of the options, the value he gave, or the word of the page. Whose it is says `pressed`; empty where nothing was chosen.", since: 66 },
   { on: ALL, name: null, property: "pressed", type: { value_type: "question_pressed" }, restricted: "a word of ours", label: null, fill: "answer",
-    description: "Whether he chose it himself: yes, no (the default of ours stood), or not_known (a page that did not record the press).", since: 66 },
+    description: "Whether he chose it himself: yes, no (our default stood), not_seen (our default stood and he never had the item on his screen), or not_known (a page that did not record the press).", since: 66 },
   { on: ALL, name: null, property: "said_by", type: "string", max: 64, restricted: true, label: null, fill: "answer",
     description: "Who filled in the page: a key of `people` of the round, or 'not known'.", since: 66 },
   { on: ALL, name: null, property: "reason", type: "string", max: 24000, restricted: true, label: null, fill: "answer",
-    description: "His own words beside it, verbatim.", since: 66 },
+    description: "His own words beside it, or the part of his message that answers it, verbatim.", since: 66 },
+  { on: ALL, name: null, property: "reading", type: "string", max: 1200, restricted: true, label: null, fill: "reading",
+    description: "How his words were understood where they agree with the choice or make the question pointless, in one sentence; where they differ, `differs` says it.", since: 66 },
+  { on: ALL, name: null, property: "read_by", type: "string", max: 200, restricted: true, label: null, fill: "reading",
+    description: "Who read his words that way, and who confirmed it.", since: 66 },
+  { on: ALL, name: null, property: "given", type: list, max: 2000, restricted: true, label: null, fill: "program",
+    description: "The page and the round file as he was given them, one entry '<path> sha256:<digest>' each; a round asked by message has the file alone.", since: 66 },
   { on: ALL, name: null, property: "differs", type: "string", max: 1200, restricted: true, label: null, fill: "reading",
     description: "How his tick and his words differ, or how two people answered unlike. Not empty: nothing is decided, and it is asked again.", since: 66 },
   { on: ALL, name: null, property: "adds", type: { array: { ref: "request" } }, restricted: "references", label: null, fill: "reading",

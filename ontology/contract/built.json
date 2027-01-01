@@ -1,22 +1,26 @@
 {
  "about": "Written by ontology/contract/build.ts from ontology/contract/question.ts; change that file, never this one.",
  "sha256": {
-  "ontology/contract/question.ts": "c4fb8533a42f674089cfb2311193f4f09e4598baba2fd11bc41bd7e7e9361886",
-  "ontology/contract/build.ts": "c1ce0d0e105d96331adba2f377bfe3b4754f70509d9d15c84cd46fa93ca57f26",
-  "content/skills/interview/assets/fields.json": "de7dadd3bf5a29d091cd40e1f2223c698465eaaf78fb7a72b915820ff869096b",
+  "ontology/contract/question.ts": "fa49eb0ddc261fd1471af4fb3dd2c6cfa2c46c676c41afded85f881e6d8f172a",
+  "ontology/contract/build.ts": "258e03e7a1e8012a29cf7483a4ad6e0d5cb40ceb0dff347632961447ad1575a3",
+  "content/skills/interview/assets/fields.json": "0de2f32fa5d73ebb1360e3d0c29b3a11ed391219b30c6380bd294696103649d8",
   "ontology/README.md#built": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "ontology/work.schema.json#/object_types/question": "e4928a61add142580effa397c7118bb7422c243b2418335cc1aaff945ad85319",
+  "ontology/work.schema.json#/object_types/question": "1449ae9c7b2313fb86317a23feca1c41d715a9dbae26fa36fde9fa51abb6707e",
   "ontology/work.schema.json#/value_types/question_state": "dd8f0df45c037b61b1b177cf8db26e31eba7f0010dcb7e2e3dc97dd54727fabc",
   "ontology/work.schema.json#/value_types/question_item_kind": "1084b95f2f1fb67cc63c939f5804b37d05384e2929d57e6f48c2ea97a17d347a",
-  "ontology/work.schema.json#/value_types/question_pressed": "d093955b886956f9c20d4b459f402c0258e2555c9fd9d654a9b520763364377a",
+  "ontology/work.schema.json#/value_types/question_pressed": "8ad6f11efc97b3ce3f0963d12d591bff6055a2e1e5d0e187edcfba2a3087d36b",
   "ontology/work.schema.json#/value_types/store_action": "ce68db6ac43f27ab5e6c7733549661d21603fcb9a48ee857ac0e8564340e90cb",
-  "ontology/work.schema.json#/action_types/settle_question": "59a3890f7515f71a1510c052ca795d62ed600c52eb2bc7f55a7066eaa952b653",
-  "ontology/work.schema.json#/action_types/settle_question_again": "a831d2e46293090aacb6869382fdfb94886e47bba637d04d4b654e6bb7d02abe",
-  "ontology/work.schema.json#/object_types/criterion/properties/question": "fab6dc213fa136f2b7661f5128b2c51cbfdf24bd3a8511b0ba5bf89eeb12972f",
+  "ontology/work.schema.json#/action_types/settle_question": "067af9bb6a740cc9d97eb7dd58d7f0c001a6610d54622b0886223d3022abcd5b",
+  "ontology/work.schema.json#/action_types/settle_question_again": "a38d46c1b825720bbe85bc75e275fbe80768691f7af5e1287cf03aaeb5fb9d68",
+  "ontology/work.schema.json#/action_types/answer_question": "3678a0a8d7bef3a27046d503c0008cc6bbf149f4e5f435cee328d548e7b83590",
+  "ontology/work.schema.json#/action_types/withdraw_question": "e7fa8f30ac9d31bef0622b10252d31bdb7400c5da89d902142de959fc3529584",
+  "ontology/work.schema.json#/object_types/criterion/properties/questions": "d8d0efc19bcf3e9cf46b584f79d0cd0f9bfb8c6eb4fc5da854df7c03666c2d3e",
   "ontology/work.schema.json#/object_types/criterion/properties/use_action": "4a316bce6ae8ad468a025d7afe048e0f1a3f4475663ac5762b7489816ed26d6d",
-  "ontology/work.schema.json#/action_types/add_criterion": "b5ed26d73febec68fb3d13e07538d10b7d40f6509f76fd475ebd6a4c97de9cdc",
+  "ontology/work.schema.json#/action_types/add_criterion": "8a3f79a687584b87e42cc720436891acb63d7c45ee1e7aaee4f558b6cf20e547",
+  "ontology/work.schema.json#/action_types/add_criterion_questions": "47e1963a64e18e54169829a47038da5e5cd3390dc76e0ac4b3411fdef1056da2",
+  "ontology/work.schema.json#/functions/sql_criterion_questions_unfit": "d0021f414a6ac4efd0abac07be320c72ce152d940a148c4bc21f779fcf950302",
   "ontology/work.schema.json#/link_types/question_again_of": "d1e52433cbad35f11cfb200fad72ef2c0dac7347974b8dee5ff8ed546f3a9267",
   "ontology/work.schema.json#/link_types/question_adds": "fe579f88f179c9f0a7805ac69f61a082f42da9c88b637cfbe8899cfc572fa26e",
-  "ontology/work.schema.json#/link_types/criterion_question": "0374b6fb885db0ad72b20232bef7bf72cdea31807ec0e8b301b70d787b756481"
+  "ontology/work.schema.json#/link_types/criterion_questions": "227e50c2939327e75f329feeda5672150ed3197f92fb4a889cf8f7ec92e64cb8"
  }
 }
