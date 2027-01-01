@@ -9864,7 +9864,7 @@ fn record_triage_reads_an_earlier_place_behind_a_linked_directory_as_before() {
     let env = creds.join(".env.json").display().to_string();
     assert_eq!(v["unread"], json!([env.clone()]), "{v}");
     let gh = f.home.join(".config/gh/hosts.yml").display().to_string();
-    for label in [format!("{gh}#oauth_token"), format!("{env}#KEY")] {
+    for label in [format!("{gh}#github.com.oauth_token"), format!("{env}#KEY")] {
         assert!(
             f.findings.contains_key(&k("triage", &label)),
             "{label}: {v}"
