@@ -124,14 +124,17 @@ Purpose: a failed unit, a red delivery, a stale backup, a changed login setting,
   a file whose name ends `.conf`, `.ini`, `.cfg`, `.yml`, `.yaml`, `.env` or `.toml`, or begins `.env`, gives the value of each `key = value`, `key: value` or `KEY=value` line (quotes dropped;
   a value that parses as a JSON object or array gives its string leaves);
   any other file gives its trimmed content.
-  Of the JSON, YAML and `key = value` files of the new part only values whose own member name holds `secret`, `token`, `key`, `password` or `pass` (ASCII case aside) are credential values, leaving out members that end in `_id` or `_uri`;
+  Of the JSON, YAML and `key = value` files of the new part only values whose own member name holds `secret`, `token`, `key`, `password` or `pass` (ASCII case aside) are credential values, leaving out members that end in `_id`, `_uri`, `_url`, `_file` or `_path` (the values of a list go by the name of the list);
   every other member names a thing (a client, an account, an address) and is left out.
   The files of the earlier part keep their exact treatment.
   A value under 16 bytes is dropped, and so are the values of the keys `client_id` and `root_folder_id` of `rclone.conf`, which name the OAuth client and the folder and open nothing; its `client_secret` and `token` stay.
   The same holds for the keys `client_id`, `issuer`, `account_id`, `login_owner_id` and `last_refresh` of `<home>/.codex/auth.json`; its tokens and its API key stay.
-  A JSON file of the earlier part that does not parse stands in `unread`, counts in `credentials_read`, and its trimmed content is compared as a whole; a JSON file of the new part that does not parse stands in `unread`, gives no value and does not count in `credentials_read`.
-  No symbolic link is followed or entered: of a listed path below `<home>`, old or new, every directory between `<home>` and its end is looked at, and a link there is not entered and stands in `unread` once;
-  a link met while a listed directory is read stands in `unread` when its name is one that is looked for, and is otherwise passed over.
+  A JSON file of the earlier part that does not parse stands in `unread`, counts in `credentials_read`, and is compared as before (its trimmed content as a whole, or its lines when its name begins `.env`);
+  a JSON file of the new part that does not parse stands in `unread`, gives no value and does not count in `credentials_read`.
+  A listed file or directory that is itself a symbolic link is not followed.
+  In the new part every directory between `<home>` and the listed path is looked at too: a link there is not entered and stands in `unread` once, and so does a link to a directory met directly in `legacy_credentials/` or at depth 1 or 2 below `.claude-api/`, whatever its name.
+  The way to a place of the earlier part, and to an account directory, may hold a link, as before.
+  Any other link met while a listed directory is read stands in `unread` when its name is one that is looked for, and is otherwise passed over.
   A listed file that is a link, not a regular file, over 4 MiB or cannot be read, a listed directory that cannot be entered or listed, a policy that cannot be read (by its path, or `<policy>` when none is known), and no home (once as `<home>`) stand in `unread`, whose length is `credentials_unreadable`.
   A value's label is the file's path, then `#` and its member's name (the keys on its way, joined by `.`) when it has one, and ` (<n>)` when an earlier value has the same label.
   (d) A hit matches a value when their SHA-256 digests are equal, or when one holds the other and the shorter is at least 20 bytes.

@@ -675,8 +675,9 @@ enum ParseAs {
 
 fn is_new_credential_member(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    !lower.ends_with("_id")
-        && !lower.ends_with("_uri")
+    !["_id", "_uri", "_url", "_file", "_path"]
+        .iter()
+        .any(|e| lower.ends_with(e))
         && NEW_MEMBER_WORDS.iter().any(|w| lower.contains(w))
 }
 
@@ -875,7 +876,12 @@ impl Credentials {
                     if is_new {
                         return;
                     }
-                    found.push((String::new(), Secret(trim(&bytes.0).to_vec())));
+                    // An earlier file is compared as it always was.
+                    if name.starts_with(".env") {
+                        key_values(&bytes.0, &mut found);
+                    } else {
+                        found.push((String::new(), Secret(trim(&bytes.0).to_vec())));
+                    }
                 }
             }
         } else if as_kv {
@@ -895,9 +901,12 @@ impl Credentials {
         };
         for (member, value) in found {
             let key = member.rsplit('.').next().unwrap_or_default();
+            // The values of a list go by the name of the list.
+            let listed = |k: &&str| !k.bytes().all(|b| b.is_ascii_digit());
+            let own = member.rsplit('.').find(listed).unwrap_or_default();
             if value.0.len() < SHORTEST
                 || identifiers.contains(&key)
-                || (is_new && structured && !is_new_credential_member(key))
+                || (is_new && structured && !is_new_credential_member(own))
             {
                 continue;
             }
@@ -989,7 +998,8 @@ impl Credentials {
         self.take_dir_matching(dir, |_| true, ParseAs::Auto, false);
     }
     /// Every regular file at depth 1 or 2 under `dir` whose name passes `keep`; a linked directory
-    /// is not entered, and a matching link is recorded in `unread` and not followed.
+    /// is not entered, and a matching link is recorded in `unread` and not followed. In the new part
+    /// a link to a directory is recorded whatever its name: nobody saw what lies behind it.
     fn take_tree(&mut self, dir: &Path, keep: impl Fn(&str) -> bool, is_new: bool) {
         let mut dirs = vec![(dir.to_path_buf(), 1)];
         let mut files = vec![];
@@ -1012,6 +1022,7 @@ impl Credentials {
                         }
                     }
                     Ok(m) if (m.is_file() || m.is_symlink()) && named => files.push(path),
+                    Ok(m) if is_new && m.is_symlink() && path.is_dir() => self.mark_unread(&path),
                     Ok(_) => {}
                     Err(_) => self.mark_unread(&path),
                 }
@@ -1044,7 +1055,7 @@ impl Credentials {
         );
     }
     /// `.config/gcloud/legacy_credentials/*/adc.json` (JSON) and `*/.boto` (key = value lines);
-    /// linked subdirectories are passed over.
+    /// a linked subdirectory is not entered and is recorded in `unread`.
     fn take_legacy_gcloud(&mut self, home: &Path) {
         let rel = ".config/gcloud/legacy_credentials";
         if !self.can_enter_under(home, rel) {
@@ -1064,6 +1075,7 @@ impl Credentials {
             let path = entry.path();
             match entry.metadata() {
                 Ok(m) if m.is_dir() => subdirs.push(path),
+                Ok(m) if m.is_symlink() && path.is_dir() => self.mark_unread(&path),
                 Ok(_) => {}
                 Err(_) => self.mark_unread(&path),
             }
@@ -1116,15 +1128,9 @@ fn credentials(s: &impl System, credentials: &Path) -> Credentials {
     }
     match s.home() {
         Some(home) => {
-            // Earlier part below home.
-            for (rel, parse) in [
-                (RCLONE, ParseAs::Auto),
-                (CODEX, ParseAs::Auto),
-                (GH_HOSTS, ParseAs::Auto),
-            ] {
-                if let Some((dir_rel, file)) = rel.rsplit_once('/') {
-                    c.take_file_under(&home, dir_rel, file, parse, false);
-                }
+            // Earlier part below home: a directory on the way may be a link, as always.
+            for rel in [RCLONE, CODEX, GH_HOSTS] {
+                c.take_with(&home.join(rel), ParseAs::Auto, false);
             }
             // New part below home.
             c.take_dir_under(

@@ -9667,6 +9667,9 @@ fn record_triage_filters_new_structured_members_and_skips_pub_files() {
         &json!({
             "email": secret,
             "password_uri": secret,
+            "token_file": secret,
+            "key_path": secret,
+            "tokens": [secret],
             "imap_pass": secret,
         })
         .to_string(),
@@ -9688,7 +9691,7 @@ fn record_triage_filters_new_structured_members_and_skips_pub_files() {
     assert_eq!(v["credentials_read"], 5, "{v}");
     assert_eq!(v["credentials_unreadable"], 0, "{v}");
     assert_eq!(v["unread"], json!([]), "{v}");
-    assert_eq!(v["matched_credentials"], 6, "{v}");
+    assert_eq!(v["matched_credentials"], 7, "{v}");
 
     for (label, opened) in [
         (format!("{}#client_secret", adc.display()), true),
@@ -9698,6 +9701,9 @@ fn record_triage_filters_new_structured_members_and_skips_pub_files() {
             true,
         ),
         (format!("{}#imap_pass", hm_cfg.display()), true),
+        (format!("{}#tokens.0", hm_cfg.display()), true),
+        (format!("{}#token_file", hm_cfg.display()), false),
+        (format!("{}#key_path", hm_cfg.display()), false),
         (format!("{}#account", old_json.display()), true),
         (format!("{}#token_uri", old_json.display()), true),
         (format!("{}#client_id", adc.display()), false),
@@ -9780,6 +9786,13 @@ fn record_triage_reports_unread_paths_for_old_and_new_places() {
     let lead_link = f.home.join(".config/lead-app");
     std::fs::create_dir_all(lead_link.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&secret_dir, &lead_link).unwrap();
+    // Links to directories below the two trees are named, whatever their own name.
+    let gcloud_link = f.home.join(".config/gcloud/legacy_credentials/acct-b");
+    std::fs::create_dir_all(gcloud_link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&secret_dir, &gcloud_link).unwrap();
+    let api_link = f.home.join(".claude-api/work");
+    std::fs::create_dir_all(api_link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&secret_dir, &api_link).unwrap();
     let huge_pass = f.home.join(".config/agent-platform/huge.pass");
     std::fs::create_dir_all(huge_pass.parent().unwrap()).unwrap();
     std::fs::write(&huge_pass, vec![b'A'; 4 * 1024 * 1024 + 1]).unwrap();
@@ -9796,6 +9809,8 @@ fn record_triage_reports_unread_paths_for_old_and_new_places() {
         ssh_link.display().to_string(),
         bad_bak.display().to_string(),
         lead_link.display().to_string(),
+        gcloud_link.display().to_string(),
+        api_link.display().to_string(),
         huge_pass.display().to_string(),
     ];
     expected_unread.sort();
@@ -9812,6 +9827,49 @@ fn record_triage_reports_unread_paths_for_old_and_new_places() {
     assert!(!all.contains(&secret), "leaked secret");
     assert!(!all.contains(&sha(&secret)), "leaked secret digest");
     assert!(!all.contains("Tr8Marker"), "leaked marker");
+}
+
+// spec: specs/ap/watch.md#R54
+#[test]
+fn record_triage_reads_an_earlier_place_behind_a_linked_directory_as_before() {
+    let mut f = F::quiet();
+    let now = f.now();
+    let secret = synthetic_token("055");
+    put_record(
+        &f,
+        ".claude/projects/-root-work/s1.jsonl",
+        &format!("{{\"content\":\"use {secret} now\"}}\n"),
+        now - 60,
+    );
+    f.at(5);
+    f.pass();
+    f.files
+        .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
+    let creds = credentials_dir(&f);
+    set_policy(&mut f, json!({"accounts": {}}));
+    let far = f.dir.parent().unwrap().join("far-gh");
+    put_file(
+        &far.join("hosts.yml"),
+        &format!("github.com:\n    oauth_token: {secret}\n"),
+    );
+    // A malformed `.env*.json` of an earlier place gives its lines, as before.
+    put_file(&creds.join(".env.json"), &format!("KEY={secret}\n"));
+    std::fs::create_dir_all(f.home.join(".config")).unwrap();
+    std::os::unix::fs::symlink(&far, f.home.join(".config/gh")).unwrap();
+
+    f.reset();
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["matched_credentials"], 2, "{v}");
+    let env = creds.join(".env.json").display().to_string();
+    assert_eq!(v["unread"], json!([env.clone()]), "{v}");
+    let gh = f.home.join(".config/gh/hosts.yml").display().to_string();
+    for label in [format!("{gh}#oauth_token"), format!("{env}#KEY")] {
+        assert!(
+            f.findings.contains_key(&k("triage", &label)),
+            "{label}: {v}"
+        );
+    }
 }
 
 fn jline(v: Value) -> String {
