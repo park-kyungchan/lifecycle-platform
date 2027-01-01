@@ -6,8 +6,8 @@
 //   Interview.parts(id)              what he has to see beside the item, in order: [{name, label, value, text}], one for each
 //                                    field that has a label. Draw them all in a loop, so that a new field needs no new design;
 //                                    only `options`, with the text of `shows` that belongs to each, is better drawn as what he
-//                                    presses. The recommendation of a question with "first" and its reason are missing until he
-//                                    has answered
+//                                    presses. The recommendation of a question with "first", and what we say for and against
+//                                    it, are missing until he has answered
 //   Interview.title(id)              the question, the name of the proposal or the claim
 //   Interview.get(id)                the present answer: an option's index, a list of indexes (many), or the value of a
 //                                    question without options; for a proposal true while it stays in; for a criterion
@@ -57,7 +57,8 @@ const Interview = ((round, fields) => {
   };
   const plain = (id, field) => {
     const { item } = items[id], value = item[field.name];
-    if (field.name === 'default') return item.options ? [].concat(value).map(i => one(item.options[i])).join(' / ') || '없음' : typeof value === 'string' ? value : JSON.stringify(value);
+    if (field.none && value === 'none') return field.none;
+    if (field.option) return item.options ? [].concat(value).map(i => one(item.options[i])).join(' / ') || '없음' : typeof value === 'string' ? value : JSON.stringify(value);
     return Array.isArray(value) ? value.map(one).join(' / ') : typeof value === 'object' ? JSON.stringify(value) : String(value);
   };
   const empty = () => ({ answers: {}, notes: {}, seen: {} });
@@ -79,8 +80,8 @@ const Interview = ((round, fields) => {
     title(id) { known(id); return name(id); },
     parts(id) {
       known(id);
-      // The recommendation and our reason for it lean him: a question with "first" shows neither before his answer.
-      return shown(id).filter(f => !['default', 'because'].includes(f.name) || byDefault(id) !== null || api.get(id) !== null)
+      // The recommendation and what we say for and against it lean him: a question with "first" shows none of it before his answer.
+      return shown(id).filter(f => !f.leans || byDefault(id) !== null || api.get(id) !== null)
         .map(f => ({ name: f.name, label: f.label, value: items[id].item[f.name], text: plain(id, f) }));
     },
     get(id) { known(id); return api.none(id) ? null : api.pressed(id) ? kept.answers[id].value : byDefault(id); },

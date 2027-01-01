@@ -2,7 +2,8 @@
 """The fixed core of an interview (skill interview): the questions of a round, the page, the answer that comes back, and its way into the store.
 
   interview form                          prints an example of r<N>.json with every field
-  interview check r<N>.json               refuses a round that he could not answer by leaving it alone, or without its basis and counsels
+  interview check r<N>.json               refuses a round that he could not answer by leaving it alone, or without its basis and counsels;
+                                          check and page write into it who proposes each item ("by"): the model and the session that asks
   interview page r<N>.json [design.html]  prints the design (or the plain page) with the questions and assets/answers.js at its marker
   interview read r<N>.json answer.txt     prints every decision of the round as Markdown, from the text he pasted
   interview settle r<N>.json answer.txt --request KEY [--readings f.json --read-by WHO] [--page FILE] [--said-by PERSON] [--beside b.json] [--dry-run]
@@ -12,6 +13,8 @@
                                           for "all", his words on the whole, a reading or a list of readings:
                                             "same: <how you understood him, one sentence>"   he agrees with what was chosen
                                             "own: <how you understood him>"   he took none of the options: his words are the answer
+                                            "picks: <what it points to, by its name>"   typed only: a short word that chooses and
+                                                                   gives no reason, such as "a" or "as recommended"
                                             "differs: <how>"       nothing is decided, it is asked again
                                             "drops: <how>"         his words make the question pointless
                                             "adds: <request key>"  an order of its own beside it
@@ -25,12 +28,17 @@
                                           draws a criterion from any other answers
   interview criterion QUESTION... --add-to CRITERION
                                           names the answers that an existing criterion rests on, beside those it names already
-  interview thread QUESTION               prints what became of an answer: options, choice, words, criteria and use (changes: once a review names criteria)
+  interview expect QUESTION --counted TEXT --until-now TEXT --from DAY --until DAY --least N --right-if TEXT
+                                          keeps what is expected of an answer: what is counted, its value until now (or "not known"), from when,
+                                          until when, below how many cases the answer is not known, and which result would show it right
+  interview thread QUESTION               prints what became of an answer: what he saw, options, choice, words, what is expected and what came, criteria
+                                          and use (changes: once a review names criteria)
 
 The fields of an item stand in assets/fields.json, built from ontology/contract/question.ts; no field is named here that is only carried.
-settle, criterion and thread take --store DIR (the work store; default: the live one). A refusal prints `<code>@<place>: <detail>` lines and exits 1.
+settle, criterion, expect and thread take --store DIR (the work store; default: the live one). A refusal prints `<code>@<place>: <detail>` lines and exits 1.
 """
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -75,7 +83,7 @@ def form():
     """The example of a round: the fields from the table, and what the kinds of question add to them."""
     def question(key, ask, **other):
         return {"id": key, **example("question"), "ask": ask, **other}
-    free = question("1-3", "a question for a slider, an order or a drawing?", default=10)
+    free = question("1-3", "a question for a slider, an order or a drawing?", default=10, now=8)
     for name in ("options", "shows"):
         free.pop(name)
     return {
@@ -92,6 +100,47 @@ def form():
         "proposals": [{"id": "P1", **example("proposal")}],
         "criteria": [{"id": "C1", **example("criterion")}],
     }
+
+
+def texts_of(row, item):
+    """The value of a field in the words of the page, one for each option it names (assets/answers.js says the same)."""
+    value = item[row["name"]]
+    if row.get("none") and value == "none":
+        return [row["none"]]
+    if row.get("option") and item.get("options") is not None:
+        return [one(item["options"][i]) for i in (value if isinstance(value, list) else [value])]
+    return [v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) for v in (value if isinstance(value, list) else [value])]
+
+
+def session():
+    return os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+
+
+def proposer():
+    """Who asks, from the record of the session: the model of its last answer. Nobody types it."""
+    records = sorted(Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").glob(f"projects/*/{session()}.jsonl")) if re.fullmatch(r"[A-Za-z0-9-]+", session()) else []
+    for line in reversed(records[0].read_text(encoding="utf-8", errors="replace").splitlines() if records else []):
+        if '"assistant"' in line:
+            try:
+                said_ = json.loads(line)
+            except ValueError:
+                continue
+            model = (said_.get("message") or {}).get("model") if isinstance(said_, dict) and said_.get("type") == "assistant" else None
+            if model and not model.startswith("<"):
+                return f"{model}, session {session()[:8]}"
+    raise Refused("proposer_unknown@round: no record of the session that asks (CLAUDE_CODE_SESSION_ID); name a key of `people` in `by` where a person proposes")
+
+
+def signed(round_):
+    """Writes who proposes into each item that does not say it. Said once it stays, for the wording of the page holds it. True when it wrote."""
+    people, wrote, own = round_.get("people") or {}, False, None
+    for item in [item for kind in KINDS for item in round_.get(kind) or []]:
+        if not item.get("by"):
+            own = own or proposer()
+            item["by"], wrote = own, True
+        elif item["by"] in people:
+            item["by"], wrote = f"{one(people[item['by']])} ({item['by']})", True
+    return wrote
 
 
 FIRST_AT_MOST = 5
@@ -226,10 +275,28 @@ def proof_faults(round_, folder):
             faults.append(f"counsel_missing@{family}: its answer file beside the round, or 'none: <reason>'")
     if not came and not any(fault.startswith("counsel_missing") for fault in faults):
         faults.append("counsel_missing@round: at least one family must have answered")
+    persons = {f"{one(words)} ({key})" for key, words in (round_.get("people") or {}).items()}
+    for kind in KINDS:
+        for item in round_.get(kind) or []:
+            place = f"{kind}/{item.get('id')}"
+            for row in rows(KIND[kind], need="check"):
+                value = item.get(row["name"])
+                if value is None or (isinstance(value, str) and not value.strip()):
+                    faults.append(f"{row['name']}_missing@{place}: every question of a new round says it (interview form)")
+                elif row.get("option") and not (row.get("none") and value == "none") and item.get("options") is not None and not option_of(item, value):
+                    faults.append(f"{row['name']}_malformed@{place}: the index of an option from 0, a rising list of them, or none")
+            if item.get("by") and item["by"] not in persons and not re.fullmatch(r"\S+, session \S+", item["by"]):
+                faults.append(f"proposer_unknown@{place}: leave `by` out, and the program writes it, or name a key of `people`")
     if round_.get("stage") in STAGES[1:]:
         faults += [f"{row['name']}_missing@{kind}/{item.get('id')}: needed in a round of the stage design or plan" for kind in KINDS for row in rows(KIND[kind], need="design")
                    for item in round_.get(kind) or [] if not (isinstance(item.get(row["name"]), str) and item[row["name"]].strip())]
     return faults
+
+
+def option_of(item, value):
+    """Whether a value names options of the item: an index, or with several a rising list of them."""
+    picked = value if isinstance(value, list) else [value]
+    return bool(picked) and all(type(i) is int and 0 <= i < len(item["options"]) for i in picked) and picked == sorted(set(picked))
 
 
 def default_faults(item, place):
@@ -253,11 +320,16 @@ def load(path, proof=False):
         round_ = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise Refused(f"round_unreadable@{path}: {error}")
-    faults = faults_of(round_)
+    faults, wrote = faults_of(round_), False
+    if proof and not faults:
+        wrote = signed(round_)
     if proof and isinstance(round_, dict):
-        faults += (bound_faults(round_) if faults else length_faults(round_, path)) + proof_faults(round_, Path(path).resolve().parent)
+        unproved = proof_faults(round_, Path(path).resolve().parent)
+        faults += unproved + (bound_faults(round_) if faults or unproved else length_faults(round_, path))
     if faults:
         raise Refused("\n".join(faults))
+    if wrote:
+        Path(path).write_text(json.dumps(round_, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     return round_
 
 
@@ -270,7 +342,7 @@ def page(round_, design):
     if design.count(MARKER) != 1:
         raise Refused(f"marker_count@design: {design.count(MARKER)} times {MARKER}, needed once, before the design's own script")
     data = json.dumps({**round_, "digest": digest_of(round_)}, ensure_ascii=False)
-    table = json.dumps([{k: row[k] for k in ("on", "name", "label")} for row in FIELDS if row["label"]], ensure_ascii=False)
+    table = json.dumps([{k: row[k] for k in ("on", "name", "label", "option", "none", "leans") if k in row} for row in FIELDS if row["label"]], ensure_ascii=False)
     script = ANSWERS_JS.read_text(encoding="utf-8")
     for mark, text in (("/*FIELDS*/", table), ("/*ROUND*/", data)):
         before, after = script.split(mark, 1)
@@ -611,7 +683,7 @@ def has_words(kind, item, answer):
     return bool(texts(answer["value"]) - texts(item["default"]))
 
 
-READING = re.compile(r"(same|own|differs|drops|adds):\s*(\S.*)", re.S)
+READING = re.compile(r"(same|own|picks|differs|drops|adds):\s*(\S.*)", re.S)
 
 
 def readings_of(paste, given, read_by):
@@ -626,8 +698,8 @@ def readings_of(paste, given, read_by):
             if line is None:
                 answer = paste.changed[key]
                 faults.append(f"reading_missing@{key}: " + ("" if key == "all" else f"→ {shown(*paste.items[key], answer['value'], answer.get('none'))} (pressed: {answer['pressed']}); ") + f"his words: {flat(answer['note']) or 'the answer itself'}")
-            elif not found or (found[1] != "adds" and reading["kind"]) or (key == "all" and found[1] in ("drops", "own")):
-                faults.append(f"reading_malformed@{key}: one of 'same: <how you understood him>', 'own: <how>', 'differs: <how>' or 'drops: <how>', and 'adds: <request key>' beside it or alone")
+            elif not found or (found[1] != "adds" and reading["kind"]) or (key == "all" and found[1] in ("drops", "own", "picks")):
+                faults.append(f"reading_malformed@{key}: one of 'same: <how you understood him>', 'own: <how>', 'picks: <what>', 'differs: <how>' or 'drops: <how>', and 'adds: <request key>' beside it or alone")
             elif found[1] == "adds":
                 reading["adds"] += re.split(r"[\s,]+", found[2].strip())
             else:
@@ -636,6 +708,8 @@ def readings_of(paste, given, read_by):
                 answer = paste.changed[key]
                 if found[1] == "same" and key != "all" and answer["value"] is None:
                     faults.append(f"reading_impossible@{key}: he chose nothing, so his words agree with nothing: 'own: ...' when they are the answer, else 'differs: ...', 'drops: ...' or 'adds: ...'")
+                if found[1] == "picks" and answer["pressed"] != "typed":
+                    faults.append(f"reading_impossible@{key}: only a typed word that chooses is read as 'picks: ...'; a note beside a tick is kept as his words")
                 if found[1] == "own" and answer["value"] is not None and answer["pressed"] != "no":
                     faults.append(f"reading_impossible@{key}: {'he chose an option' if answer['pressed'] != 'not_known' else 'the tick on this old page may be his'}, so words against it decide nothing: 'differs: ...'")
         out[key] = reading
@@ -723,7 +797,7 @@ def rows_of(round_, paste, readings, request, who, read_by, given):
                 if field["property"] in (None, "asked", "again_of", "text", "default_answer") or value is None:
                     continue
                 if field["property"] == "seen":
-                    row.setdefault("seen", []).append(f"{field['label']}: {' / '.join(map(one, value)) if isinstance(value, list) else one(value)}")
+                    row.setdefault("seen", []).append(f"{field['label']}: {' / '.join(map(one, texts_of(field, item)))}")
                 else:
                     row[field["property"]] = [one(v) for v in value] if field["list"] else value
             # What we recommended has a property of its own, in the form of the answer, so that the two can be compared.
@@ -735,7 +809,7 @@ def rows_of(round_, paste, readings, request, who, read_by, given):
         choice = [] if kind == "whole" else choice_words(kind, item, answer["value"])
         text = " / ".join(choice) if kind != "whole" and not own else answer["note"]
         row.update(round=round_["round"], item_kind=KIND.get(kind, kind), asked=person, choice=choice, pressed=answer["pressed"] if kind != "whole" else "yes",
-                   said_by=who or paste.said_by or NOT_KNOWN, reason=answer["note"], differs=reading["differs"], adds=reading["adds"],
+                   said_by=who or paste.said_by or NOT_KNOWN, reason="" if reading["kind"] == "picks" else answer["note"], differs=reading["differs"], adds=reading["adds"],
                    reading=reading["reading"], read_by=one(read_by) if key in readings else "", given=given,
                    answer=cut(text, BOUND["answer"]) if state == "answered" else "", answered_by_request=request, state=state)
         name = f"{round_['id']}-r{round_['round']}-{key}"
@@ -893,10 +967,62 @@ def settle(round_, text, given, request, store, place, said_by=None, dry=False, 
                          ("Left alone, a later round answered them", skipped), ("Waits for the other one", report["waits"]),
                          ("Criteria made", report["criteria"]), ("Criteria to waive, by his word", report["waive"]),
                          ("Not carried", [f"field {name} of the round file" for name in strange] + ([f"of the round itself, kept in its file alone: {', '.join(itself)}"] if itself else [])
-                          + [f"a line of the page, no words of his: {line}" for line in paste.ours] + [f"words outside the copied text: {words}" for words in paste.outside])):
+                          + [f"a line of the page, no words of his: {line}" for line in paste.ours] + [f"words outside the copied text: {words}" for words in paste.outside]),
+                         ("Nothing is expected yet of (interview expect)", unexpected(store, round_, word, {**{key: row["fields"] for key, row in stored.items()}, **want}) if not dry else [])):
         if lines:
             out += ["", f"{title}:"] + [f"- {line}" for line in lines]
     return "\n".join(out)
+
+
+def unexpected(store, round_, word, rows_):
+    """The answers of his in this round that no decision names, in one line: what is expected of them nobody has said."""
+    named = {plain(d["fields"]["question"]) for d in store.search("decision", {"eq": ["intent", {**word["id"], "object_type": "intent", "native_key": round_["id"]}]}).values() if "question" in d["fields"]}
+    left = [key.removeprefix(f"{round_['id']}-") for key, row in rows_.items() if row["state"] == "answered" and row["item_kind"] in ("question", "proposal") and key not in named]
+    return [", ".join(left)] if left else []
+
+
+def day(option, text, end):
+    found = re.fullmatch(r"(\d{4}-\d{2}-\d{2})(T\d{2}:\d{2}:\d{2}Z)?", text)
+    try:
+        datetime.date.fromisoformat(found[1])
+    except (TypeError, ValueError):
+        raise Refused(f"day_malformed@{option}: {text}; YYYY-MM-DD, or with THH:MM:SSZ")
+    return found[1] + (found[2] or ("T23:59:59Z" if end else "T00:00:00Z"))
+
+
+def expect(store, question, parts):
+    """What is expected of an answer, as a decision that names the question. Its texts are not restricted, so no word of the round is copied
+    into them: question, choice and reason are read where they stand."""
+    missing = [f"part_missing@--{name.replace('_', '-')}: an expectation without it can prove nothing" for name, value in parts.items() if not one(value or "")]
+    if missing:
+        raise Refused("\n".join(missing))
+    parts = {name: one(value) for name, value in parts.items()}
+    begin, end = day("--from", parts["from"], False), day("--until", parts["until"], True)
+    if end <= begin:
+        raise Refused(f"end_before_start@--until: {parts['until']} is not after {parts['from']}")
+    if not re.fullmatch(r"[1-9]\d*", parts["least"]):
+        raise Refused(f"least_below_one@--least: {parts['least']}; a whole number from 1, or an empty time would pass")
+    asked = store.one("question", question)
+    fields = {name: plain(value) for name, value in asked["fields"].items()}
+    if fields["state"] not in ("answered", "assumed") or fields.get("pressed") == "not_seen" or not fields.get("intent"):
+        raise Refused(f"question_not_decided@{question}: {fields['state']}, pressed: {fields.get('pressed') or NOT_KNOWN}; an open item, or one he never saw, is no answer")
+    if fields["state"] == "assumed" and fields.get("again_of") and store.one("question", fields["again_of"])["fields"]["state"] in ("answered", "withdrawn"):
+        raise Refused(f"question_not_decided@{question}: he left our default alone, and what he decided in {fields['again_of']} holds")
+    expected = (f"Counted: {parts['counted']}. Until now: {parts['until_now']}. From {parts['from']} until {parts['until']}. Right if: {parts['right_if']}. "
+                f"Fewer than {parts['least']} cases: not known.")
+    if len(expected.encode()) > 600:
+        raise Refused(f"too_long@expected: {len(expected.encode())} bytes, the store holds 600")
+    his_ = fields["state"] == "answered"
+    content = hashlib.sha256(json.dumps([question, expected, end]).encode()).hexdigest()
+    if not session():
+        raise Refused("session_unknown@CLAUDE_CODE_SESSION_ID: a decision names the session that recorded it")
+    like = asked["id"]
+    result = store.batch("expect", [{"action_type": "record_decision", "request_id": f"expect-{content[:24]}", "parameters": {
+        "decision": {**like, "object_type": "decision", "native_key": f"{question}-expected-{content[:8]}"}, "question": like, "intent": {**like, "object_type": "intent", "native_key": fields["intent"]},
+        "kind": "owner_choice" if his_ else "choice_where_silent", "statement": f"{'His choice' if his_ else 'Our default, which he left alone,'} in {question}; the question holds the options and the choice.",
+        "reason": "His own words stand in the question." if fields.get("reason") else "He gave none." if his_ else "He was silent.",
+        "basis": f"{question}, answered by {fields['answered_by_request']}" if fields.get("answered_by_request") else question, "session": session()[:64], "expected": expected, "due_at": end}}])
+    return f"{result['outcome']}: {question}-expected-{content[:8]}, to be judged after {end}: {expected}"
 
 
 def digests(lines):
@@ -1017,8 +1143,7 @@ def thread(store, question, stores):
     out = [f"{question}: {fields['state']}", f"question: {fields['text']}"]
     if fields.get("round"):
         out.append(f"round {fields['round']}, {fields['item_kind']}, asked of {fields['asked']}, filled in by {fields.get('said_by') or NOT_KNOWN}")
-        said = store.rows("request", [fields["answered_by_request"]])
-        out.append(f"answered by {fields['answered_by_request']}" + "".join(f", said at {row['fields']['said_at']}" for row in said.values()))
+        out.append(f"answered at {fields['answered_at']}, by {fields['answered_by_request']}")
         if fields.get("pressed") == "not_seen":
             out.append("he never had it on his screen: this is no answer of his")
     own = fields.get("round") and fields.get("answer") and not fields.get("choice") and fields["item_kind"] != "whole"
@@ -1031,6 +1156,14 @@ def thread(store, question, stores):
         out.append(f"answer: {fields['answer']}")
     elif own:
         out.append(f"none of the options was taken; his own words: {fields['answer']}")
+    if fields["state"] == "answered" and not asked["fields"].get("reason"):
+        out.append("he gave no reason")
+    expectations = store.linked("question", question, "question_decisions")
+    if not expectations:
+        out.append("nothing is expected of this answer yet: interview expect QUESTION ...")
+    for key, one_ in expectations.items():
+        d = {name: plain(value) for name, value in one_["fields"].items()}
+        out += ["", f"expected, {key}:", f"  {d.get('expected')}", f"  outcome: {d['outcome']}, {d['outcome_at']}: {d.get('outcome_note')}" if d.get("outcome") else f"  outcome: not judged yet, due {d.get('due_at') or NOT_KNOWN}", ""]
     for key, later in store.linked("question", question, "question_asked_again").items():
         out.append(f"asked again: {key}, {later['fields']['state']}")
     found = store.linked("question", question, "question_criteria")
@@ -1082,6 +1215,7 @@ def arguments(argv):
     verb("read", "round", "answer")
     verb("settle", "round", "answer", request={"required": True}, readings={}, read_by={}, page={}, said_by={}, beside={}, dry_run={"action": "store_true"}, **at)
     verb("criterion", "questions", statement={}, check={}, use={}, add_to={}, **at)
+    verb("expect", "question", counted={}, until_now={}, **{"from": {}}, until={}, least={}, right_if={}, **at)
     verb("thread", "question", use_store={"action": "append", "default": []}, **at)
     return parser.parse_args(argv)
 
@@ -1109,6 +1243,8 @@ def main(argv):
                 except ValueError as error:
                     raise Refused(f"{name}_unreadable@{getattr(args, name)}: {error}")
             print(settle(load(args.round), text(args.answer), given["readings"], args.request, Store(args.store), args.round, args.said_by, args.dry_run, args.read_by, args.page, given["beside"]))
+        elif args.verb == "expect":
+            print(expect(Store(args.store), args.question, {name: getattr(args, name) for name in ("counted", "until_now", "from", "until", "least", "right_if")}))
         elif args.verb == "criterion":
             print(criterion(Store(args.store), args.questions, args.statement, args.check, args.use, args.add_to))
         else:

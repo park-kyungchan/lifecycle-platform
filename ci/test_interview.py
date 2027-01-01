@@ -6,6 +6,7 @@ import copy
 import importlib.machinery
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -25,8 +26,19 @@ globalThis.document = {querySelectorAll: () => [{dataset: {ask: '1-1'}}]}; globa
 """
 
 
-def run(*words):
-    done = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), *map(str, words)], capture_output=True, text=True, timeout=60)
+SESSION = "0a1b2c3d-0000-4000-8000-000000000000"  # an invented session, whose record names an invented model
+PROPOSER = f"claude-invented-9, session {SESSION[:8]}"
+
+
+def run(*words, session=SESSION, model="claude-invented-9"):
+    with tempfile.TemporaryDirectory(prefix="interview-record.") as home:
+        record = Path(home) / "projects/a-place" / f"{SESSION}.jsonl"
+        record.parent.mkdir(parents=True)
+        record.write_text("\n".join(json.dumps(line) for line in (
+            {"type": "assistant", "message": {"model": "claude-older-1"}}, {"type": "assistant", "message": {"model": model}},
+            {"type": "assistant", "message": {"model": "<synthetic>"}}, {"type": "user", "message": {"model": "claude-quoted-2"}})), encoding="utf-8")
+        env = {**{k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_SESSION_ID"}, "CLAUDE_CONFIG_DIR": home, **({"CLAUDE_CODE_SESSION_ID": session} if session else {})}
+        done = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), *map(str, words)], capture_output=True, text=True, timeout=60, env=env)
     return done.returncode, done.stdout, done.stderr
 
 
@@ -85,6 +97,11 @@ class Check(Case):
             "again_malformed@questions/1-1": lambda r: r["questions"][0].update(again_of="1-1"),
             "use_malformed@criteria/C1": lambda r: r["criteria"][0].update(use_action="a button"),
             "round_empty@round": lambda r: r.update(questions=[], proposals=[], criteria=[]),
+            "now_missing@questions/1-1": lambda r: r["questions"][0].pop("now"),
+            "now_malformed@questions/1-1": lambda r: r["questions"][0].update(now=2),
+            "now_malformed@questions/1-2": lambda r: r["questions"][1].update(now="a way of old"),
+            "against_missing@questions/1-4": lambda r: r["questions"][3].update(against=" "),
+            "proposer_unknown@questions/1-1": lambda r: r["questions"][0].update(by="somebody"),
             "too_long@1-1: seen has": lambda r: r["questions"][0].update(why="가" * 1400, because="나" * 1400, shows=["다" * 700, "라" * 700]),
             "too_long@all: text has": lambda r: r.update(title="가" * 400),
             "too_long@1-1: asked has": lambda r: r.update(people={"a" * 65: "one", "b": "two"}),
@@ -96,15 +113,27 @@ class Check(Case):
                 self.assertIn(code, err)
 
 
+    # spec: specs/ap/interview.md#R37
+    def test_the_program_writes_who_proposes_once_and_from_the_record_of_the_session(self):
+        path = self.round(lambda r: (r.update(people={"owner": "the owner", "second": "the sister"}), r["questions"][1].update(by="second")))
+        before = path.read_text(encoding="utf-8")
+        self.assertIn("proposer_unknown@round", run("check", path, session=None)[2])
+        self.assertEqual(path.read_text(encoding="utf-8"), before)
+        self.assertEqual(run("check", path)[0], 0)
+        signed = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual([item["by"] for kind in MODULE.KINDS for item in signed[kind]], [PROPOSER, "the sister (second)", PROPOSER, PROPOSER, PROPOSER, PROPOSER])
+        self.assertEqual(run("page", path, model="claude-another-3")[0], 0)  # a later session changes nothing that he was shown
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), signed)
+
     # spec: specs/ap/interview.md#R5
     def test_a_page_needs_the_proof_too_and_an_old_answer_does_not(self):
-        old = self.round(lambda r: [r.pop(name) for name in ("stage", "whole", "basis", "counsel", "changed")])
+        old = self.round(lambda r: [r.pop(name) for name in ("stage", "whole", "basis", "counsel", "changed")] + [q.pop(name) for q in r["questions"] for name in ("now", "against")])
         design = self.dir / "design.html"
         design.write_text("<!-- interview -->", encoding="utf-8")
         status, out, err = run("page", old, design)
         self.assertEqual((status, out), (1, ""))
         self.assertIn("stage_unknown@round", err)
-        self.assertEqual(run("read", old, self.answer(count=0))[0], 0)
+        self.assertEqual(run("read", old, self.answer(count=0, digest=MODULE.digest_of(json.loads(old.read_text(encoding="utf-8")))))[0], 0)
 
     def test_a_plan_round_with_what_he_sees_passes(self):
         path = self.round(lambda r: (r.update(stage="plan"), [q.update(show="he prints from the screen") for q in r["questions"]]))
@@ -251,7 +280,20 @@ console.log(JSON.stringify([Interview.changes(), Interview.pressed('1-1'), Inter
     def test_a_question_to_answer_first_hides_what_we_recommend_and_why(self):
         names = "console.log(JSON.stringify(Interview.parts('1-4').map(p => p.name)));"
         before, after = json.loads(self.node(names)), json.loads(self.node("Interview.set('1-4', 1);" + names))
-        self.assertEqual((set(after) - set(before), {"shows", "options"} <= set(before)), ({"default", "because"}, True))
+        self.assertEqual((set(after) - set(before), {"shows", "options"} <= set(before)), ({"default", "because", "against"}, True))
+
+    # spec: specs/ap/interview.md#R37
+    def test_the_way_until_now_and_what_speaks_against_come_to_the_page_and_into_what_is_kept(self):
+        self.form["questions"][0].update(now=1, by="x")
+        self.form["questions"][1].update(now=[0, 1])
+        self.form["questions"][3].update(now="none")
+        out = json.loads(self.node("console.log(JSON.stringify(['1-1', '1-2', '1-3', '1-4'].map(id => Object.fromEntries(Interview.parts(id).map(p => [p.name, p.text])))));"))
+        self.assertEqual([item["now"] for item in out], ["other", "a / b", "8", "따로 정해 둔 것이 없었습니다"])
+        self.assertEqual((out[0]["against"], out[0]["by"]), ("what speaks against it", "x"))
+        made = MODULE.rows_of(self.form, MODULE.Untouched(self.form), {}, "", None, None, [])
+        for index, key in enumerate(("1-1", "1-2", "1-3")):
+            self.assertIn(f"지금까지는: {out[index]['now']}", made[f"{self.form['id']}-r1-{key}"]["row"]["seen"])
+        self.assertIn("추천에 반대되는 점: what speaks against it", made[f"{self.form['id']}-r1-1-4"]["row"]["seen"])
 
     # spec: specs/ap/interview.md#R9
     def test_words_beside_a_default_that_he_did_not_press_are_not_his_tick(self):
@@ -291,14 +333,18 @@ Interview.round.questions[0].options[1] = 'new'; console.log(JSON.stringify([kep
     # spec: specs/ap/interview.md#R7
     # spec: specs/ap/interview.md#R8
     def test_every_field_with_a_label_comes_to_the_page_and_is_part_of_the_wording(self):
+        for question in self.form["questions"]:
+            question["by"] = PROPOSER
         out = json.loads(self.node("""console.log(JSON.stringify([Interview.parts('1-1').map(p => [p.name, p.text]), Interview.parts('1-4').map(p => p.name),
 Interview.parts('C1').map(p => p.text), Interview.title('P1')]));"""))
         named = [row["name"] for row in MODULE.FIELDS if row["label"] and "question" in row["on"]]
+        leaning = [row["name"] for row in MODULE.FIELDS if row.get("leans")]
+        self.assertEqual(leaning, ["default", "because", "against"])
         self.assertEqual([name for name, _ in out[0]], named)
         self.assertEqual(dict(out[0])["default"], "one")
-        self.assertEqual(out[1:], [[name for name in named if name not in ("default", "because")], ["a case that passes", "a case that fails"], "a function he did not ask for"])
+        self.assertEqual(out[1:], [[name for name in named if name not in leaning], ["a case that passes", "a case that fails"], "a function he did not ask for"])
         for name in named:
-            value = {"options": "['one', 'new']", "default": "1"}.get(name, "'another'")
+            value = {"options": "['one', 'new']", "default": "1", "now": "0"}.get(name, "'another'")
             out = self.node(f"Interview.set('1-1', 1); Interview.round.questions[0].{name} = {value}; console.log(Interview.pressed('1-1'));")
             self.assertEqual(out.strip(), "false", name)
 

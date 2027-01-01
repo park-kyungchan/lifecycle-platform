@@ -84,10 +84,9 @@ function settle(props: ReturnType<typeof properties>, again: boolean): Json {
     { code: "dropped_without_his_words", message: "Only his own words, and how they were read, make a question pointless.",
       ...never({ eq: ["$state", "withdrawn"] }, not({ all: [filled("$reason"), filled("$reading")] })) },
     { code: "answer_not_his", message: "Only what he chose or wrote is answered; a default that he left alone is assumed.",
-      ...never({ eq: ["$state", "answered"] }, not({ all: [{ present: "$pressed" }, { eq: ["$pressed", "yes"] }] }, filled("$reason"))) },
-    { code: "typed_without_his_words", message: "A choice that a reader took from his words needs the words, and as an answer how they were read.",
-      none: [{ all: [{ present: "$pressed" }, { eq: ["$pressed", "typed"] }, not(filled("$reason"))] },
-        { all: [{ present: "$pressed" }, { eq: ["$pressed", "typed"] }, { eq: ["$state", "answered"] }, not(filled("$reading"))] }] },
+      ...never({ eq: ["$state", "answered"] }, not({ all: [{ present: "$pressed" }, { in: ["$pressed", ["yes", "typed"]] }] }, filled("$reason"))) },
+    { code: "typed_without_a_reading", message: "A choice that a reader took from his words says how they were read.",
+      ...never({ present: "$pressed" }, { eq: ["$pressed", "typed"] }, { eq: ["$state", "answered"] }, not(filled("$reading"))) },
     ...(again ? [{ code: "his_decision_stands", message: "What he left alone is our default and replaces no decision of his: use settle_question, which leaves the earlier item as it is.",
       ...never({ eq: ["$state", "assumed"] }, decided) }] : []),
     again
@@ -97,7 +96,8 @@ function settle(props: ReturnType<typeof properties>, again: boolean): Json {
       : { code: "earlier_left_open", message: "An item asked again that he saw and that is not open closes the earlier one, unless he left it alone and had decided the earlier one: use settle_question_again.",
           ...never({ present: "$again_of" }, { ne: ["$state", "open"] }, seen, not({ all: [{ eq: ["$state", "assumed"] }, decided] })) },
   ];
-  const set: Json = { intent: "$intent", from: "$from", to: "user", class: "decision", state: "$state", asked_at: "$asked_at" };
+  const set: Json = { intent: "$intent", from: "$from", to: "user", class: "decision", state: "$state", asked_at: "$asked_at",
+    answered_at: "$answered_by_request.said_at" };  // the time of his message, never that of writing; a scalar cannot be cleared (action.md R73), so an open item has it too
   for (const name of props.keys()) set[name] = `$${name}`;
   const rules: Json[] = [{ create_or_modify_object: "question", set }];
   if (again) rules.push({ modify_object: "question", target: "$again_of", set: { state: "replaced" } });
@@ -114,12 +114,27 @@ const reference = (type: string, description: string, many = false): Json =>
 const link = (from: string, via: string, to: string, reverse: string, many = false): Json =>
   ({ from, via, to, cardinality: many ? "many_to_many" : "many_to_one", names: { forward: `${from}_${via}`, reverse } });
 
+/** What is expected of an answer stands in a decision that names it: the Lead's sentence, its day and what came of it (version 66). */
+function expectation(s: Json): void {
+  const decision = s.object_types.decision.properties, record = s.action_types.record_decision;
+  decision.question = reference("question", "The question whose answer this expectation is about; interview expect writes it (version 66).");
+  s.value_types.decision_kind.enum = [...new Set([...s.value_types.decision_kind.enum, "owner_choice"])];
+  record.parameters.question = { type: { ref: "question" }, required: false };
+  record.submission_criteria = [...record.submission_criteria.filter((c: Json) => c.code !== "question_not_decided"),
+    { code: "question_not_decided", message: "Name a question of this intent that is answered, or assumed and seen by him.",
+      none: [{ all: [{ present: "$question" }, { none: [{ all: [{ exists: "$question" }, { in: ["$question.state", ["answered", "assumed"]] }, { present: "$intent" }, { present: "$question.intent" },
+        { eq: ["$question.intent", "$intent"] }, { none: [{ all: [{ present: "$question.pressed" }, { eq: ["$question.pressed", "not_seen"] }] }] }] }] }] }] }];
+  record.rules[0].set.question = "$question";
+  s.link_types.decision_question = link("decision", "question", "question", "question_decisions");
+}
+
 /** The parts of the schema that are written here, whole; the digest covers each of them. */
 function owned(props: ReturnType<typeof properties>): string[] {
   return ["/object_types/question", "/value_types/question_state", "/value_types/question_item_kind", "/value_types/question_pressed", "/value_types/store_action",
     "/action_types/settle_question", "/action_types/settle_question_again", "/action_types/answer_question", "/action_types/withdraw_question",
     "/object_types/criterion/properties/questions", "/object_types/criterion/properties/use_action", "/action_types/add_criterion", "/action_types/add_criterion_questions",
-    `/functions/${UNFIT}`, "/link_types/question_again_of", "/link_types/question_adds", "/link_types/criterion_questions"];
+    `/functions/${UNFIT}`, "/link_types/question_again_of", "/link_types/question_adds", "/link_types/criterion_questions",
+    "/object_types/decision/properties/question", "/value_types/decision_kind", "/action_types/record_decision", "/link_types/decision_question"];
 }
 
 function schemaOf(source: Json, version: number, props: ReturnType<typeof properties>): Json {
@@ -130,7 +145,7 @@ function schemaOf(source: Json, version: number, props: ReturnType<typeof proper
   question.description = "One question owed an answer, to the user or to the design Lead, about an intent, a wave or a unit, open until answered or withdrawn; or one item of an interview round with what he saw, chose and wrote (ontology/contract/question.ts).";
   hand.state.description = "open, answered, withdrawn; of an item of a round also assumed (he left it alone: our default holds) and replaced (asked again: the later item holds); withdrawn also by words of his that make it pointless.";
   hand.asked_at.description = "When ask_question applied; of an item of a round when his first answer came, for the page was given no later.";
-  hand.answered_at.description = "When the question was answered or withdrawn. Not set for an item of a round: see said_at of answered_by_request.";
+  hand.answered_at.description = "When the question was answered or withdrawn; of an item of a round when the message came by which its state stands, also where that left it open.";
   question.properties = hand;
   for (const [name, p] of props)
     question.properties[name] = { type: p.type, required: name === "text", ...bounded(p.type, p.max), description: p.description, ...(p.restricted ? { restricted: true } : {}) };
@@ -184,6 +199,7 @@ function schemaOf(source: Json, version: number, props: ReturnType<typeof proper
   s.link_types.question_again_of = link("question", "again_of", "question", "question_asked_again");
   s.link_types.question_adds = link("question", "adds", "request", "request_added_by_questions", true);
   s.link_types.criterion_questions = link("criterion", "questions", "question", "question_criteria", true);
+  expectation(s);
   const all = Object.keys(s.functions).filter((name) => name !== UNFIT);
   for (const grant of s.grants) {
     if (grant.role === "lead") grant.actions = [...new Set([...grant.actions, "settle_question", "settle_question_again", "add_criterion_questions"])].sort();
@@ -220,8 +236,8 @@ const schema = schemaOf(source, version, props);
 const built = sections(last, version, FIELDS);
 const table = { about: "Written by ontology/contract/build.ts from ontology/contract/question.ts; change that file, never this one.",
   kinds: { questions: "question", proposals: "proposal", criteria: "criterion" },
-  fields: FIELDS.map(({ on, name, property, type, max, label, fill, need, example, restricted }) =>
-    ({ on, name, property, list: !!(type as Json)?.array, max, label, fill, need, example, restricted: property && type !== undefined ? restricted === true : undefined })) };
+  fields: FIELDS.map(({ on, name, property, type, max, label, fill, need, option, none, leans, example, restricted }) =>
+    ({ on, name, property, list: !!(type as Json)?.array, max, label, fill, need, option, none, leans, example, restricted: property && type !== undefined ? restricted === true : undefined })) };
 const files: Record<string, string> = {
   [SCHEMA]: JSON.stringify(schema, null, 1) + "\n",
   [TABLE]: JSON.stringify(table, null, 1) + "\n",

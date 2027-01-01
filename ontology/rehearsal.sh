@@ -398,9 +398,9 @@ lead_refused("settle_question", "i-left", dict(settled, question=item("a"), stat
 lead_refused("answer_question", "i-pane", {"question": q_full, "answer": "Another.", "by": yes_word}, "item_of_a_round")
 lead_refused("withdraw_question", "i-withdraw", {"question": q_full, "reason": "Nobody asks.", "session": "s-1"}, "user_question_cannot_be_withdrawn")
 lead_refused("settle_question", "i-other-text", dict(settled, text="Another item?", question=q_full, state="open"), "another_question")
-lead_refused("settle_question", "i-typed-silent", dict(pressed, question=item("a"), pressed="typed", reading="He means one."), "typed_without_his_words")
-lead_refused("settle_question", "i-typed-unread", dict(pressed, question=item("a"), pressed="typed", reason="One."), "typed_without_his_words")
-apply("settle_question", "i-typed", dict(pressed, question=item("typed"), pressed="typed", reason="One.", reading="He means one."))
+lead_refused("settle_question", "i-typed-unread", dict(pressed, question=item("a"), pressed="typed", reason="One."), "typed_without_a_reading")
+apply("settle_question", "i-typed", dict(pressed, question=item("typed"), pressed="typed", reading="He means one."))
+assert fields(item("typed"))["answered_at"] == fields(yes_word)["said_at"]
 apply("settle_question", "i-unseen-kept", dict(settled, question=item("unseen"), state="assumed", pressed="not_seen", choice=["one"]))
 apply("settle_question", "i-dropped", dict(settled, question=item("dropped"), state="withdrawn", pressed="no", reason="No such thing.", reading="It is pointless."))
 assert "rehearsal-v42-r1-dropped" not in [r["question"] for r in fn("sql_open_questions", {"to": "user"}, None)]
@@ -416,6 +416,12 @@ left = dict(settled, state="assumed", pressed="no", choice=["two"], round=2, aga
 lead_refused("settle_question_again", "i-over", dict(left, question=item("over")), "his_decision_stands")
 apply("settle_question", "i-beside", dict(left, question=item("over")))
 assert (fields(item("typed"))["state"], fields(item("over"))["again_of"]) == ("answered", item("typed"))
+# What is expected of an answer: a decision that names it.
+of_answer = {"kind": "owner_choice", "intent": intent_w, "statement": "His choice.", "reason": "He gave none.", "basis": "The question.", "session": "s-1", "expected": "3 of 5.", "due_at": utc(NOW + 100)}
+for name, unfit in (("open", q_full), ("unseen", item("unseen")), ("dropped", item("dropped")), ("absent", item("nobody")), ("elsewhere", q_user)):
+    lead_refused("record_decision", "i-expect-" + name, dict(of_answer, decision=oid("decision", "i-expect"), question=unfit), "question_not_decided")
+apply("record_decision", "i-expect", dict(of_answer, decision=oid("decision", "i-expect"), question=item("typed")))
+assert fields(oid("decision", "i-expect"))["question"] == item("typed")
 lead_refused("settle_question", "i-closed", dict(pressed, question=item("old")), "question_closed")
 assert [g.get("role") for g in schema["grants"] for a in g["actions"] if a.startswith("settle_question")] == ["lead", "lead"]
 of_item = {"intent": intent_w, "statement": "It is so.", "check": "Look.", "use_action": "work:set_hold"}

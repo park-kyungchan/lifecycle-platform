@@ -15,11 +15,11 @@ Each rule is one behaviour. The words of the skill are in `content/skills/interv
   `interview page` refuses the same; `interview read` asks only for the form of the items, so that older rounds stay readable.
 - R6: What the store could not hold is refused before he sees it: `interview check` names each field that is longer than its bound (`too_long`), and measures the rows as `interview settle` writes them, where several fields share one property.
 - R7: Every field with a label reaches the page through `Interview.parts(id)`, in the order of the definition, and `Interview.missing()` names each item that the page does not draw.
-  Of a question that he answers before he sees the default, the recommendation and its reason are left out until he has chosen an option; who answers it in his own words is not shown them.
+  Of a question that he answers before he sees the default, the recommendation and what we say for and against it are left out until he has chosen an option; who answers it in his own words is not shown them.
 - R8: An answer belongs to one wording. The page drops an answer that the browser kept for another wording of the item, and `interview read` and `interview settle` refuse a copied text whose digest is not that of the round file (`answer_to_another_wording`).
 - R9: The press is kept apart from the default.
   The copied text says for each item that he wrote beside without pressing that it was not pressed; the stored `pressed` is `yes`, `no`, `not_seen` (R29), `typed` where he pressed nothing and a reader took the answer from his words, or `not_known` where an older page printed the default as his tick.
-  The store refuses `typed` without his words, and as an answer without their reading (`typed_without_his_words`).
+  The store refuses an answer that is `typed` and does not say how his words were read (`typed_without_a_reading`).
 - R10: A copied text that was cut, that belongs to another round, or that names among its answers an item the round does not have is refused, and nothing of it is taken.
 - R11: No word of his is lost.
   A line behind the answers that is none of ours goes to his words on the whole round; one that only the script of the page he answered writes is no word of his and is named instead.
@@ -34,7 +34,7 @@ Each rule is one behaviour. The words of the skill are in `content/skills/interv
   `open`: he left open what he had to answer first, or tick and words differ.
   `withdrawn`: his words made it pointless (R30).
 - R14: Words are read by somebody, never guessed at.
-  `interview settle` refuses the whole round, and writes nothing, while an item with words or a free answer, or his words on the whole, has no reading: one of `same: <how>`, `own: <how>` (R35), `differs: <how>` and `drops: <how>`, and `adds: <request key>` beside it or alone.
+  `interview settle` refuses the whole round, and writes nothing, while an item with words or a free answer, or his words on the whole, has no reading: one of `same: <how>`, `own: <how>` (R35), `picks: <what>` (R32), `differs: <how>` and `drops: <how>`, and `adds: <request key>` beside it or alone.
   It prints each one that is missing with his words beside it.
 - R15: An order in a note has a request of its own. The reading `adds` names requests that are in the store and are not the one of the copied text itself; the item keeps them in `adds`.
 - R16: Settling again writes only what differs.
@@ -54,10 +54,11 @@ Each rule is one behaviour. The words of the skill are in `content/skills/interv
   It says which ones he left alone.
   A text from a page that did not keep the press makes none.
 - R23: `interview criterion` draws a criterion from one or more other decided questions of an intent, once for the same words; a question that is open, or that he never had on his screen, is refused.
-- R24: `interview thread` prints what became of an answer and stores nothing: the question, its state, the choice, his words and how they were read, each criterion that rests on it with its check, its state, the evidence and the time of the check, or that no criterion rests on it, and for the act named as its use how often, first and last it was applied since the criterion was added, read from the log of that store.
+- R24: `interview thread` prints what became of an answer and stores nothing: the question, its state, the choice, his words and how they were read, when he answered, or that he gave no reason, what is expected of it, until when, and what came, or that nothing is expected, each criterion that rests on it with its check, its state, the evidence and the time of the check, or that no criterion rests on it, and for the act named as its use how often, first and last it was applied since the criterion was added, read from the log of that store.
   Which change served the criterion is not recorded, and the output says so.
 - R25: The store holds the same rules against every caller.
   `settle_question` and `settle_question_again` belong to the role `lead` and refuse an item that is not settled by a current request of the user with verified words, one that is decided although `differs` is filled, one that is `answered` without his press or his words, one that is `withdrawn` without his words and their reading, one that was asked outside a round, and one that is replaced.
+  `answered_at` of an item is `said_at` of the request by which its state stands, never the time of writing; an open item has it too, because the engine clears no value.
   `answer_question` refuses an item of a round (`item_of_a_round`), and `withdraw_question` refuses every question to the user.
 - R26: `interview page` puts the questions at the one marker of a design, where no text of a question can end the script element; without a design it prints the plain page, and refuses a question whose answer that page has no control for (`design_needed`).
 - R27: What he types is settled like what he pastes.
@@ -73,6 +74,7 @@ Each rule is one behaviour. The words of the skill are in `content/skills/interv
   `interview criterion <question>... --add-to <criterion>` adds more to an existing one and changes nothing else of it.
   The store refuses a list that leaves out one it holds, or adds one that is open, that he never saw, or that belongs to another intent (`question_not_decided`).
 - R32: How his words were understood is kept beside them in one sentence (`reading`), with who read and who confirmed it (`read_by`); a reading without a reader is refused (`reader_missing`).
+  `reason` holds words of his alone. A typed word that only chooses ("a", "as recommended") is read as `picks: <what it points to, by its name>`: the choice is kept and `reason` stays empty; beside a tick that reading is refused, for there his note would be lost.
 - R33: What we recommended is kept in `default_answer` in the form of `answer`, for every kind of item, so that where he departs from us is one comparison of two properties.
 - R34: One number, one round. `interview settle` refuses a round when items with another wording stand under its number in the intent, and writes nothing (`round_of_another_wording`); the same wording is the same round, wherever its file lies and whatever changed in the fields of the round itself.
   The store refuses another text for an item that stands (`another_question`).
@@ -82,10 +84,19 @@ Each rule is one behaviour. The words of the skill are in `content/skills/interv
 - R36: What an old round file does not say is given beside it, for the file cannot change without losing its page: `--beside` names for an item who was asked and which earlier item it asked again.
   Several people on a page that does not say who answered stand in one row.
   Said once, it stays; what the round file says itself cannot be said otherwise (`beside_known`).
+- R37: A question says who proposes, the way until now and what speaks against the recommendation, and all three are shown to him and kept in `seen`.
+  `interview check` and `interview page` write who proposes into each item that does not say it, from the record of the session that asks: its last model and its id; a key of `people` names a person instead. Said once, it stays.
+  `interview check` refuses a round without a session's record (`proposer_unknown`), a question that names neither an option as today's way nor `none` (`now_missing`, `now_malformed`), and one that says nothing against its recommendation (`against_missing`). Rounds from before stay readable.
+- R38: What is expected of an answer is made from its parts.
+  `interview expect <question>` keeps a `decision` that names the question, with `expected` and `due_at` made from what is counted, its value until now, the first and the last day, the least number of cases, and which result would show it right;
+  a missing part, an end before the start and a least number below 1 are refused.
+  An item that is open, that he never saw, or that is our default beside a decision of his is refused, by the store too but for the last (`question_not_decided`).
+  No word of the round is copied into it, because the texts of a decision are not restricted.
+  `interview settle` ends by naming the answers of the round of which nothing is expected yet.
 
 ## Interface
 
-`content/skills/interview/scripts/interview` with the verbs `form`, `check`, `page`, `read`, `settle`, `criterion` and `thread`; its first lines give the arguments.
+`content/skills/interview/scripts/interview` with the verbs `form`, `check`, `page`, `read`, `settle`, `criterion`, `expect` and `thread`; its first lines give the arguments.
 A refusal prints lines `<code>@<place>: <detail>` on standard error and exits 1.
 
 ## Not included

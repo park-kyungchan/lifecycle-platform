@@ -26,7 +26,7 @@ details { margin: 1rem 0; } summary { cursor: pointer; font-weight: 600; } detai
 .item.his { border-color: var(--his); box-shadow: inset .25rem 0 0 var(--his); }
 .item h3 { font-size: 1.125rem; line-height: 1.45; margin: 0 0 .5rem; }
 .number { color: var(--soft); font-weight: 400; font-size: var(--small); margin-right: .375rem; }
-dl { margin: 0 0 .75rem; display: grid; grid-template-columns: 7rem 1fr; gap: .25rem .75rem; align-items: baseline; } dt { color: var(--soft); font-size: var(--small); } dd { margin: 0; }
+dl { margin: 0 0 .75rem; display: grid; grid-template-columns: 9rem 1fr; gap: .25rem .75rem; align-items: baseline; } dt { color: var(--soft); font-size: var(--small); } dd { margin: 0; }
 @media (max-width: 32rem) { dl { display: block; } dt { margin-top: .5rem; } }
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; } legend { padding: 0; font-weight: 600; font-size: var(--small); margin-bottom: .375rem; }
 .choice { display: flex; gap: .625rem; align-items: flex-start; padding: .625rem .75rem; margin: 0 0 .375rem; border: 1px solid var(--line); border-radius: var(--round); cursor: pointer; }
@@ -35,6 +35,7 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; } legend { padding: 0
 .choice span { flex: 1; } .choice small { display: block; color: var(--soft); font-size: var(--small); }
 .choice.own { border-style: dashed; margin-top: .625rem; } .item.own label.words { background: var(--his-bg); border: 1px solid var(--his); border-radius: var(--round); padding: .625rem .75rem .75rem; }
 .tag { flex: none; font-style: normal; font-size: var(--small); color: var(--ours); background: var(--ours-bg); border-radius: 1rem; padding: 0 .625rem; }
+.tag.now { color: var(--soft); background: none; border: 1px solid var(--line); }
 .state { font-size: var(--small); margin: .5rem 0 0; display: flex; flex-wrap: wrap; gap: .25rem .75rem; align-items: center; color: var(--soft); }
 .his .state b { color: var(--his); } .must { color: var(--must); font-weight: 600; }
 label.words { display: block; margin-top: .75rem; font-size: var(--small); font-weight: 600; }
@@ -87,13 +88,13 @@ button.main { background: var(--ink); color: var(--paper); }
         const now = Interview.pressed(id) ? list(Interview.get(id)) : [];
         Interview.set(id, input.checked ? [...now, i] : now.filter(n => n !== i));
       };
-      const tag = el('em', { className: 'tag' }, '추천');
+      const tag = el('em', { className: 'tag' }, '추천'), before = (recommended.now || []).includes(i) ? el('em', { className: 'tag now' }, '지금까지') : null;
       redraw.push(() => {
         const now = Interview.get(id);
         input.checked = Interview.pressed(id) && (many ? list(now).includes(i) : now === value);
         tag.hidden = now === null && !!recommended.first || !recommended.is(i);
       });
-      box.append(el('label', { className: 'choice' }, input, el('span', {}, text, follows[i] ? el('small', {}, follows[i]) : null), tag));
+      box.append(el('label', { className: 'choice' }, input, el('span', {}, text, follows[i] ? el('small', {}, follows[i]) : null), before, tag));
     });
     return box;
   }
@@ -123,7 +124,7 @@ button.main { background: var(--ink); color: var(--paper); }
     if (kind === 'proposals') return choices(item.id, ['넣기', '빼기'], { values: [true, false], is: i => i === 0 }, false, '넣을까요?');
     if (kind === 'criteria') return choices(item.id, ['맞음', '이상함'], { values: [false, true], is: i => i === 0 }, false, '이 기준이 맞나요?');
     if (!item.options) return free(item.id, item.default);
-    return choices(item.id, item.options, { is: i => list(item.default).includes(i), first: item.first }, item.many, undefined, list(item.shows));
+    return choices(item.id, item.options, { is: i => list(item.default).includes(i), first: item.first, now: item.now === 'none' ? [] : list(item.now) }, item.many, undefined, list(item.shows));
   }
 
   function words(id, label) {
@@ -134,6 +135,11 @@ button.main { background: var(--ink); color: var(--paper); }
     });
     return el('label', { className: 'words' }, name, box);
   }
+
+  // Who proposes stands once at the top, and beside an item only where it is somebody else; today's way is marked on its option.
+  const everybody = [...(round.questions || []), ...(round.proposals || []), ...(round.criteria || [])].map(item => item.by).filter(Boolean);
+  const proposer = everybody.length ? everybody.reduce((a, b, i, all) => all.filter(x => x === b).length > all.filter(x => x === a).length ? b : a) : null;
+  const drawn = (item, part) => part.name === 'by' ? part.value === proposer : !!item.options && (['options', 'shows', 'default'].includes(part.name) || part.name === 'now' && part.value !== 'none');
 
   function card(kind, item) {
     const id = item.id, parts = el('dl'), state = el('span'), his = words(id, '덧붙일 말 (없으면 비워 두세요)'), picks = control(kind, item), back = el('button', { type: 'button', className: 'back', onclick: () => Interview.set(id, null) }, '고른 것 지우기');
@@ -148,7 +154,7 @@ button.main { background: var(--ink); color: var(--paper); }
       box.hidden = !Interview.asks(id);
       box.classList.toggle('his', pressed || !!note);
       box.classList.toggle('own', own);
-      parts.replaceChildren(...Interview.parts(id).filter(p => !(item.options && ['options', 'shows', 'default'].includes(p.name))).flatMap(p => [el('dt', {}, p.label), el('dd', {}, p.text)]));
+      parts.replaceChildren(...Interview.parts(id).filter(p => !drawn(item, p)).flatMap(p => [el('dt', {}, p.label), el('dd', {}, p.text)]));
       const none = pressed && Array.isArray(Interview.get(id)) && !Interview.get(id).length;
       state.replaceChildren(own ? note ? el('b', {}, '✔ 적어 주신 말이 답입니다.') : el('span', { className: 'must' }, '위 칸에 답을 적어 주세요. 비워 두시면 답하지 않으신 것으로 남습니다.') : pressed ? el('b', {}, none ? '✔ 아무것도 고르지 않은 것으로 답하셨습니다. 추천대로 하시려면 ‘고른 것 지우기’를 눌러 주세요.' : '✔ 직접 고르셨습니다.') : open ? el('span', { className: 'must' }, '꼭 답해 주세요. 답하시면 저희 추천을 보여 드립니다.')
         : note ? '고르지는 않으셨습니다. ' + (offers ? '이 말이 답이라면 ‘제 말로 답하겠습니다’를 눌러 주세요. 그대로 두시면, 추천과 다를 때 다시 여쭙니다.' : '적어 주신 말이 추천과 다르면 추천대로 하지 않고 다시 여쭙겠습니다.') : '그대로 두면 추천대로 합니다.');
@@ -171,6 +177,7 @@ button.main { background: var(--ink); color: var(--paper); }
   page.append(el('h1', {}, round.title), el('p', {}, round.whole),
     el('p', { className: 'soft' }, ((round.questions || []).some(q => q.first) ? '‘꼭 답해 주세요’라고 적힌 질문에는 꼭 답해 주세요. 나머지는 생각이 다른 곳만' : '생각이 다른 곳만')
       + ' 고르시면 되고, 손대지 않은 것은 추천대로 합니다. 다 보신 뒤 아래 단추로 복사해서 대화창에 붙여 넣어 주세요.'));
+  if (proposer) page.append(el('p', { className: 'soft' }, '제안한 이: ' + proposer + (everybody.some(by => by !== proposer) ? ' (다른 이가 제안한 것은 그 자리에 적었습니다)' : '')));
   for (const [title, lines] of [['이미 정한 것', round.settled], ['이 질문들의 근거', round.basis], ['다른 의견을 듣고 바꾼 것', round.changed]])
     if (list(lines).length) page.append(el('details', { open: title === '이미 정한 것' }, el('summary', {}, title), el('ul', {}, ...list(lines).map(line => el('li', {}, line)))));
   const who = people();

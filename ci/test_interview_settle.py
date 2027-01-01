@@ -25,7 +25,7 @@ ONT = os.environ.get("ONT_BIN") or shutil.which("ont") or ""
 LOADER = importlib.machinery.SourceFileLoader("interview_script", str(SCRIPT))
 MODULE = importlib.util.module_from_spec(importlib.util.spec_from_loader("interview_script", LOADER))
 LOADER.exec_module(MODULE)
-ENV = {k: v for k, v in os.environ.items() if k not in ("ONT_AGENT", "ONT_ROLE", "ONT_BIN")}
+ENV = {**{k: v for k, v in os.environ.items() if k not in ("ONT_AGENT", "ONT_ROLE", "ONT_BIN")}, "CLAUDE_CODE_SESSION_ID": "0a1b2c3d-invented"}
 INTENT = "tea-room"
 SCRATCH = None
 WHOLE = {"id": INTENT, "title": "The tea room"}
@@ -150,7 +150,7 @@ class Settle(unittest.TestCase):
         self.assertEqual((q3.get("choice"), q3["seen"][-1], q3["default_answer"]), (None, "추천: 답한 뒤에 보임", "the guest"))
         self.assertEqual((whole["item_kind"], whole["reason"], whole["answer"]), ("whole", "I like it", "I like it"))
         self.assertEqual(self.open(), {"r1-Q3"})
-        self.assertNotIn("answered_at", q1)
+        self.assertEqual({row["answered_at"] for row in self.rows().values()}, {self.store.one("request", q1["answered_by_request"])["fields"]["said_at"]})
 
     # spec: specs/ap/interview.md#R9
     # spec: specs/ap/interview.md#R13
@@ -614,6 +614,67 @@ class Settle(unittest.TestCase):
         self.settle(tea_round(), pasted(tea_round(), ("Q1", NONE), ("Q2", "() 없음")))
         self.assertEqual([(row["state"], row.get("answer"), row["pressed"]) for row in self.rows("r1-Q1", "r1-Q2")], [("open", None, "yes"), ("answered", None, "yes")])
 
+    # spec: specs/ap/interview.md#R32
+    def test_a_short_word_gives_the_choice_and_no_reason(self):
+        word = self.request("a. 2 as recommended. 4 The Kettle, because it sings")
+        named = {"Q1": {"choice": "(1)", "words": "a.", "reading": "picks: our option a, one line"}, "Q2": {"choice": "추천", "words": "2 as recommended.", "reading": "picks: green and barley"},
+                 "Q4": {"choice": '= "The Kettle"', "words": "4 The Kettle, because it sings", "reading": "same: the name"}}
+        self.settle(tea_round(), "typed", named, word, page=False)
+        self.assertEqual([(row["state"], row["choice"], row.get("reason"), row["reading"]) for row in self.rows("r1-Q1", "r1-Q2", "r1-Q4")],
+                         [("answered", ["yes, one line"], None, "our option a, one line"), ("answered", ["green", "barley"], None, "green and barley"), ("answered", ["The Kettle"], "4 The Kettle, because it sings", "the name")])
+        self.assertIn("he gave no reason", self.command("thread", f"{INTENT}-r1-Q1"))
+        self.assertIn("words_not_his@Q1", self.settle(tea_round(), "typed", {"Q1": {**named["Q1"], "words": "b."}}, word, page=False, fails=True))
+        self.assertIn("reading_impossible@Q1", self.settle(tea_round(), "typed", {"Q1": {"words": "a.", "reading": "picks: a"}}, word, page=False, fails=True))
+        self.assertIn("reading_impossible@Q1", self.settle(tea_round(), pasted(tea_round(), ("Q1", "(1) yes, one line", "small")), {"Q1": "picks: a"}, fails=True))  # a note beside a tick is never dropped
+
+    # spec: specs/ap/interview.md#R25
+    def test_the_time_of_an_answer_is_that_of_his_message(self):
+        self.settle(tea_round(), pasted(tea_round(), ("Q1", "(2) no")))
+        first = self.rows("r1-Q1")[0]["answered_at"]
+        later = self.request("another answer")
+        self.settle(tea_round(), pasted(tea_round(), ("Q1", "(1) yes, one line")), None, later)
+        q1, q2 = self.rows("r1-Q1", "r1-Q2")
+        self.assertEqual((q1["answered_at"], q2["answered_at"]), (self.store.one("request", later)["fields"]["said_at"], first))
+        self.assertLess(first, q1["answered_at"])
+
+    EXPECT = ("--counted", "guests who ask for the hours", "--until-now", "9 of 20 guests", "--from", "2026-06-02", "--until", "2026-06-30", "--least", "15", "--right-if", "fewer than 3 of 20 ask")
+
+    # spec: specs/ap/interview.md#R38
+    def test_what_is_expected_of_an_answer_is_made_from_its_parts_and_stands_beside_it(self):
+        out = self.settle(tea_round(), pasted(tea_round(), ("Q1", "(2) no", "a secret of mine"), ("C2", "맞음"), tail=["[꼭 답할 것 중 남음] Q3", "[화면에서 보지 않음] Q4"]), {"Q1": "same: bare"})
+        self.assertIn("Nothing is expected yet of (interview expect):\n- r1-Q1", out)
+        q1 = f"{INTENT}-r1-Q1"
+        self.assertIn("nothing is expected of this answer", self.command("thread", q1))
+        for at in range(0, len(self.EXPECT), 2):
+            self.assertIn(f"part_missing@{self.EXPECT[at]}", self.command("expect", q1, *self.EXPECT[:at], *self.EXPECT[at + 2:], fails=True))
+        for option, value, code in (("--until", "2026-06-01", "end_before_start"), ("--least", "0", "least_below_one"), ("--least", "some", "least_below_one"), ("--from", "soon", "day_malformed"), ("--counted", "가" * 300, "too_long")):
+            words = list(self.EXPECT)
+            words[words.index(option) + 1] = value
+            self.assertIn(code, self.command("expect", q1, *words, fails=True))
+        for item in ("Q3", "Q4"):
+            self.assertIn("question_not_decided", self.command("expect", f"{INTENT}-r1-{item}", *self.EXPECT, fails=True))
+        before = self.changes()
+        self.command("expect", q1, *self.EXPECT)
+        self.command("expect", q1, *self.EXPECT)
+        self.assertEqual(self.changes(), before + 1)
+        (key, row), = self.store.search("decision", {"eq": ["kind", "owner_choice"]}).items()
+        fields = {name: MODULE.plain(value) for name, value in row["fields"].items()}
+        self.assertEqual((fields["question"], fields["due_at"], fields["intent"]), (q1, "2026-06-30T23:59:59Z", INTENT))
+        self.assertEqual(fields["expected"], "Counted: guests who ask for the hours. Until now: 9 of 20 guests. From 2026-06-02 until 2026-06-30. Right if: fewer than 3 of 20 ask. Fewer than 15 cases: not known.")
+        self.assertFalse([name for name in fields if "secret" in str(fields[name]) or "opening hours" in str(fields[name])])  # these properties are not restricted
+        self.assertNotIn("r1-Q1", self.settle(tea_round(), pasted(tea_round(), ("Q1", "(2) no", "a secret of mine")), {"Q1": "same: bare"}).partition("Nothing is expected")[2])
+        self.assertIn(key, [r["subject"] for r in json.loads(subprocess.run([ONT, "--sql-store", str(self.place), "fn", "sql_decisions_due"], capture_output=True, text=True, env={**ENV, "ONT_ROLE": "lead"}, timeout=60).stdout)["answer"]])
+        self.assertIn("  outcome: not judged yet", self.command("thread", q1))
+        self.apply("judge_decision", decision=row["id"], outcome="failed", note="7 of 20 asked")
+        thread = self.command("thread", q1)
+        for line in ("seen: 왜 묻나: why Q1", "options: yes, one line / no", "choice: no", "reason: a secret of mine", "answered at 2026-06-01T10:", f"expected, {key}:", "  Counted: guests who ask", "no criterion rests on this answer"):
+            self.assertIn(line, thread)
+        self.assertRegex(thread, r"  outcome: failed, 20\S+Z: 7 of 20 asked")
+        for question_, code in ((f"{INTENT}-r1-Q3", "question_not_decided"), (f"{INTENT}-r9-Q9", "question_not_decided")):
+            with self.assertRaises(MODULE.Refused) as refused:
+                self.apply("record_decision", decision=self.ref("decision", "by-hand"), question=self.ref("question", question_), intent=self.ref("intent", INTENT), kind="owner_choice", statement="s", reason="r", basis="b", session="t")
+            self.assertIn(code, str(refused.exception))
+
     # What is expected of an answer and what came of it stand on the criterion that rests on it (DESIGN-B-5).
     # spec: specs/ap/interview.md#R24
     def test_the_thread_says_what_came_of_an_answer_or_that_nothing_rests_on_it(self):
@@ -653,10 +714,9 @@ class Settle(unittest.TestCase):
         self.settle(tea_round(), pasted(tea_round(), ("Q1", "(2) no")))
         self.assertEqual(self.rows("r1-Q1")[0]["pressed"], "yes")
         item = {"intent": self.ref("intent", INTENT), "from": "interview", "text": "Who pours?", "round": 1, "item_kind": "question", "asked_at": "2026-06-01T10:00:00Z", "answered_by_request": self.ref("request", word)}
-        for more in ({"state": "assumed"}, {"state": "answered", "reason": "we do"}):
-            with self.assertRaises(MODULE.Refused) as refused:
-                self.apply("settle_question", question=self.ref("question", f"{INTENT}-r1-Q9"), pressed="typed", choice=["we"], **item, **more)
-            self.assertIn("typed_without_his_words", str(refused.exception))
+        with self.assertRaises(MODULE.Refused) as refused:
+            self.apply("settle_question", question=self.ref("question", f"{INTENT}-r1-Q9"), pressed="typed", choice=["we"], **item, state="answered", reason="we do")
+        self.assertIn("typed_without_a_reading", str(refused.exception))
 
     # spec: specs/ap/interview.md#R36
     def test_an_old_round_is_told_beside_its_file_who_was_asked_and_what_it_asked_again(self):

@@ -416,7 +416,8 @@
     "finding_triage",
     "scope_split",
     "escalation",
-    "depth"
+    "depth",
+    "owner_choice"
    ]
   },
   "decision_outcome": {
@@ -3548,7 +3549,7 @@
       "value_type": "utc_time"
      },
      "required": false,
-     "description": "When the question was answered or withdrawn. Not set for an item of a round: see said_at of answered_by_request."
+     "description": "When the question was answered or withdrawn; of an item of a round when the message came by which its state stands, also where that left it open."
     },
     "text": {
      "type": {
@@ -3850,6 +3851,13 @@
      },
      "required": false,
      "description": "When judge_decision last applied."
+    },
+    "question": {
+     "type": {
+      "ref": "question"
+     },
+     "required": false,
+     "description": "The question whose answer this expectation is about; interview expect writes it (version 66)."
     }
    }
   },
@@ -5190,6 +5198,16 @@
    "names": {
     "forward": "criterion_questions",
     "reverse": "question_criteria"
+   }
+  },
+  "decision_question": {
+   "from": "decision",
+   "via": "question",
+   "to": "question",
+   "cardinality": "many_to_one",
+   "names": {
+    "forward": "decision_question",
+    "reverse": "question_decisions"
    }
   }
  },
@@ -13519,6 +13537,12 @@
       "value_type": "utc_time"
      },
      "required": false
+    },
+    "question": {
+     "type": {
+      "ref": "question"
+     },
+     "required": false
     }
    },
    "submission_criteria": [
@@ -13684,6 +13708,68 @@
        ]
       }
      ]
+    },
+    {
+     "code": "question_not_decided",
+     "message": "Name a question of this intent that is answered, or assumed and seen by him.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$question"
+        },
+        {
+         "none": [
+          {
+           "all": [
+            {
+             "exists": "$question"
+            },
+            {
+             "in": [
+              "$question.state",
+              [
+               "answered",
+               "assumed"
+              ]
+             ]
+            },
+            {
+             "present": "$intent"
+            },
+            {
+             "present": "$question.intent"
+            },
+            {
+             "eq": [
+              "$question.intent",
+              "$intent"
+             ]
+            },
+            {
+             "none": [
+              {
+               "all": [
+                {
+                 "present": "$question.pressed"
+                },
+                {
+                 "eq": [
+                  "$question.pressed",
+                  "not_seen"
+                 ]
+                }
+               ]
+              }
+             ]
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     ]
     }
    ],
    "rules": [
@@ -13702,7 +13788,8 @@
       "request": "$request",
       "expected": "$expected",
       "undo": "$undo",
-      "due_at": "$due_at"
+      "due_at": "$due_at",
+      "question": "$question"
      }
     }
    ]
@@ -16062,9 +16149,12 @@
              "present": "$pressed"
             },
             {
-             "eq": [
+             "in": [
               "$pressed",
-              "yes"
+              [
+               "yes",
+               "typed"
+              ]
              ]
             }
            ]
@@ -16089,39 +16179,9 @@
      ]
     },
     {
-     "code": "typed_without_his_words",
-     "message": "A choice that a reader took from his words needs the words, and as an answer how they were read.",
+     "code": "typed_without_a_reading",
+     "message": "A choice that a reader took from his words says how they were read.",
      "none": [
-      {
-       "all": [
-        {
-         "present": "$pressed"
-        },
-        {
-         "eq": [
-          "$pressed",
-          "typed"
-         ]
-        },
-        {
-         "none": [
-          {
-           "all": [
-            {
-             "present": "$reason"
-            },
-            {
-             "ne": [
-              "$reason",
-              ""
-             ]
-            }
-           ]
-          }
-         ]
-        }
-       ]
-      },
       {
        "all": [
         {
@@ -16240,6 +16300,7 @@
       "class": "decision",
       "state": "$state",
       "asked_at": "$asked_at",
+      "answered_at": "$answered_by_request.said_at",
       "text": "$text",
       "options": "$options",
       "default_answer": "$default_answer",
@@ -16622,9 +16683,12 @@
              "present": "$pressed"
             },
             {
-             "eq": [
+             "in": [
               "$pressed",
-              "yes"
+              [
+               "yes",
+               "typed"
+              ]
              ]
             }
            ]
@@ -16649,39 +16713,9 @@
      ]
     },
     {
-     "code": "typed_without_his_words",
-     "message": "A choice that a reader took from his words needs the words, and as an answer how they were read.",
+     "code": "typed_without_a_reading",
+     "message": "A choice that a reader took from his words says how they were read.",
      "none": [
-      {
-       "all": [
-        {
-         "present": "$pressed"
-        },
-        {
-         "eq": [
-          "$pressed",
-          "typed"
-         ]
-        },
-        {
-         "none": [
-          {
-           "all": [
-            {
-             "present": "$reason"
-            },
-            {
-             "ne": [
-              "$reason",
-              ""
-             ]
-            }
-           ]
-          }
-         ]
-        }
-       ]
-      },
       {
        "all": [
         {
@@ -16819,6 +16853,7 @@
       "class": "decision",
       "state": "$state",
       "asked_at": "$asked_at",
+      "answered_at": "$answered_by_request.said_at",
       "text": "$text",
       "options": "$options",
       "default_answer": "$default_answer",

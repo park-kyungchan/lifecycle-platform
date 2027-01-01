@@ -160,6 +160,8 @@
    "max": 1200,
    "label": "추천",
    "fill": "round",
+   "option": true,
+   "leans": true,
    "example": 0,
    "restricted": true
   },
@@ -172,7 +174,47 @@
    "list": false,
    "label": "추천하는 까닭",
    "fill": "round",
+   "leans": true,
    "example": "why we recommend it"
+  },
+  {
+   "on": [
+    "question"
+   ],
+   "name": "against",
+   "property": "seen",
+   "list": false,
+   "label": "추천에 반대되는 점",
+   "fill": "round",
+   "need": "check",
+   "leans": true,
+   "example": "what speaks against it"
+  },
+  {
+   "on": [
+    "question"
+   ],
+   "name": "now",
+   "property": "seen",
+   "list": false,
+   "label": "지금까지는",
+   "fill": "round",
+   "need": "check",
+   "option": true,
+   "none": "따로 정해 둔 것이 없었습니다",
+   "example": 1
+  },
+  {
+   "on": [
+    "question",
+    "proposal",
+    "criterion"
+   ],
+   "name": "by",
+   "property": "seen",
+   "list": false,
+   "label": "제안한 이",
+   "fill": "round"
   },
   {
    "on": [

@@ -27,11 +27,13 @@
  *   label       the Korean words above it on the page, or null: then the page does not show it. A label is read by him: plain
  *               words, as the skill report says. A labelled field is part of the wording an old answer is held against.
  *   fill        who fills it: round (the round file), answer (the copied text), reading (the readings file), program.
- *   need        true: `interview check` refuses a round without it. "design": only in a round of the stage design or plan.
+ *   need        true: every round has it. "check": `interview check` alone asks for it. "design": the same, for design and plan.
+ *   option      true: its value is the index of an option, or a list of them; `none` says the words for the value "none".
+ *   leans       true: it leans him, so a question to answer first hides it until he has answered.
  *   example     what `interview form` prints for it.
  *
  * WHAT A FIELD CANNOT DO HERE
- *   What is expected of an answer and what came of it have no row: they stand on the criterion that rests on it (criterion.questions).
+ *   What is expected of an answer, until when, and what came of it have no row: decision.question and criterion.questions hold them.
  *   A field with fill "round" needs no other line. One with another fill also needs its line in `rows_of` of
  *   content/skills/interview/scripts/interview, which is where the answer is read; build.ts cannot invent that.
  *   A state, a criterion of an action or a new action is a change of build.ts itself, and needs a reviewed design.
@@ -39,7 +41,7 @@
 export type Kind = "question" | "proposal" | "criterion" | "whole";
 export type Row = {
   on: Kind[]; name: string | null; property: string | null; type?: unknown; max?: number; restricted?: true | string;
-  label: string | null; fill: "round" | "answer" | "reading" | "program"; need?: true | "design"; example?: unknown;
+  label: string | null; fill: "round" | "answer" | "reading" | "program"; need?: true | "check" | "design"; option?: true; none?: string; leans?: true; example?: unknown;
   description: string; since: number;
 };
 
@@ -73,10 +75,16 @@ export const FIELDS: Row[] = [
     example: ["one", "other"], description: "The options as he saw them, in their order.", since: 66 },
   { on: ["question"], name: "shows", property: "seen", label: "고르면", fill: "round", example: ["what follows from one", "what follows from other"],
     description: "What follows from each option, in the order of the options.", since: 66 },
-  { on: ["question"], name: "default", property: "default_answer", type: "string", max: 1200, restricted: true, label: "추천", fill: "round", example: 0,
+  { on: ["question"], name: "default", property: "default_answer", type: "string", max: 1200, restricted: true, label: "추천", fill: "round", option: true, leans: true, example: 0,
     description: DEFAULT, since: 42 },
-  { on: ["question"], name: "because", property: "seen", label: "추천하는 까닭", fill: "round", example: "why we recommend it",
+  { on: ["question"], name: "because", property: "seen", label: "추천하는 까닭", fill: "round", leans: true, example: "why we recommend it",
     description: "Our reason for the recommendation.", since: 66 },
+  { on: ["question"], name: "against", property: "seen", label: "추천에 반대되는 점", fill: "round", need: "check", leans: true, example: "what speaks against it",
+    description: "What speaks against the option we recommend: its cost, or when the other one is better.", since: 66 },
+  { on: ["question"], name: "now", property: "seen", label: "지금까지는", fill: "round", need: "check", option: true, none: "따로 정해 둔 것이 없었습니다", example: 1,
+    description: "Which option is today's way, by its index, or \"none\"; of a question without options the value until now.", since: 66 },
+  { on: ITEMS, name: "by", property: "seen", label: "제안한 이", fill: "round",
+    description: "Who proposes: `interview check` and `page` write the model and the session that asks; a key of `people` names a person.", since: 66 },
   // Marks of the round file that the page does not show.
   { on: ["question"], name: "many", property: null, label: null, fill: "round", description: "Several options may hold.", since: 66 },
   { on: ["question"], name: "first", property: null, label: null, fill: "round",
