@@ -1447,8 +1447,8 @@ const ALIVE: [&str; 4] = [
     "-o",
     "ServerAliveCountMax=6",
 ];
-/// What the caller is told when `ssh` ended an author's launch with 255 and the order did not end
-/// well (R93): which one, when its stream was last written, and what became of its patch.
+/// What the caller is told when `ssh` ended an author's launch with 255 and its patch is not
+/// applied (R93): which one, when its stream was last written, and what became of its patch.
 pub(super) fn lost_line(
     role: &str,
     exit_code: Option<i32>,
@@ -1456,7 +1456,9 @@ pub(super) fn lost_line(
     last: Option<&str>,
     record: &Value,
 ) -> Option<String> {
-    if !author(role) || exit_code != Some(255) || record["state"] == "ok" {
+    // A good result with its patch applied is a good end; a good result whose patch did not come is none.
+    let well = record["state"] == "ok" && record["patch_reason"].is_null();
+    if !author(role) || exit_code != Some(255) || well {
         return None;
     }
     let last = last.map_or("it had said nothing".to_owned(), |t| {
@@ -1465,10 +1467,10 @@ pub(super) fn lost_line(
     let detail = record["patch_detail"].as_str().unwrap_or("its record");
     let patch = match (record["patch"]["path"].as_str(), record["patch_reason"].as_str()) {
         (Some(path), _) => format!("its patch is kept at {path} and is not applied"),
-        (None, Some("pc_patch_waiting")) => "what it had changed is still on the PC: the next `ap run` that the PC answers fetches it, names the file and does not apply it".to_owned(),
+        (None, Some("pc_patch_waiting")) => "whatever it had changed is still on the PC: the next `ap run` that the PC answers fetches it, names the file and does not apply it".to_owned(),
         (None, Some("pc_patch_kept_on_pc")) => format!("its work stays on the PC: {detail}"),
         (None, Some("launch")) => "it had changed nothing".to_owned(),
-        (None, Some(reason)) => format!("no patch of it came back ({reason})"),
+        (None, Some(reason)) => format!("no patch of it lies here ({reason})"),
         (None, None) => "the record says what became of its patch".to_owned(),
     };
     Some(format!(
@@ -2680,7 +2682,7 @@ mod tests {
         let waits = json!({"state": "failed", "patch": null, "patch_reason": "pc_patch_waiting"});
         assert_eq!(
             say("implementer", 255, None, waits.clone()).unwrap(),
-            "ap run: /o/a.md.run.json: the link to the PC ended, it had said nothing; what it had changed is still on the PC: the next `ap run` that the PC answers fetches it, names the file and does not apply it; nothing runs this order again by itself"
+            "ap run: /o/a.md.run.json: the link to the PC ended, it had said nothing; whatever it had changed is still on the PC: the next `ap run` that the PC answers fetches it, names the file and does not apply it; nothing runs this order again by itself"
         );
         for (patch, reason, detail, part) in [
             (
@@ -2705,13 +2707,13 @@ mod tests {
                 json!(null),
                 "pc_patch_lost",
                 json!(null),
-                "; no patch of it came back (pc_patch_lost);",
+                "; no patch of it lies here (pc_patch_lost);",
             ),
             (
                 json!(null),
                 "pc_patch_too_large",
                 json!(null),
-                "; no patch of it came back (pc_patch_too_large);",
+                "; no patch of it lies here (pc_patch_too_large);",
             ),
         ] {
             let record = json!({"state": "timeout", "patch": patch, "patch_reason": reason, "patch_detail": detail});
@@ -2725,6 +2727,11 @@ mod tests {
         // A result that came before the link ended is a good end, its patch applied: no line.
         let ok = json!({"state": "ok", "patch": {"applied": null}});
         assert_eq!(say("implementer", 255, None, ok), None);
+        // The result came, the link ended, and the patch waits on the PC: that is easy to miss.
+        for reason in ["pc_patch_waiting", "pc_patch_lost", "not_applicable"] {
+            let record = json!({"state": "ok", "patch": null, "patch_reason": reason});
+            assert!(say("implementer", 255, None, record).is_some(), "{reason}");
+        }
         assert_eq!(say("implementer", 1, None, waits.clone()), None);
         assert_eq!(say("reviewer", 255, None, waits), None);
     }
