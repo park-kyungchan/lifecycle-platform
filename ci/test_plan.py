@@ -212,6 +212,9 @@ class Check(World):
     def test_all_faults_of_the_form_at_once_and_no_test_runs(self):
         self.plan["pieces"][0]["files"] += ["ci/t.py", "app/b.py"]; self.plan["stop"] = []; self.save(); r = self.refuses("check", "owns_test", "file_owned_twice", "no_stop"); self.assertEqual(self.log("test"), [])
         for line in ("refused owns_test pieces.a.files: ", "refused no_stop stop: "): self.assertIn("\n" + line, "\n" + r.err)
+    def test_the_public_repository_of_a_school_is_ready(self):
+        self.git("remote", "set-url", "origin", "https://github.com/park-kyungchan/academy-tools"); self.hands[0]["never"] = self.hands[1]["never"] = []
+        self.save(); r = self.run_plan("check"); self.assertEqual((r.returncode, r.out.strip()), (0, "ready " + self.digest()), r.err[-900:])
     def test_opus_may_make_what_gemini_may_not_see(self):
         self.git("remote", "set-url", "origin", "https://github.com/example/school"); self.hands.append(self.hand("own", "here", can=["opus"], never=[]))
         for p in self.plan["pieces"]: p["needs"] = ["opus"]
@@ -320,6 +323,9 @@ class Out(World):
     def test_a_repository_of_pupils_goes_to_no_gemini(self):
         self.save(); self.run_plan("check"); self.git("remote", "set-url", "origin", "https://github.com/" + words.PUPILS[1]); self.hands[0]["never"] = self.hands[1]["never"] = []; self.save()
         self.assertEqual(self.run_plan("out").returncode, 75); self.assertEqual(self.made(), [])
+    def test_the_public_repository_of_a_school_goes_to_gemini(self):
+        self.git("remote", "set-url", "origin", "https://github.com/park-kyungchan/academy-tools"); self.hands[0]["never"] = self.hands[1]["never"] = []
+        self.save(); self.assertEqual(self.run_plan("check").returncode, 0); self.assertEqual(self.run_plan("out").returncode, 0); self.assertEqual(self.taken(), ["a", "b"])
     def test_no_machine_judges_and_the_work_waits(self):
         self.plan["pieces"].pop(); self.hands[1]["at_once"] = 0; self.play(away=["two"]); self.go(75); self.assertEqual((len(self.made()), self.events("red", "taken", "yours")), (1, []))
         self.play(); self.again(); self.assertEqual((len(self.made()), self.taken()), (1, ["a"]), "work that nobody could test went out again")

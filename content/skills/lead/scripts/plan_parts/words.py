@@ -19,7 +19,7 @@ REFUSALS = {
     "after_unknown": "\"after\" names no piece of this plan, or the pieces wait for each other in a circle.",
     "base_missing": "\"base\" is no full commit id of this repository; commit the tests and stubs first, then name that commit.",
     "origin_missing": "The repository has no GitHub address, so nobody can tell whose data it holds, and no machine would take it.",
-    "pupils_data": "This repository holds or held pupils' data; nothing of it goes to Gemini. Let Opus or Sonnet make it.",
+    "pupils_data": "This private repository holds or held pupils' data, or \"never\" of a hand that can gemini names it; plan sends nothing of it to Gemini. Let Opus or Sonnet make it.",
     "sealed_in_repository": "The sealed tests lie inside the repository, where the maker sees them; move them out.",
     "sealed_changed": "The sealed tests are not the ones the plan was read with; compare them, then name the new hash and have the plan read again.",
     "not_read": "No fresh Opus has read this plan; \"read_by\" names a record with the three lines that references/plan.md shows.",
@@ -62,8 +62,8 @@ EVENTS = {
 TREE, ORDER, REQUEST, RECORD, ERRORS, ANSWER, EXIT = "tree", "order.md", "request.json", "record.json", "errors.txt", "answer.md", "exit"
 LEDGER, TAKEN, PATCH = "ledger.jsonl", "taken", "back.patch"
 
-# Repositories that hold or held pupils' data, whatever a line of hands.json forgets to say.
-PUPILS = ("park-kyungchan/academy-platform", "park-kyungchan/education-platform", "park-kyungchan/academy-tools")  # the second is the old name of the first (specs/ap/policy.md R30); the third is the public successor
+# Private repositories that hold or held pupils' data, whatever a line of hands.json forgets to say.
+PUPILS = ("park-kyungchan/academy-platform", "park-kyungchan/education-platform")  # the second is the old name of the first (specs/ap/policy.md R30)
 PLANS_DIR = "/var/lib/agent-platform/plans"  # receipts, <digest>.json; AP_PLANS_DIR names another place; read by lead-review
 POLICY = "/etc/agent-platform/policy.json"   # front_end.paths; AP_POLICY_FILE names another; absent means none
 
