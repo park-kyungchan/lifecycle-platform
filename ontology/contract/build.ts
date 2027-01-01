@@ -124,6 +124,9 @@ function expectation(s: Json): void {
     { code: "question_not_decided", message: "Name a question of this intent that is answered, or assumed and seen by him.",
       none: [{ all: [{ present: "$question" }, { none: [{ all: [{ exists: "$question" }, { in: ["$question.state", ["answered", "assumed"]] }, { present: "$intent" }, { present: "$question.intent" },
         { eq: ["$question.intent", "$intent"] }, { none: [{ all: [{ present: "$question.pressed" }, { eq: ["$question.pressed", "not_seen"] }] }] }] }] }] }] }];
+  record.submission_criteria = [...record.submission_criteria.filter((c: Json) => c.code !== "owner_choice_without_question"),
+    { code: "owner_choice_without_question", message: "A choice of his names the question that holds it; interview expect writes it.",
+      none: [{ all: [{ eq: ["$kind", "owner_choice"] }, { none: [{ present: "$question" }] }] }] }];
   record.rules[0].set.question = "$question";
   s.link_types.decision_question = link("decision", "question", "question", "question_decisions");
 }
@@ -144,6 +147,8 @@ function schemaOf(source: Json, version: number, props: ReturnType<typeof proper
   const hand = Object.fromEntries(BY_HAND.map((name) => [name, question.properties[name] ?? stop(`property_missing@question/${name}`)]));
   question.description = "One question owed an answer, to the user or to the design Lead, about an intent, a wave or a unit, open until answered or withdrawn; or one item of an interview round with what he saw, chose and wrote (ontology/contract/question.ts).";
   hand.state.description = "open, answered, withdrawn; of an item of a round also assumed (he left it alone: our default holds) and replaced (asked again: the later item holds); withdrawn also by words of his that make it pointless.";
+  hand.from.description = "The session or role that asks; of an item of a round who proposed it: the model and its session, or the key of a person.";
+  hand.to.description = "Who answers: the user, or the design Lead; of an item of a round always user, and `asked` says which person.";
   hand.asked_at.description = "When ask_question applied; of an item of a round when his first answer came, for the page was given no later.";
   hand.answered_at.description = "When the question was answered or withdrawn; of an item of a round when the message came by which its state stands, also where that left it open.";
   question.properties = hand;

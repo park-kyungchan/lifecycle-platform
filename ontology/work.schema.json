@@ -3483,14 +3483,14 @@
      },
      "required": true,
      "max_bytes": 64,
-     "description": "The session or role that asks."
+     "description": "The session or role that asks; of an item of a round who proposed it: the model and its session, or the key of a person."
     },
     "to": {
      "type": {
       "value_type": "question_target"
      },
      "required": true,
-     "description": "Who answers: the user, or the design Lead."
+     "description": "Who answers: the user, or the design Lead; of an item of a round always user, and `asked` says which person."
     },
     "class": {
      "type": {
@@ -3628,7 +3628,7 @@
      "type": "string",
      "required": false,
      "max_bytes": 64,
-     "description": "Who filled in the page: a key of `people` of the round, or 'not known'.",
+     "description": "Who filled in the page or typed the answer: a key of `people` of the round, user where the round names nobody, or 'not known' (an old page that did not ask).",
      "restricted": true
     },
     "reason": {
@@ -3657,7 +3657,7 @@
       "array": "string"
      },
      "required": false,
-     "description": "The page, or the message he was sent, and the round file, an entry '<path> sha256:<digest>' each, the file's with ' wording:<digest>', by which another round under its number is refused; then 'shown: copied', or 'shown: retold ...' where a text does not stand in it word for word.",
+     "description": "The page, or the message he was sent, and the round file, an entry '<path> sha256:<digest>' each, the file's with ' wording:<digest>', which bars another round under its number; then 'shown: copied' where the page or a message in the session's record holds every text, else 'shown: retold ...'.",
      "restricted": true
     },
     "differs": {
@@ -13770,6 +13770,29 @@
        ]
       }
      ]
+    },
+    {
+     "code": "owner_choice_without_question",
+     "message": "A choice of his names the question that holds it; interview expect writes it.",
+     "none": [
+      {
+       "all": [
+        {
+         "eq": [
+          "$kind",
+          "owner_choice"
+         ]
+        },
+        {
+         "none": [
+          {
+           "present": "$question"
+          }
+         ]
+        }
+       ]
+      }
+     ]
     }
    ],
    "rules": [
@@ -17448,7 +17471,7 @@
     }
    },
    "answer_bytes": 262144,
-   "sql": "SELECT\n  d.priority AS priority,\n  d.severity AS severity,\n  d.kind AS kind,\n  d.subject AS subject,\n  d.since_at AS since_at,\n  d.detail AS detail,\n  d.recommended_action AS recommended_action\nFROM (\n  SELECT\n    0 AS priority,\n    'act' AS severity,\n    'judge_decision' AS kind,\n    j._key AS subject,\n    j.due_at AS since_at,\n    substr(coalesce(j.expected, j.statement), 1, 64) AS detail,\n    'action:judge_decision' AS recommended_action\n  FROM object_decision AS j\n  JOIN (\n    SELECT\n      ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' AS now_ts\n  ) AS clk ON j.due_at <= clk.now_ts\n  WHERE j.outcome IS NULL\n  UNION ALL\n  SELECT\n    CASE\n      WHEN q.due_at IS NOT NULL AND q.due_at < clk.now_ts THEN 1\n      ELSE 2\n    END AS priority,\n    CASE\n      WHEN q.due_at IS NOT NULL AND q.due_at < clk.now_ts THEN 'urgent'\n      ELSE 'act'\n    END AS severity,\n    'question_due' AS kind,\n    q._key AS subject,\n    coalesce(q.due_at, q.asked_at, '') AS since_at,\n    substr(coalesce(q.text, ''), 1, 64) AS detail,\n    'action:answer_question' AS recommended_action\n  FROM object_question AS q\n  JOIN (\n    SELECT\n      ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' AS now_ts\n  ) AS clk ON 1 = 1\n  WHERE q.state = 'open'\n  UNION ALL\n  SELECT\n    CASE\n      WHEN f.severity = 'urgent' THEN 1\n      WHEN f.severity = 'act' THEN 2\n      ELSE 3\n    END AS priority,\n    CASE\n      WHEN f.severity IN ('urgent', 'act', 'info') THEN f.severity\n      ELSE 'info'\n    END AS severity,\n    'finding_open' AS kind,\n    f._key AS subject,\n    coalesce(f.first_seen_at, '') AS since_at,\n    substr(coalesce(f.summary, ''), 1, 64) AS detail,\n    'action:plan_finding_as_intent|close_finding|dismiss_finding' AS recommended_action\n  FROM object_finding AS f\n  WHERE f.state = 'open'\n  UNION ALL\n  SELECT\n    3 AS priority,\n    'info' AS severity,\n    'archive_prune' AS kind,\n    a._key AS subject,\n    coalesce(a.updated_at, a.cutoff, '') AS since_at,\n    substr(coalesce(a.archive_class, '') || ' ' || coalesce(a.state, '') || ' ' || coalesce(a.word_target, ''), 1, 64) AS detail,\n    'action:prune_offload_archive' AS recommended_action\n  FROM object_offload_archive AS a\n  WHERE a.state = 'restorable'\n     OR (a.state = 'planned' AND a.archive_class = 'rebuildable')\n  UNION ALL\n  SELECT\n    CASE\n      WHEN sp.until_at <= clk.now_ts THEN 1\n      ELSE 3\n    END AS priority,\n    CASE\n      WHEN sp.until_at <= clk.now_ts THEN 'urgent'\n      ELSE 'info'\n    END AS severity,\n    'suppression_review' AS kind,\n    sp._key AS subject,\n    coalesce(sp.until_at, '') AS since_at,\n    substr(\n      CASE WHEN sp.until_at <= clk.now_ts THEN 'expired_active ' ELSE 'expiring_24h ' END\n        || coalesce(sp.scope, '') || '/' || coalesce(sp.target, '') || ' ' || coalesce(sp.reason, ''),\n      1,\n      64\n    ) AS detail,\n    'action:end_suppression' AS recommended_action\n  FROM object_suppression AS sp\n  JOIN (\n    SELECT\n      ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' AS now_ts,\n      ont_day(CAST((:now + 86400) AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST((:now + 86400) AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST((:now + 86400) AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST((:now + 86400) AS INTEGER) % 60), 2) || 'Z' AS soon_ts\n  ) AS clk ON 1 = 1\n  WHERE sp.status = 'active'\n    AND sp.until_at IS NOT NULL\n    AND sp.until_at <= clk.soon_ts\n) AS d\nWHERE d.kind IS NOT NULL\n  AND (:kind IS NULL OR d.kind = :kind)\n  AND (:after_subject IS NULL OR (:kind IS NOT NULL AND d.subject > :after_subject))\nORDER BY\n  CASE WHEN :kind IS NOT NULL THEN 0 ELSE d.priority END ASC,\n  CASE WHEN :kind IS NOT NULL THEN '' ELSE d.since_at END ASC,\n  d.kind ASC,\n  d.subject ASC\nLIMIT 80"
+   "sql": "SELECT\n  d.priority AS priority,\n  d.severity AS severity,\n  d.kind AS kind,\n  d.subject AS subject,\n  d.since_at AS since_at,\n  d.detail AS detail,\n  d.recommended_action AS recommended_action\nFROM (\n  SELECT\n    0 AS priority,\n    'act' AS severity,\n    'judge_decision' AS kind,\n    j._key AS subject,\n    j.due_at AS since_at,\n    substr(coalesce(j.expected, j.statement), 1, 64) AS detail,\n    'action:judge_decision' AS recommended_action\n  FROM object_decision AS j\n  JOIN (\n    SELECT\n      ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' AS now_ts\n  ) AS clk ON j.due_at <= clk.now_ts\n  WHERE j.outcome IS NULL\n  UNION ALL\n  SELECT\n    CASE\n      WHEN q.due_at IS NOT NULL AND q.due_at < clk.now_ts THEN 1\n      ELSE 2\n    END AS priority,\n    CASE\n      WHEN q.due_at IS NOT NULL AND q.due_at < clk.now_ts THEN 'urgent'\n      ELSE 'act'\n    END AS severity,\n    'question_due' AS kind,\n    q._key AS subject,\n    coalesce(q.due_at, q.asked_at, '') AS since_at,\n    substr(coalesce(q.text, ''), 1, 64) AS detail,\n    CASE WHEN q.round IS NULL THEN 'action:answer_question' ELSE 'action:settle_question' END AS recommended_action\n  FROM object_question AS q\n  JOIN (\n    SELECT\n      ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' AS now_ts\n  ) AS clk ON 1 = 1\n  WHERE q.state = 'open'\n  UNION ALL\n  SELECT\n    CASE\n      WHEN f.severity = 'urgent' THEN 1\n      WHEN f.severity = 'act' THEN 2\n      ELSE 3\n    END AS priority,\n    CASE\n      WHEN f.severity IN ('urgent', 'act', 'info') THEN f.severity\n      ELSE 'info'\n    END AS severity,\n    'finding_open' AS kind,\n    f._key AS subject,\n    coalesce(f.first_seen_at, '') AS since_at,\n    substr(coalesce(f.summary, ''), 1, 64) AS detail,\n    'action:plan_finding_as_intent|close_finding|dismiss_finding' AS recommended_action\n  FROM object_finding AS f\n  WHERE f.state = 'open'\n  UNION ALL\n  SELECT\n    3 AS priority,\n    'info' AS severity,\n    'archive_prune' AS kind,\n    a._key AS subject,\n    coalesce(a.updated_at, a.cutoff, '') AS since_at,\n    substr(coalesce(a.archive_class, '') || ' ' || coalesce(a.state, '') || ' ' || coalesce(a.word_target, ''), 1, 64) AS detail,\n    'action:prune_offload_archive' AS recommended_action\n  FROM object_offload_archive AS a\n  WHERE a.state = 'restorable'\n     OR (a.state = 'planned' AND a.archive_class = 'rebuildable')\n  UNION ALL\n  SELECT\n    CASE\n      WHEN sp.until_at <= clk.now_ts THEN 1\n      ELSE 3\n    END AS priority,\n    CASE\n      WHEN sp.until_at <= clk.now_ts THEN 'urgent'\n      ELSE 'info'\n    END AS severity,\n    'suppression_review' AS kind,\n    sp._key AS subject,\n    coalesce(sp.until_at, '') AS since_at,\n    substr(\n      CASE WHEN sp.until_at <= clk.now_ts THEN 'expired_active ' ELSE 'expiring_24h ' END\n        || coalesce(sp.scope, '') || '/' || coalesce(sp.target, '') || ' ' || coalesce(sp.reason, ''),\n      1,\n      64\n    ) AS detail,\n    'action:end_suppression' AS recommended_action\n  FROM object_suppression AS sp\n  JOIN (\n    SELECT\n      ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' AS now_ts,\n      ont_day(CAST((:now + 86400) AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST((:now + 86400) AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST((:now + 86400) AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST((:now + 86400) AS INTEGER) % 60), 2) || 'Z' AS soon_ts\n  ) AS clk ON 1 = 1\n  WHERE sp.status = 'active'\n    AND sp.until_at IS NOT NULL\n    AND sp.until_at <= clk.soon_ts\n) AS d\nWHERE d.kind IS NOT NULL\n  AND (:kind IS NULL OR d.kind = :kind)\n  AND (:after_subject IS NULL OR (:kind IS NOT NULL AND d.subject > :after_subject))\nORDER BY\n  CASE WHEN :kind IS NOT NULL THEN 0 ELSE d.priority END ASC,\n  CASE WHEN :kind IS NOT NULL THEN '' ELSE d.since_at END ASC,\n  d.kind ASC,\n  d.subject ASC\nLIMIT 80"
   },
   "sql_policy_scope_valid": {
    "kind": "sql",

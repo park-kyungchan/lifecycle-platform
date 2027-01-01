@@ -408,6 +408,7 @@ apply("settle_question", "i-assumed", dict(settled, question=item("left"), state
 apply("settle_question", "i-words", dict(pressed, question=item("words"), pressed="no", reason="Yes, that one."))
 apply("settle_question", "i-old", dict(settled, question=item("old"), state="open"))
 assert "rehearsal-v42-r1-old" in [r["question"] for r in fn("sql_open_questions", {"to": "user"}, None)]
+assert {r["subject"]: r["recommended_action"] for r in fn("sql_decisions_due", {"kind": "question_due"}, "lead")}.get("rehearsal-v42-r1-old") == "action:settle_question"
 apply("settle_question_again", "i-again", dict(pressed, question=item("new"), round=2, again_of=item("old")))
 assert (fields(item("old"))["state"], fields(item("new"))["state"]) == ("replaced", "answered")
 assert "rehearsal-v42-r1-old" not in [r["question"] for r in fn("sql_open_questions", {"to": "user"}, None)]
@@ -421,6 +422,7 @@ of_answer = {"kind": "owner_choice", "intent": intent_w, "statement": "His choic
 for name, unfit in (("open", q_full), ("unseen", item("unseen")), ("dropped", item("dropped")), ("absent", item("nobody"))):
     lead_refused("record_decision", "i-expect-" + name, dict(of_answer, decision=oid("decision", "i-expect"), question=unfit), "question_not_decided")
 lead_refused("record_decision", "i-expect-elsewhere", dict(of_answer, decision=oid("decision", "i-expect"), intent=intent_id, question=item("typed")), "question_not_decided")
+lead_refused("record_decision", "i-expect-nothing", dict(of_answer, decision=oid("decision", "i-expect")), "owner_choice_without_question")
 apply("record_decision", "i-expect", dict(of_answer, decision=oid("decision", "i-expect"), question=item("typed")))
 assert fields(oid("decision", "i-expect"))["question"] == item("typed")
 lead_refused("settle_question", "i-closed", dict(pressed, question=item("old")), "question_closed")

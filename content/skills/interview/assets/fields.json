@@ -188,7 +188,7 @@
    "label": "추천에 반대되는 점",
    "fill": "round",
    "need": "check",
-   "empty": "이 안에 반대되는 점을 아무도 찾지 못했습니다",
+   "empty": "이 안에 반대되는 점을 아무도 찾지 못했습니다 (찾아본 곳: {})",
    "unshown": "반대되는 점",
    "leans": true,
    "example": "what speaks against it"

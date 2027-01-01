@@ -1,11 +1,11 @@
 {
  "about": "Written by ontology/contract/build.ts from ontology/contract/question.ts; change that file, never this one.",
  "sha256": {
-  "ontology/contract/question.ts": "b742ce1671b12c27d5270bec090e0387476e556dd45a15232058b72af7833eb0",
-  "ontology/contract/build.ts": "c75b6500b06fb4e2727363d750a4d6a8b930f3a959ca49fd6a9bc8974d5b3a54",
-  "content/skills/interview/assets/fields.json": "c831da9ba93037cac43c1434419bdde150f7e17e6143ce046017849e108ded33",
+  "ontology/contract/question.ts": "e7551d5e82fca7fa08e76044e521ad3e4ac0daf5db97fbb78c6ec3aceb15e604",
+  "ontology/contract/build.ts": "620537e41e1367236fbf2cb6982bfc0ca23aee636d46583c5de6b2903fbbaa88",
+  "content/skills/interview/assets/fields.json": "52422bb3c98e30894eaaa0ffbc1a810a610bec87541d8b65ebbaf3d5db6aaf2a",
   "ontology/README.md#built": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-  "ontology/work.schema.json#/object_types/question": "8451a3bf0917be79fd1cbbb682018b9df39498b9aaac2839c312b9a5695b1140",
+  "ontology/work.schema.json#/object_types/question": "e5ebcba6d75dd2ba269ccc1a1a7cc0c5adf5bfb6c04ff15b54c23a2d327a183a",
   "ontology/work.schema.json#/value_types/question_state": "dd8f0df45c037b61b1b177cf8db26e31eba7f0010dcb7e2e3dc97dd54727fabc",
   "ontology/work.schema.json#/value_types/question_item_kind": "1084b95f2f1fb67cc63c939f5804b37d05384e2929d57e6f48c2ea97a17d347a",
   "ontology/work.schema.json#/value_types/question_pressed": "a5e4a31ae47f2122771dbfb5ccd6eaab4a773aea515f3183b28931d0c589a216",
@@ -24,7 +24,7 @@
   "ontology/work.schema.json#/link_types/criterion_questions": "227e50c2939327e75f329feeda5672150ed3197f92fb4a889cf8f7ec92e64cb8",
   "ontology/work.schema.json#/object_types/decision/properties/question": "4169af22936710223f9e30444644778bdabc822b5a49dfe80e72e877e7b6056f",
   "ontology/work.schema.json#/value_types/decision_kind": "c0d7daeaed59ddd4d1bd00876c28f5fca585c6bb186c7aa7bbcd1b2b71fca3ce",
-  "ontology/work.schema.json#/action_types/record_decision": "23795b089afde6dc11f49aead6cefb433d3a0d80cea7940bf940dc9722754837",
+  "ontology/work.schema.json#/action_types/record_decision": "2a487028c58a9dcb4867f060b05b371c98a32057a01b789b39067fa87a106738",
   "ontology/work.schema.json#/link_types/decision_question": "be529f57aed0078b0ac05f80061f6ef2598b8f0b493214698b136785c6be9cc5"
  }
 }

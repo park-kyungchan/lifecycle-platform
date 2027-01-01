@@ -28,7 +28,7 @@
  *   fill        who fills it: round (the round file), answer (the copied text), reading (the readings file), program.
  *   need        true: every round has it. "check": `interview check` alone asks for it. "design": the same, for design and plan.
  *   option      true: its value is the index of an option, or a list of them; `none` says the words for the value "none".
- *   empty       what he reads where the maker left it empty or wrote only nothing, none or 없음; leaving the member out is no value.
+ *   empty       what he reads for the value "none found in <where>", with the place for {}; an empty one or a bare "none" is refused.
  *   unshown     its value may be null in a round asked by message: it was not shown to him. The words by which `seen` names it then.
  *   leans       true: it leans him, so a question to answer first hides it until he has answered.
  *
@@ -79,8 +79,8 @@ export const FIELDS: Row[] = [
     description: DEFAULT, since: 42 },
   { on: ["question"], name: "because", property: "seen", label: "추천하는 까닭", fill: "round", leans: true, unshown: "추천하는 까닭", example: "why we recommend it",
     description: "Our reason for the recommendation.", since: 66 },
-  { on: ["question"], name: "against", property: "seen", label: "추천에 반대되는 점", fill: "round", need: "check", leans: true, empty: "이 안에 반대되는 점을 아무도 찾지 못했습니다", unshown: "반대되는 점", example: "what speaks against it",
-    description: "What speaks against the option we recommend: its cost, or when the other one is better. Empty when nobody found anything.", since: 66 },
+  { on: ["question"], name: "against", property: "seen", label: "추천에 반대되는 점", fill: "round", need: "check", leans: true, empty: "이 안에 반대되는 점을 아무도 찾지 못했습니다 (찾아본 곳: {})", unshown: "반대되는 점", example: "what speaks against it",
+    description: "What speaks against the option we recommend: its cost, or when the other one is better; or 'none found in <where one looked>'.", since: 66 },
   { on: ["question"], name: "now", property: "seen", label: "지금까지는", fill: "round", need: "check", option: true, none: "따로 정해 둔 것이 없었습니다", unshown: "지금까지의 방식", example: 1,
     description: "Which option is today's way, by its index, or \"none\"; of a question without options the value until now.", since: 66 },
   { on: ITEMS, name: "by", property: "seen", label: "제안한 이", fill: "round",
@@ -109,7 +109,7 @@ export const FIELDS: Row[] = [
   { on: ALL, name: null, property: "pressed", type: { value_type: "question_pressed" }, restricted: "a word of ours", label: null, fill: "answer",
     description: "Whether he chose it himself: yes, no (our default stood), not_seen (our default stood and he never had the item on his screen), typed (he pressed nothing: a reader took the answer from his words, see `reading` and `read_by`), or not_known (a page that did not record the press).", since: 66 },
   { on: ALL, name: null, property: "said_by", type: "string", max: 64, restricted: true, label: null, fill: "answer",
-    description: "Who filled in the page: a key of `people` of the round, or 'not known'.", since: 66 },
+    description: "Who filled in the page or typed the answer: a key of `people` of the round, user where the round names nobody, or 'not known' (an old page that did not ask).", since: 66 },
   { on: ALL, name: null, property: "reason", type: "string", max: 24000, restricted: true, label: null, fill: "answer",
     description: "His own words beside it, or the part of his message that answers it, verbatim.", since: 66 },
   { on: ALL, name: null, property: "reading", type: "string", max: 1200, restricted: true, label: null, fill: "reading",
@@ -117,7 +117,7 @@ export const FIELDS: Row[] = [
   { on: ALL, name: null, property: "read_by", type: "string", max: 200, restricted: true, label: null, fill: "reading",
     description: "Who read his words that way, and who confirmed it.", since: 66 },
   { on: ALL, name: null, property: "given", type: list, max: 2000, restricted: true, label: null, fill: "program",
-    description: "The page, or the message he was sent, and the round file, an entry '<path> sha256:<digest>' each, the file's with ' wording:<digest>', by which another round under its number is refused; then 'shown: copied', or 'shown: retold ...' where a text does not stand in it word for word.", since: 66 },
+    description: "The page, or the message he was sent, and the round file, an entry '<path> sha256:<digest>' each, the file's with ' wording:<digest>', which bars another round under its number; then 'shown: copied' where the page or a message in the session's record holds every text, else 'shown: retold ...'.", since: 66 },
   { on: ALL, name: null, property: "differs", type: "string", max: 1200, restricted: true, label: null, fill: "reading",
     description: "How his tick and his words differ, how two people answered unlike, or which decision of his stood before an answer that he took back. Not empty: nothing is decided, and it is asked again.", since: 66 },
   { on: ALL, name: null, property: "adds", type: { array: { ref: "request" } }, restricted: "references", label: null, fill: "reading",

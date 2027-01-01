@@ -5,14 +5,17 @@
   interview check r<N>.json               refuses a round that he could not answer by leaving it alone, or without its basis and counsels;
                                           check and page write into it who proposes each item ("by"): the model and the session that asks
   interview page r<N>.json [design.html]  prints the design (or the plain page) with the questions and assets/answers.js at its marker
+  interview message r<N>.json [--by WHO]  the same checks for a round asked by message, without a page: writes r<N>.message.md and prints it. Send him
+                                          exactly that text. What it shall not show him (because, against, now) is null in r<N>.json and left out.
+                                          WHO proposes, where it is not the session that runs this: a key of `people`, or the id of a session
   interview read r<N>.json answer.txt     prints every decision of the round as Markdown, from the text he pasted
   interview settle r<N>.json answer.txt --request KEY [--readings f.json --read-by WHO] [--page FILE] [--said-by PERSON] [--beside b.json] [--shown MESSAGE] [--dry-run]
                                           stores what came back, each item as a question, and the criteria he agreed to; KEY is the request
                                           that holds his message, WHO read his words and who confirmed it, FILE the page as he was given it
-                                          (default: r<N>.html beside the round). A round asked by message has no page: --shown MESSAGE is the message as
-                                          he was sent it, copied by a program from the record of the session, never written down again; where
-                                          every text of the round stands in it word for word the rows say "shown: copied", else "retold". What
-                                          the message did not show (because, against, now) is null in r<N>.json. f.json gives for each item with words or a free answer, and
+                                          (default: r<N>.html beside the round). A round asked by message has no page: MESSAGE is the message he was
+                                          sent (default: r<N>.message.md beside the round). The rows say "shown: copied" when the page holds every text of
+                                          the round, or when a message in the record of the session that asked does, from before his answer; else "retold".
+                                          f.json gives for each item with words or a free answer, and
                                           for "all", his words on the whole, a reading or a list of readings:
                                             "same: <how you understood him, one sentence>"   he agrees with what was chosen
                                             "own: <how you understood him>"   he took none of the options: his words are the answer
@@ -121,9 +124,15 @@ def session():
     return os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
 
 
-def proposer():
-    """Who asks, from the record of the session: the model of its last answer. Nobody types it."""
-    records = sorted(Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude").glob(f"projects/*/{session()}.jsonl")) if re.fullmatch(r"[A-Za-z0-9-]+", session()) else []
+def records_of(key):
+    """The record of a session of Claude Code, by its id or the first eight signs or more of it."""
+    place = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    return sorted(place.glob(f"projects/*/{key}*.jsonl")) if re.fullmatch(r"[A-Za-z0-9-]{8,}", key) else []
+
+
+def proposer(key):
+    """Who proposes, from the record of the session: the model of its last answer. Nobody types it."""
+    records = records_of(key)
     for line in reversed(records[0].read_text(encoding="utf-8", errors="replace").splitlines() if records else []):
         if '"assistant"' in line:
             try:
@@ -132,27 +141,39 @@ def proposer():
                 continue
             model = (said_.get("message") or {}).get("model") if isinstance(said_, dict) and said_.get("type") == "assistant" else None
             if model and not model.startswith("<"):
-                return f"{model}, session {session()[:8]}"
-    raise Refused("proposer_unknown@round: no record of the session that asks (CLAUDE_CODE_SESSION_ID); name a key of `people` in `by` where a person proposes")
+                return f"{model}, session {records[0].stem[:8]}"
+    raise Refused(f"proposer_unknown@round: no record of the session {key or '(CLAUDE_CODE_SESSION_ID is not set)'}; name the session that proposes, or a key of `people` where a person does")
 
 
-def signed(round_):
-    """Writes who proposes into each item that does not say it. Said once it stays, for the wording of the page holds it. True when it wrote."""
-    people, wrote, own = round_.get("people") or {}, False, None
-    for item in [item for kind in KINDS for item in round_.get(kind) or []]:
+def signed(round_, by=None):
+    """Writes who proposes into each item that does not say it: the one named, else the session that asks. Said once it stays, for the
+    wording of the page holds it. True when it wrote."""
+    people, wrote = round_.get("people") or {}, False
+    named = {key: f"{one(words)} ({key})" for key, words in people.items()}
+    own = (named.get(by) or proposer(by)) if by else None
+    for kind, item in [(kind, item) for kind in KINDS for item in round_.get(kind) or []]:
         if not item.get("by"):
-            own = own or proposer()
+            own = own or proposer(session())
             item["by"], wrote = own, True
         elif item["by"] in people:
-            item["by"], wrote = f"{one(people[item['by']])} ({item['by']})", True
+            item["by"], wrote = named[item["by"]], True
+        if by and item["by"] != own:
+            raise Refused(f"proposer_known@{kind}/{item.get('id')}: the round file says {item['by']}; take `by` out of it, if that is wrong")
     return wrote
+
+
+def proposed_by(item):
+    """Who proposed, for a property that is not restricted: the model and its session, or of a person the key alone."""
+    by = one(item.get("by") or "")
+    person = re.fullmatch(rf".* \(({WHO})\)", by)
+    return cut(by, 64) if re.fullmatch(r"\S+, session \S+", by) else person[1] if person else "interview"
 
 
 UNSHOWN = "보여 드리지 않은 것: "  # the one entry of `seen` that he did not see
 
 
 def unshown(kind, item):
-    """The fields that say null: they were not shown to him. Left out is not null, and empty is not either (spoken)."""
+    """The fields that say null: they were not shown to him. Left out is not null."""
     return [row for row in rows(kind, fill="round") if row.get("unshown") and row["name"] in item and item[row["name"]] is None]
 
 
@@ -161,13 +182,21 @@ def unshown_faults(round_):
             for kind in KINDS for item in round_.get(kind) or [] for missing in [unshown(KIND[kind], item)] if missing]
 
 
+def bare(value):
+    """Whether it says that there is nothing, and not where one looked."""
+    return isinstance(value, str) and one(value).lower() in ("", "nothing", "none", "없음", "none found in")
+
+
 def spoken(round_):
-    """The round as he reads it: a field that was left empty, or holds one of these words alone, says in words that nothing was found."""
-    def said_(row, item):
-        value = item.get(row["name"])
-        return row["empty"] if isinstance(value, str) and one(value).lower() in ("", "nothing", "none", "없음") else value
-    return {**round_, **{kind: [{**item, **{row["name"]: said_(row, item) for row in rows(KIND[kind], fill="round") if row.get("empty") and row["name"] in item}}
-                                for item in round_[kind]] for kind in KINDS if round_.get(kind)}}
+    """The round as he reads it: "none found in <where>" in Korean words. One that says only that there is nothing counts as left out."""
+    def said_(item, names):
+        out = {name: value for name, value in item.items() if name not in names or not bare(value)}
+        for name in names & set(out):
+            found = re.fullmatch(r"none found in (\S.*)", one(out[name]), re.I) if isinstance(out[name], str) else None
+            out[name] = names_[name].replace("{}", found[1]) if found else out[name]
+        return out
+    names_ = {row["name"]: row["empty"] for row in FIELDS if row.get("empty")}
+    return {**round_, **{kind: [said_(item, {row["name"] for row in rows(KIND[kind], fill="round") if row.get("empty")}) for item in round_[kind]] for kind in KINDS if round_.get(kind)}}
 
 
 FIRST_AT_MOST = 5
@@ -283,9 +312,11 @@ def check_of(item):
     return f"passes: {one(item.get('pass', ''))}\nfails: {one(item.get('fail', ''))}"
 
 
-def proof_faults(round_, folder):
-    """What shows how a round came about. An answer is read without it, so that rounds from before this rule stay readable."""
-    faults = []
+def proof_faults(round_, folder, sent=False):
+    """What shows how a round came about. An answer is read without it, so that rounds from before this rule stay readable.
+    sent: he is asked by message, which may leave out what a page always shows, and can show nothing after an answer."""
+    faults = [] if not sent else drawn_faults(round_, "a message") + [
+        f"first_needs_a_page@questions/{item.get('id')}: a message cannot show the recommendation after his answer; take `first` out or make a page" for item in round_.get("questions") or [] if item.get("first")]
     if round_.get("stage") not in STAGES:
         faults.append(f"stage_unknown@round: {', '.join(STAGES)}")
     faults += [f"field_missing@round: {name}" for name in ("whole", "changed") if not (isinstance(round_.get(name), str) and round_[name].strip())]
@@ -303,7 +334,7 @@ def proof_faults(round_, folder):
             faults.append(f"counsel_missing@{family}: its answer file beside the round, or 'none: <reason>'")
     if not came and not any(fault.startswith("counsel_missing") for fault in faults):
         faults.append("counsel_missing@round: at least one family must have answered")
-    faults += unshown_faults(round_)
+    faults += [] if sent else unshown_faults(round_)
     persons = {f"{one(words)} ({key})" for key, words in (round_.get("people") or {}).items()}
     for kind in KINDS:
         for item in round_.get(kind) or []:
@@ -312,8 +343,9 @@ def proof_faults(round_, folder):
                 value = item.get(row["name"])
                 if row in unshown(KIND[kind], item):
                     continue
-                if value is None or (isinstance(value, str) and not value.strip() and not row.get("empty")):
-                    faults.append(f"{row['name']}_missing@{place}: every question of a new round says it (interview form)")
+                if value is None or (isinstance(value, str) and not value.strip()) or (row.get("empty") and bare(value)):
+                    faults.append(f"{row['name']}_missing@{place}: " + ("what speaks against the recommendation, or 'none found in <where you looked>'; null only in a message that does not show it" if row.get("empty")
+                                                                        else "every question of a new round says it (interview form)"))
                 elif row.get("option") and not (row.get("none") and value == "none") and item.get("options") is not None and not option_of(item, value):
                     faults.append(f"{row['name']}_malformed@{place}: the index of an option from 0, a rising list of them, or none")
             if item.get("by") and item["by"] not in persons and not re.fullmatch(r"\S+, session \S+", item["by"]):
@@ -346,16 +378,16 @@ def default_faults(item, place):
     return []
 
 
-def load(path, proof=False):
+def load(path, proof=False, sent=False, by=None):
     try:
         round_ = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise Refused(f"round_unreadable@{path}: {error}")
     faults, wrote = faults_of(round_), False
     if proof and not faults:
-        wrote = signed(round_)
+        wrote = signed(round_, by)
     if proof and isinstance(round_, dict):
-        unproved = proof_faults(round_, Path(path).resolve().parent)
+        unproved = proof_faults(round_, Path(path).resolve().parent, sent)
         faults += unproved + (bound_faults(round_) if faults or unproved else length_faults(spoken(round_), path))
     if faults:
         raise Refused("\n".join(faults))
@@ -381,13 +413,56 @@ def page(round_, design):
     return design.replace(MARKER, f"<script>\n{script}</script>")
 
 
+def drawn_faults(round_, what):
+    return [f"design_needed@questions/{item.get('id')}: {what} has no way to ask for the default {json.dumps(item['default'], ensure_ascii=False)}"
+            for item in round_.get("questions") or [] if item.get("options") is None and (isinstance(item.get("default"), bool) or not isinstance(item.get("default"), (int, float, str)))]
+
+
 def plain_page(round_):
     """The plain page draws options, a number and a text; any other answer needs a design that knows how to take it."""
-    faults = [f"design_needed@questions/{item['id']}: the plain page has no control for the default {json.dumps(item['default'], ensure_ascii=False)}"
-              for item in round_.get("questions") or [] if item.get("options") is None and (isinstance(item["default"], bool) or not isinstance(item["default"], (int, float, str)))]
+    faults = drawn_faults(round_, "the plain page")
     if faults:
         raise Refused("\n".join(faults))
     return page(round_, PLAIN.read_text(encoding="utf-8"))
+
+
+HEADINGS = {"proposals": "제안: 빼고 싶으신 것이 있으면 말씀해 주세요", "criteria": "기준: 판정이 이상한 것이 있으면 말씀해 주세요"}
+
+
+def message(round_):
+    """The round as a message: each text that the rows will say he saw, word for word, and nothing of what is null (not_in reads it back)."""
+    people, out, heading = round_.get("people") or {}, [f"# {one(round_['title'])}", "", one(round_["whole"])], None
+    if round_.get("settled"):
+        out += ["", "이미 정하신 것:", *[f"- {one(line)}" for line in round_["settled"]]]
+    chosen = next((item for item in round_.get("questions") or [] if item.get("options")), None)
+    if chosen:
+        out += ["", f"번호와 기호로 답해 주세요. 예: {chosen['id']} b. 추천을 따르시면 '추천대로', 맞는 것이 없으면 생각하신 답을 적어 주세요."]
+    makers = {item["by"] for _, item in items_of(round_).values()}
+    for key, (kind, item) in items_of(round_).items():
+        title = HEADINGS.get(kind) or one(item.get("group") or "질문")
+        if title != heading:
+            heading = title
+            out += ["", f"## {title}"]
+        options, marks = item.get("options") or [], {}
+        for name, mark in (("default", "추천"), ("now", "지금까지")):
+            value = item.get(name)
+            for i in (value if isinstance(value, list) else [value]) if options and value not in (None, "none") else []:
+                marks[i] = marks.get(i, "") + f" ({mark})"
+        lines, many = [], " (여러 개를 고르실 수 있습니다)" if item.get("many") else ""
+        if len(people) > 1:
+            lines.append(f"답하실 분: {', '.join(one(people[who]) for who in asked_of(round_, item))}")
+        for row in rows(KIND[kind], fill="round"):
+            name = row["name"]
+            if not row["label"] or item.get(name) is None or (name == "by" and len(makers) == 1) or (options and (name == "shows" or (row.get("option") and item[name] != "none"))):
+                continue
+            if name == "options":
+                lines += ["", *[f"- {chr(97 + i)}. {one(option)}{marks.get(i, '')}" + (f": {one(item['shows'][i])}" if item.get("shows") else "") for i, option in enumerate(options)], ""]
+            else:
+                lines.append(f"{row['label']}: {' / '.join(map(one, texts_of(row, item)))}  ")
+        out += ["", f"**{key}. {title_of(kind, item)}**{many}  ", *lines]
+    if len(makers) == 1:
+        out += ["", f"제안한 이: {makers.pop()}"]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
 def items_of(round_):
@@ -497,6 +572,7 @@ class Untouched(Paste):
     def __init__(self, round_):
         self.items, self.unseen, self.who, self.said_by, self.records_press = items_of(round_), [], None, None, True
         self.changed, self.covers = {"all": {"value": None, "pressed": "no", "note": "-"}}, [*self.items, "all"]
+        self.longest = True  # as if he had been shown everything, for the lengths
 
 
 class Typed(Paste):
@@ -768,37 +844,73 @@ def state_of(kind, answer, reading):
 COPIED, RETOLD = "shown: copied", "shown: retold by the one who wrote the round"  # the last entry of `given`
 
 
+SHOWN_AFTER = "추천: 답한 뒤에 보임"  # of a question with `first`, once he had answered by a press
+
+
 def not_in(round_, message):
-    """The texts that the rows say he saw and that do not stand word for word in the message he was sent, as item (fields)."""
-    def bare(text):
+    """The texts that the rows say he saw and that do not stand word for word in what he was shown, as item (fields)."""
+    def plain_(text):
         return one(re.sub(r"[*`]", "", text))
-    whole, out = bare(message), []
+    whole, out = plain_(message), []
     for key, (kind, item) in items_of(round_).items():
         fields = [row["name"] for row in rows(KIND[kind], fill="round") if (row["label"] or row["property"] == "text") and row["name"] != "by" and item.get(row["name"]) is not None
-                  and any(bare(text) not in whole for text in texts_of(row, item))]
+                  and any(plain_(text) not in whole for text in texts_of(row, item))]
         out += [f"{key} ({', '.join(fields)})"] if fields else []
     return out
 
 
-def given_of(round_, path, page_path, typed, shown_path=None):
+def of_page(text):
+    """The page as text: its questions stand in it as JSON, whose signs are read back."""
+    return re.sub(r"\\(x3c|u[0-9a-f]{4}|.)", lambda found: {"x3c": "<", "n": "\n", "t": "\t"}.get(found[1]) or (chr(int(found[1][1:], 16)) if len(found[1]) == 5 else found[1]), text)
+
+
+def askers(round_):
+    """The sessions that may have sent him the round: those that proposed it and the one that settles it."""
+    return sorted({*re.findall(r"session (\S+)", " ".join(item.get("by") or "" for _, item in items_of(round_).values())), session()[:8]} - {""})
+
+
+def was_told(round_, before):
+    """Whether one message of the model, in the record of such a session and from before his answer, holds every text."""
+    for record in [path for key in askers(round_) for path in records_of(key)]:
+        with record.open(encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                if '"assistant"' not in line or '"text"' not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                    blocks = entry["message"]["content"] if entry["type"] == "assistant" and entry["timestamp"][:19] < before[:19] else []
+                    if any(block.get("type") == "text" and not not_in(round_, block["text"]) for block in blocks):
+                        return True
+                except (ValueError, KeyError, TypeError, AttributeError):  # a line of another shape tells nothing
+                    continue
+    return False
+
+
+def given_of(round_, path, page_path, typed, shown_path, said_at):
     """The page, or the message he was sent, and the round file: where they lie and what they are, and whether what he saw was copied.
-    The page has to hold the wording he answered. Beside it the texts that the message lacks."""
-    page_file = Path(page_path) if page_path else Path(path).with_suffix(".html")
-    files = [Path(path)]
+    The page has to hold the wording he answered. Beside it, for `settle` to say, why it was not."""
+    page_file, sent = Path(page_path) if page_path else Path(path).with_suffix(".html"), Path(shown_path) if shown_path else Path(path).with_suffix(".message.md")
+    files, why = [Path(path)], ""
     if page_file.is_file():
         if digest_of(round_).encode() not in page_file.read_bytes():
             raise Refused(f"page_of_another_wording@{page_file}: it does not hold {digest_of(round_)}, the wording of the round file")
         if shown_path:
             raise Refused(f"shown_beside_a_page@--shown: he was shown {page_file}")
         files.insert(0, page_file)
+        lacking = not_in(round_, of_page(page_file.read_text(encoding="utf-8", errors="replace")))
+        copied, sent = not lacking, page_file
     elif page_path or not typed:
         raise Refused(f"page_missing@{page_file}: name the page as he was given it with --page")
-    lacking = []
-    if shown_path:
-        lacking = not_in(round_, Path(shown_path).read_text(encoding="utf-8"))
-        files.insert(0, Path(shown_path))
+    else:
+        text = sent.read_text(encoding="utf-8") if shown_path or sent.is_file() else None
+        if text is not None and text.lstrip().startswith("{"):
+            raise Refused(f"shown_is_the_round@--shown: {sent} is a round file, which nobody sent him; `interview message` writes what to send")
+        lacking, copied = not_in(round_, text) if text is not None else [], was_told(round_, said_at)
+        if text is not None and not (copied and lacking):
+            files.insert(0, sent)
+            why = f"{sent.resolve()} holds every text, but no message in the record of the session ({', '.join(askers(round_))}) does"
     return [f"{file.resolve()} sha256:{hashlib.sha256(file.read_bytes()).hexdigest()}" + (f" wording:{digest_of(round_)}" if file == Path(path) else "") for file in files] \
-        + [COPIED if len(files) > 1 and not lacking else RETOLD], lacking
+        + [COPIED if copied else RETOLD], f"not in {sent.resolve()} word for word: {', '.join(lacking)}" if lacking else why
 
 
 def beside_of(round_, given):
@@ -844,28 +956,31 @@ def rows_of(round_, paste, readings, request, who, read_by, given):
         state, own = state_of(kind, answer, reading), reading["kind"] == "own"
         if own:  # none of the options: nothing was chosen, and our default does not stand either
             answer = {**answer, "value": None, "pressed": "yes" if answer["pressed"] == "yes" else "typed"}
-        row = {"text": title}
+        row = {"text": title, "from": proposed_by(item)}
+        # The page shows what leans him only once he has pressed an option (assets/answers.js, `parts`).
+        hidden = bool(item.get("first")) and not hasattr(paste, "longest") and (answer["value"] is None or answer["pressed"] == "typed")
         if kind != "whole":
             for field in rows(KIND[kind], fill="round"):  # every field that is only carried goes this way
                 value = item.get(field["name"])
-                if field["property"] in (None, "asked", "again_of", "text", "default_answer") or value is None:
+                if field["property"] in (None, "asked", "again_of", "text", "default_answer") or value is None or (hidden and field.get("leans")):
                     continue
                 if field["property"] == "seen":
                     row.setdefault("seen", []).append(f"{field['label']}: {' / '.join(map(one, texts_of(field, item)))}")
                 else:
                     row[field["property"]] = [one(v) for v in value] if field["list"] else value
-            if unshown(KIND[kind], item):
-                row.setdefault("seen", []).append(UNSHOWN + ", ".join(field["unshown"] for field in unshown(KIND[kind], item)))
+            apart = [field.get("unshown") or field["label"] for field in rows(KIND[kind], fill="round") if field in unshown(KIND[kind], item) or (hidden and field.get("leans") and field["name"] in item)]
+            if apart:
+                row.setdefault("seen", []).append(UNSHOWN + ", ".join(apart))
             # What we recommended has a property of its own, in the form of the answer, so that the two can be compared.
             row["default_answer"] = cut(" / ".join(choice_words(kind, item, item["default"] if kind == "questions" else default_of(kind, item))), BOUND["default_answer"])
-            if item.get("first"):
-                row.setdefault("seen", []).append("추천: 답한 뒤에 보임")
+            if item.get("first") and not hidden:
+                row.setdefault("seen", []).append(SHOWN_AFTER)
             if item.get("again_of"):
                 row["again_of"] = f"{round_['id']}-{item['again_of']}"
         choice = [] if kind == "whole" else choice_words(kind, item, answer["value"])
         text = " / ".join(choice) if kind != "whole" and not own else answer["note"]
         row.update(round=round_["round"], item_kind=KIND.get(kind, kind), asked=person, choice=choice, pressed=answer["pressed"] if kind != "whole" else "yes",
-                   said_by=who or paste.said_by or NOT_KNOWN, reason="" if reading["kind"] == "picks" else answer["note"], differs=reading["differs"], adds=reading["adds"],
+                   said_by=who or paste.said_by or (asked[0] if paste.records_press and len(asked) == 1 else NOT_KNOWN), reason="" if reading["kind"] == "picks" else answer["note"], differs=reading["differs"], adds=reading["adds"],
                    reading=reading["reading"], read_by=one(read_by) if key in readings else "", given=given,
                    answer=cut(text, BOUND["answer"]) if state == "answered" else "", answered_by_request=request, state=state)
         name = f"{round_['id']}-r{round_['round']}-{key}"
@@ -915,8 +1030,9 @@ def unlike(made, stored, want):
 
 def settle(round_, text, given, request, store, place, said_by=None, dry=False, read_by=None, page_path=None, beside=None, shown_path=None):
     (paste, given), people = answer_of(round_, text, given, page_text(place, page_path)), round_.get("people") or {}
-    (lies, lacking), beside = given_of(round_, place, page_path, isinstance(paste, Typed), shown_path), beside_of(round_, beside or {})
-    faults = bound_faults(round_) + (unshown_faults(round_) if len(lies) > 2 and not shown_path else [])  # a page lies beside it
+    word = store.one("request", request)
+    (lies, why_retold), beside = given_of(round_, place, page_path, isinstance(paste, Typed), shown_path, word["fields"]["said_at"]), beside_of(round_, beside or {})
+    faults = bound_faults(round_) + (unshown_faults(round_) if page_path or Path(place).with_suffix(".html").is_file() else [])
     if faults:
         raise Refused("\n".join(faults))
     who = paste.who or (said_by if len(people) > 1 else None)
@@ -926,7 +1042,6 @@ def settle(round_, text, given, request, store, place, said_by=None, dry=False, 
     if said_by and paste.who and said_by != paste.who:
         raise Refused(f"answerer_unlike@answer: the page says {paste.who}, --said-by {said_by}")
     readings = readings_of(paste, given, read_by)
-    word = store.one("request", request)
     if word["fields"]["status"] != "current" or word["fields"]["words_verified"] is not True:
         raise Refused(f"request_not_his_word@{request}: it must be current and its words verified")
     if isinstance(paste, Typed):  # held against what the store has as his words, not against a file of ours
@@ -945,6 +1060,8 @@ def settle(round_, text, given, request, store, place, said_by=None, dry=False, 
     made = rows_of(round_, paste, readings, request, who, read_by, lies)
     for m in made.values():
         m["row"].update({name: f"{round_['id']}-{value}" if name == "again_of" else value for name, value in beside.get(m["id"], {}).items()})
+        if "asked" in beside.get(m["id"], {}) and not (who or said_by):  # an old page on which nobody said who answers
+            m["row"]["said_by"] = NOT_KNOWN
     faults = size_faults(made)
     if faults:
         raise Refused("\n".join(faults))
@@ -956,6 +1073,8 @@ def settle(round_, text, given, request, store, place, said_by=None, dry=False, 
             if before.get("again_of") and "again_of" not in m["row"]:
                 m["row"]["again_of"] = before["again_of"]
             if before.get("asked") and not people and "asked" not in beside.get(m["id"], {}):
+                if before["asked"] != m["row"]["asked"] and not said_by:
+                    m["row"]["said_by"] = NOT_KNOWN
                 m["row"]["asked"] = before["asked"]
     again = store.rows("question", [name for m in made.values() if "again_of" in m["row"] for name in earlier_names(m)])
     want, stands = {}, {}
@@ -969,8 +1088,9 @@ def settle(round_, text, given, request, store, place, said_by=None, dry=False, 
         row["asked_at"] = stored[key]["fields"]["asked_at"] if key in stored else word["fields"]["said_at"]
         before = {name: plain(value) for name, value in stored[key]["fields"].items()} if key in stored else {}
         if before:  # the same wording, or another_round had refused it: what he saw stays as it was written down
-            row.update({name: before.get(name) for name in ("text", "seen")})
-            if digests(line for line in lies if " wording:" not in line) <= digests(before.get("given") or []):
+            shown_since = SHOWN_AFTER in (row.get("seen") or []) and SHOWN_AFTER not in (before.get("seen") or [])  # of a question with `first`
+            row.update({name: before.get(name) for name in (("text",) if shown_since else ("text", "seen"))})
+            if digests(line for line in lies if " wording:" not in line) <= digests(before.get("given") or []) and (lies[-1] == RETOLD or COPIED in before["given"]):
                 row["given"] = before["given"]  # the same page, or none this time; the round file may have moved or changed since
         if row["state"] == "assumed" and earlier.get("state") in ("answered", "withdrawn"):
             stands[key] = earlier  # he left our default alone: that replaces no decision of his
@@ -1010,12 +1130,19 @@ def settle(round_, text, given, request, store, place, said_by=None, dry=False, 
     of_intent = criteria_of(store, round_["id"], word) if moved else {}
     report["waive"] = [f"{key} came from {question}, whose answer was replaced: {c['fields']['statement']}" for key, c in of_intent.items()
                        for question in rests_on(c) if question in moved and c["fields"]["state"] != "waived"]
+    # An expectation belongs to one answer: when that one is gone, whoever settles judges it and says anew what is expected.
+    held = {key: d for key, d in decisions_of(store, round_, word).items() if "question" in d["fields"]}
+    now_ = {**{key: {name: plain(value) for name, value in row["fields"].items()} for key, row in {**again, **stored}.items()}, **want, **{key: {"state": "replaced"} for key in closed}}
+    gone = [f"{key} ({plain(d['fields']['question'])}): {d['fields'].get('expected')}" for key, d in held.items()
+            if "outcome" not in d["fields"] and plain(d["fields"]["question"]) in now_ and outlived(now_[plain(d["fields"]["question"])], d)]
+    left_out = {row["name"]: [key for key, (kind, item) in paste.items.items() if KIND[kind] in row["on"] and row["name"] not in item]
+                for row in FIELDS if row.get("need") == "check" or row["name"] == "by"}
     known = {row["name"] for kind in KIND.values() for row in rows(kind, fill="round")} | {"id"}
     strange = sorted({name for _, item in paste.items.values() for name in item} - known)
     itself = sorted(set(round_) - {"id", "round", "people", *KINDS, *(["title"] if "all" in paste.changed else [])})
     out = [f"{len(made)} items of round {round_['round']}; {len(touched)} {'would be written' if dry else 'written'}, {len(want) - len(touched) - len(skipped)} stood already."]
     told = sorted({row["given"][-1] for row in want.values()} & {COPIED, RETOLD})  # of a row that stood, what was proved then
-    out += [line + (f"; not in {Path(shown_path).resolve()} word for word: {', '.join(lacking)}" if line == RETOLD and lacking else "") for line in told]
+    out += [line + (f"; {why_retold}" if line == RETOLD and why_retold else "") for line in told]
     for title, lines in (("Written", report["written"]), ("Open, to be asked again", sorted(key for key, row in want.items() if row["state"] == "open" and key not in skipped)),
                          ("Never on his screen, ask again what the design rests on", sorted(key for key, row in want.items() if row["pressed"] == "not_seen")),
                          ("Not named, left as they stand", [", ".join(key for key in paste.items if key not in paste.covers)] if len(paste.covers) < len(paste.items) and isinstance(paste, Typed) else []),
@@ -1024,19 +1151,37 @@ def settle(round_, text, given, request, store, place, said_by=None, dry=False, 
                                                                                    + (f"differs: {' / '.join(want[key]['choice'])}" if want[key]["choice"] != said(earlier) else "is the same") for key, earlier in stands.items()]),
                          ("Left alone, a later round answered them", skipped), ("Waits for the other one", report["waits"]),
                          ("Criteria made", report["criteria"]), ("Criteria to waive, by his word", report["waive"]),
+                         ("Expected of an earlier answer: judge it unclear, and say anew what is expected", gone),
+                         ("Left out of the round file, so no row says it (interview check and message ask for it)", [f"{name}: {', '.join(keys_)}" for name, keys_ in left_out.items() if keys_]),
                          ("Not carried", [f"field {name} of the round file" for name in strange] + ([f"of the round itself, kept in its file alone: {', '.join(itself)}"] if itself else [])
                           + [f"a line of the page, no words of his: {line}" for line in paste.ours] + [f"words outside the copied text: {words}" for words in paste.outside]),
-                         ("Nothing is expected yet of (interview expect)", unexpected(store, round_, word, {**{key: row["fields"] for key, row in stored.items()}, **want}) if not dry else [])):
+                         ("Nothing is expected yet of (interview expect)", unexpected(round_, held, {key: now_[key] for key in {**stored, **want}}) if not dry else [])):
         if lines:
             out += ["", f"{title}:"] + [f"- {line}" for line in lines]
     return "\n".join(out)
 
 
-def unexpected(store, round_, word, rows_):
-    """The answers of his in this round that no decision names, in one line: what is expected of them nobody has said."""
-    named = {plain(d["fields"]["question"]) for d in store.search("decision", {"eq": ["intent", {**word["id"], "object_type": "intent", "native_key": round_["id"]}]}).values() if "question" in d["fields"]}
+def decisions_of(store, round_, word):
+    return store.search("decision", {"eq": ["intent", {**word["id"], "object_type": "intent", "native_key": round_["id"]}]})
+
+
+def unexpected(round_, held, rows_):
+    """The answers of his in this round of which nobody has said what is expected, in one line."""
+    named = {plain(d["fields"]["question"]) for d in held.values() if not outlived(rows_.get(plain(d["fields"]["question"]), {"state": "replaced"}), d)}
     left = [key.removeprefix(f"{round_['id']}-") for key, row in rows_.items() if row["state"] == "answered" and row["item_kind"] in ("question", "proposal") and key not in named]
     return [", ".join(left)] if left else []
+
+
+def answer_mark(row):
+    """Names the answer that a row holds, without a word of it: a decision is not restricted."""
+    return "answer " + hashlib.sha256(json.dumps(said(row), ensure_ascii=False).encode()).hexdigest()[:8]
+
+
+def outlived(row, decision):
+    """Why an expectation is not one of the answer that stands now; empty when it is. One written by hand names no answer."""
+    gone = {"replaced": "the item was asked again", "open": "the item is open again", "withdrawn": "his words made the item pointless"}.get(row["state"])
+    marked = re.search(r"\banswer [0-9a-f]{8}\b", decision["fields"].get("basis") or "")
+    return gone or ("another one stands now" if marked and marked[0] != answer_mark(row) else "")
 
 
 def day(option, text, end):
@@ -1071,7 +1216,8 @@ def expect(store, question, parts):
     if len(expected.encode()) > 600:
         raise Refused(f"too_long@expected: {len(expected.encode())} bytes, the store holds 600")
     his_ = fields["state"] == "answered"
-    content = hashlib.sha256(json.dumps([question, expected, end]).encode()).hexdigest()
+    mark = answer_mark(fields)
+    content = hashlib.sha256(json.dumps([question, mark, expected, end]).encode()).hexdigest()
     if not session():
         raise Refused("session_unknown@CLAUDE_CODE_SESSION_ID: a decision names the session that recorded it")
     like = asked["id"]
@@ -1079,7 +1225,7 @@ def expect(store, question, parts):
         "decision": {**like, "object_type": "decision", "native_key": f"{question}-expected-{content[:8]}"}, "question": like, "intent": {**like, "object_type": "intent", "native_key": fields["intent"]},
         "kind": "owner_choice" if his_ else "choice_where_silent", "statement": f"{'His choice' if his_ else 'Our default, which he left alone,'} in {question}; the question holds the options and the choice.",
         "reason": "His own words stand in the question." if fields.get("reason") else "He gave none." if his_ else "He was silent.",
-        "basis": f"{question}, answered by {fields['answered_by_request']}" if fields.get("answered_by_request") else question, "session": session()[:64], "expected": expected, "due_at": end}}])
+        "basis": f"{question}, {mark}" + (f", answered by {fields['answered_by_request']}" if fields.get("answered_by_request") else ""), "session": session()[:64], "expected": expected, "due_at": end}}])
     return f"{result['outcome']}: {question}-expected-{content[:8]}, to be judged after {end}: {expected}"
 
 
@@ -1105,7 +1251,7 @@ def action(round_, key, row, like, old, closes, request):
     a run that broke goes on and a correction back to an earlier answer is no repetition."""
     def ref(object_type, name):
         return {**like, "object_type": object_type, "native_key": name}
-    parameters = {**row, "question": ref("question", key), "intent": ref("intent", round_["id"]), "from": "interview",
+    parameters = {**row, "question": ref("question", key), "intent": ref("intent", round_["id"]),
                   "answered_by_request": ref("request", plain(row["answered_by_request"]))}
     if "adds" in row:
         parameters["adds"] = [ref("request", name) for name in row["adds"] or []]
@@ -1198,9 +1344,10 @@ def thread(store, question, stores):
     """What became of an answer, read now. Nothing of it is stored: the use is in the log of the store where the act is done."""
     asked = store.one("question", question)
     fields = {name: plain(value) for name, value in asked["fields"].items()}
+    stands_ = dict(fields)  # what is printed below is taken out of `fields`
     out = [f"{question}: {fields['state']}", f"question: {fields['text']}"]
     if fields.get("round"):
-        out.append(f"round {fields['round']}, {fields['item_kind']}, asked of {fields['asked']}, filled in by {fields.get('said_by') or NOT_KNOWN}")
+        out.append(f"round {fields['round']}, {fields['item_kind']}, asked of {fields['asked']}, proposed by {fields['from']}, filled in by {fields.get('said_by') or NOT_KNOWN}")
         out.append(f"answered at {fields['answered_at']}, by {fields['answered_by_request']}")
         if fields.get("pressed") == "not_seen":
             out.append("he never had it on his screen: this is no answer of his")
@@ -1223,11 +1370,12 @@ def thread(store, question, stores):
     if fields["state"] == "answered" and not asked["fields"].get("reason"):
         out.append("he gave no reason")
     expectations = store.linked("question", question, "question_decisions")
-    if not expectations:
+    if all(outlived(stands_, one_) for one_ in expectations.values()):
         out.append("nothing is expected of this answer yet: interview expect QUESTION ...")
     for key, one_ in expectations.items():
+        earlier = outlived(stands_, one_)
         d = {name: plain(value) for name, value in one_["fields"].items()}
-        out += ["", f"expected, {key}:", f"  {d.get('expected')}", f"  outcome: {d['outcome']}, {d['outcome_at']}: {d.get('outcome_note')}" if d.get("outcome") else f"  outcome: not judged yet, due {d.get('due_at') or NOT_KNOWN}", ""]
+        out += ["", f"expected, {key}:", *([f"  made for an earlier answer: {earlier}"] if earlier else []), f"  {d.get('expected')}", f"  outcome: {d['outcome']}, {d['outcome_at']}: {d.get('outcome_note')}" if d.get("outcome") else f"  outcome: not judged yet, due {d.get('due_at') or NOT_KNOWN}", ""]
     for key, later in store.linked("question", question, "question_asked_again").items():
         out.append(f"asked again: {key}, {later['fields']['state']}")
     found = store.linked("question", question, "question_criteria")
@@ -1285,6 +1433,7 @@ def arguments(argv):
     verb("form")
     verb("check", "round")
     verb("page", "round", "design")
+    verb("message", "round", by={})
     verb("read", "round", "answer")
     verb("settle", "round", "answer", request={"required": True}, readings={}, read_by={}, page={}, said_by={}, beside={}, shown={}, dry_run={"action": "store_true"}, **at)
     verb("criterion", "questions", statement={}, check={}, use={}, add_to={}, **at)
@@ -1306,6 +1455,10 @@ def main(argv):
         elif args.verb == "page":
             round_ = load(args.round, proof=True)
             print(page(round_, text(args.design)) if args.design else plain_page(round_))
+        elif args.verb == "message":
+            sent = message(load(args.round, proof=True, sent=True, by=args.by))
+            Path(args.round).with_suffix(".message.md").write_text(sent + "\n", encoding="utf-8")
+            print(sent)
         elif args.verb == "read":
             print(read(load(args.round), text(args.answer), page_text(args.round)))
         elif args.verb == "settle":

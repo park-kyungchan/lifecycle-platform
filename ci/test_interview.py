@@ -101,6 +101,8 @@ class Check(Case):
             "now_malformed@questions/1-1": lambda r: r["questions"][0].update(now=2),
             "now_malformed@questions/1-2": lambda r: r["questions"][1].update(now="a way of old"),
             "against_missing@questions/1-4": lambda r: r["questions"][3].pop("against"),
+            **{f"against_missing@questions/{i + 1}"[:-1] + f"1-{i + 1}": lambda r, i=i, value=value: r["questions"][i].update(against=value) for i, value in enumerate((" ", "None", "없음"))},
+            "against_missing@questions/1-4: ": lambda r: r["questions"][3].update(against="none found in "),
             "not_shown_on_a_page@questions/1-1: because": lambda r: r["questions"][0].update(because=None),
             "not_shown_on_a_page@questions/1-2: against": lambda r: r["questions"][1].update(against=None),
             "not_shown_on_a_page@questions/1-3: now": lambda r: r["questions"][2].update(now=None),
@@ -299,24 +301,63 @@ console.log(JSON.stringify([Interview.changes(), Interview.pressed('1-1'), Inter
         self.assertIn("추천에 반대되는 점: what speaks against it", made[f"{self.form['id']}-r1-1-4"]["row"]["seen"])
 
     # spec: specs/ap/interview.md#R37
-    def test_he_reads_in_words_that_nobody_found_anything_against_it(self):
-        said, design = "이 안에 반대되는 점을 아무도 찾지 못했습니다", self.dir / "design.html"
+    def test_he_reads_in_words_that_nobody_found_anything_against_it_and_where(self):
+        said, design = "이 안에 반대되는 점을 아무도 찾지 못했습니다 (찾아본 곳: palantir/docs)", self.dir / "design.html"
         design.write_text("<!-- interview -->", encoding="utf-8")
-        for value in ("", " ", "nothing", "None", "없음"):
-            with self.subTest(value):
-                path = self.round(lambda r: [q.update(against=value) for q in r["questions"]])
-                self.assertEqual(run("check", path)[::2], (0, ""))
-                self.assertEqual({q["against"] for q in json.loads(path.read_text(encoding="utf-8"))["questions"]}, {value})
-                self.assertEqual(run("page", path, design)[0], 0)
-                round_ = MODULE.load(path)
-                self.form = round_
-                shown = json.loads(self.node("console.log(JSON.stringify(Interview.parts('1-1').filter(p => p.name === 'against').map(p => [p.text, p.value])));"))
-                self.assertEqual(shown, [[said, said]])
-                self.assertNotIn("against", json.loads(self.node("console.log(JSON.stringify(Interview.parts('1-4').map(p => p.name)));")))
-                made = MODULE.rows_of(round_, MODULE.Untouched(round_), {}, "", None, None, [])
-                self.assertIn(f"추천에 반대되는 점: {said}", made[f"{round_['id']}-r1-1-1"]["row"]["seen"])
+        path = self.round(lambda r: [q.update(against="none found in palantir/docs") for q in r["questions"]])
+        self.assertEqual(run("check", path)[::2], (0, ""))
+        self.assertEqual({q["against"] for q in json.loads(path.read_text(encoding="utf-8"))["questions"]}, {"none found in palantir/docs"})
+        self.assertEqual(run("page", path, design)[0], 0)
+        self.form = round_ = MODULE.load(path)
+        shown = json.loads(self.node("console.log(JSON.stringify(Interview.parts('1-1').filter(p => p.name === 'against').map(p => [p.text, p.value])));"))
+        self.assertEqual(shown, [[said, said]])
+        self.assertNotIn("against", json.loads(self.node("console.log(JSON.stringify(Interview.parts('1-4').map(p => p.name)));")))
+        made = MODULE.rows_of(round_, MODULE.Untouched(round_), {}, "", None, None, [])
+        self.assertIn(f"추천에 반대되는 점: {said}", made[f"{round_['id']}-r1-1-1"]["row"]["seen"])
         for value in ("nothing but its price", "none.", "없음 (값만 빼고)"):  # his reader judges these, no program
             self.assertEqual(MODULE.load(self.round(lambda r: r["questions"][0].update(against=value)))["questions"][0]["against"], value)
+
+    # spec: specs/ap/interview.md#R40
+    def test_the_message_holds_every_text_that_a_row_will_say_he_saw_and_nothing_else(self):
+        def change(r):
+            r.update(title="The <tea> room", whole="two *rooms*")
+            r["questions"].pop()
+            r["questions"][0].update(because=None, against=None, now="none")
+            r["questions"][1].update(against="none found in two books", now=[0, 1])
+        path = self.round(change)
+        status, out, err = run("message", path)
+        self.assertEqual(status, 0, err)
+        written = self.dir / "r1.message.md"
+        self.assertEqual(written.read_text(encoding="utf-8"), out)
+        round_ = MODULE.load(path)
+        self.assertEqual({item["by"] for kind in MODULE.KINDS for item in round_[kind]}, {PROPOSER})
+        self.assertEqual(MODULE.not_in(round_, out), [])
+        first = out.split("**1-1. ")[1].split("**1-2. ")[0]
+        self.assertFalse([label for label in ("추천하는 까닭", "반대되는 점", "null", "None", "보여 드리지") if label in first], first)
+        self.assertIn("- a. one (추천): what follows from one\n- b. other: what follows from other\n", first)
+        self.assertIn("- a. a (추천) (지금까지): what follows from a\n", out)
+        self.assertIn("찾지 못했습니다 (찾아본 곳: two books)", out)
+        self.assertIn(f"제안한 이: {PROPOSER}", out)
+        # Each of these is refused, and no message is written for it.
+        for code, change_ in (("first_needs_a_page@questions/1-4", lambda r: None), ("against_missing@questions/1-1", lambda r: (r["questions"].pop(), r["questions"][0].update(against=""))),
+                              ("design_needed@questions/1-3", lambda r: (r["questions"].pop(), r["questions"][2].update(default=["b", "a"]))), ("counsel_missing@claude", lambda r: (r["questions"].pop(), r["counsel"].pop("claude")))):
+            written.unlink(missing_ok=True)
+            status, out, err = run("message", self.round(change_))
+            self.assertEqual((status, out, written.exists()), (1, "", False))
+            self.assertIn(code, err)
+
+    # spec: specs/ap/interview.md#R40
+    def test_the_message_names_the_one_who_proposed_and_not_the_one_who_runs_it(self):
+        def change(r):
+            r["questions"].pop()
+            r.update(people={"owner": "the owner"})
+        for by, said in ((SESSION[:8], PROPOSER), ("owner", "the owner (owner)")):
+            path = self.round(change)
+            self.assertEqual(run("message", path, "--by", by)[0], 0)
+            self.assertEqual({item["by"] for kind in MODULE.KINDS for item in MODULE.load(path)[kind]}, {said})
+        status, _, err = run("message", self.round(change), "--by", "somebody")
+        self.assertEqual(status, 1)
+        self.assertIn("proposer_unknown@", err)
 
     # spec: specs/ap/interview.md#R9
     def test_words_beside_a_default_that_he_did_not_press_are_not_his_tick(self):
