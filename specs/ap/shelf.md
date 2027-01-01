@@ -87,7 +87,7 @@ Setting `AP_SHELF_STATE` overrides the state directory (default `/var/lib/agent-
 
 ## Why 30 days, and why Claude Code keeps 365
 
-The owner decided on 2026-12-31 at 08:22Z that records of talks and papers of runs leave this server after 30 days and that Drive keeps them for good (request `act-rq-f27cf90d`): "Drive는 계속 보관해야지? 서버쪽만 30일" (Drive must keep on holding it, right? Only the server side 30 days).
+The owner decided on 2026-12-31 at 08:23Z that records of talks and papers of runs leave this server after 30 days and that Drive keeps them for good (request `act-rq-783d1309f84c3fbbd381b11a0b64e4c3`): "Drive는 계속 보관해야지? 서버쪽만 30일" (Drive must keep on holding it, right? Only the server side 30 days).
 The two lists name most directories of the academy, of Studio and of the phone, so without (b) of R25 nearly every talk of that work would stay here for ever.
 The lists hold everything else as before: the row `work`, `ap-archive` and `ap-place`.
 `cleanupPeriodDays` in Claude Code's settings stays 365 all the same: Claude Code deletes old sessions at a start without asking whether a copy exists, so with 30 it would delete what no copy holds yet (a unit held back by a held path, a hold or a failed pass).
