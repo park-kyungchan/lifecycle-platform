@@ -59,7 +59,7 @@ button.main { background: var(--ink); color: var(--paper); }
 (() => {
   const el = (tag, set = {}, ...kids) => { const n = document.createElement(tag); for (const [k, v] of Object.entries(set)) k in n ? n[k] = v : n.setAttribute(k, v); n.append(...kids.filter(k => k !== null)); return n; };
   const { round } = Interview, page = document.getElementById('page'), redraw = [];
-  const list = value => [].concat(value || []);
+  const list = value => value === undefined || value === null || value === '' ? [] : [].concat(value);  // 0 is the first option
   document.title = round.title;
 
   // Who is answering: asked once, and only when the round has more than one person.
@@ -132,8 +132,9 @@ button.main { background: var(--ink); color: var(--paper); }
       box.hidden = !Interview.asks(id);
       box.classList.toggle('his', pressed || !!note);
       parts.replaceChildren(...Interview.parts(id).filter(p => !(item.options && ['options', 'default'].includes(p.name))).flatMap(p => [el('dt', {}, p.label), el('dd', {}, p.text)]));
-      state.replaceChildren(pressed ? el('b', {}, '✔ 직접 고르셨습니다.') : open ? el('span', { className: 'must' }, '꼭 답해 주세요. 답하시면 저희 추천을 보여 드립니다.')
-        : note ? '고르지는 않고 말만 덧붙이셨습니다.' : '그대로 두면 추천대로 합니다.');
+      const none = pressed && Array.isArray(Interview.get(id)) && !Interview.get(id).length;
+      state.replaceChildren(pressed ? el('b', {}, none ? '✔ 아무것도 고르지 않은 것으로 답하셨습니다. 추천대로 하시려면 ‘고른 것 지우기’를 눌러 주세요.' : '✔ 직접 고르셨습니다.') : open ? el('span', { className: 'must' }, '꼭 답해 주세요. 답하시면 저희 추천을 보여 드립니다.')
+        : note ? '고르지는 않으셨습니다. 적어 주신 말이 추천과 다르면 추천대로 하지 않고 다시 여쭙겠습니다.' : '그대로 두면 추천대로 합니다.');
       back.hidden = !pressed;
     });
     return box;
@@ -151,7 +152,8 @@ button.main { background: var(--ink); color: var(--paper); }
   }
 
   page.append(el('h1', {}, round.title), el('p', {}, round.whole),
-    el('p', { className: 'soft' }, '생각이 다른 곳만 고르시면 됩니다. 손대지 않은 것은 추천대로 합니다. 다 보신 뒤 아래 단추로 복사해서 대화창에 붙여 넣어 주세요.'));
+    el('p', { className: 'soft' }, ((round.questions || []).some(q => q.first) ? '‘꼭 답해 주세요’라고 적힌 질문에는 꼭 답해 주세요. 나머지는 생각이 다른 곳만' : '생각이 다른 곳만')
+      + ' 고르시면 되고, 손대지 않은 것은 추천대로 합니다. 다 보신 뒤 아래 단추로 복사해서 대화창에 붙여 넣어 주세요.'));
   for (const [title, lines] of [['이미 정한 것', round.settled], ['이 질문들의 근거', round.basis], ['다른 의견을 듣고 바꾼 것', round.changed]])
     if (list(lines).length) page.append(el('details', { open: title === '이미 정한 것' }, el('summary', {}, title), el('ul', {}, ...list(lines).map(line => el('li', {}, line)))));
   const who = people();
@@ -165,12 +167,12 @@ button.main { background: var(--ink); color: var(--paper); }
   copy.onclick = async () => {
     if (needsWho()) { who.scrollIntoView(); who.querySelector('input').focus(); return; }
     const done = await Interview.copy(field);
-    told = done ? ' 복사했습니다. 대화창에 붙여 넣어 주세요.' : ' 복사가 막혀 있습니다. 아래 칸의 글을 직접 복사해 주세요.';
+    told = done ? ' 복사했습니다. 대화창에 붙여 넣어 주세요.' : ' 자동 복사가 막혀 있습니다. 컴퓨터에서는 지금 Ctrl+C(맥은 ⌘C)를 누르세요. 휴대폰에서는 아래 글을 길게 눌러 ‘모두 선택’, ‘복사’를 차례로 누르세요. 그다음 대화창에 붙여 넣어 주세요.';
     counted();
   };
   function counted() {
-    const open = Interview.open().length, n = Interview.changes().length;
-    count.textContent = needsWho() ? '먼저 위에서 답하는 분을 골라 주세요.' : n + '개를 고르거나 덧붙이셨습니다.' + (open ? ' 꼭 답할 것이 ' + open + '개 남았습니다.' : '') + told;
+    const open = Interview.open(), n = Interview.changes().length;
+    count.textContent = needsWho() ? '먼저 위에서 답하는 분을 골라 주세요.' : n + '개를 고르거나 덧붙이셨습니다.' + (open.length ? ' 꼭 답해 주실 질문이 남았습니다: ' + open.join(', ') + '.' : '') + told;
   }
   Interview.on(() => { told = ''; field.hidden = true; redraw.forEach(fn => fn()); counted(); });
 })();

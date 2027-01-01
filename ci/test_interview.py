@@ -174,6 +174,7 @@ class Read(Case):
             "answer_to_another_wording": self.answer(count=0, digest="0" * 8).read_text(),
             "answer_without_head": "1-1 other",
             "unknown_item@9-9": self.answer("#9-9 x").read_text(),
+            "unknown_item@look": self.answer("#1-1 x", "  → (2) other", "  덧붙임: his note", "#look a mood", "  덧붙임: of something else").read_text(),
             "answer_cut": self.answer("#1-1 x", "  → (2) other", count=2).read_text(),
             "answer_cut@answer: the last line": self.answer("#1-1 x", "  → (2) other", "  덧붙임: half a").read_text().replace("[답 끝]", ""),
             "answer_unreadable@1-1": self.answer("#1-1 x", "  → (3) none").read_text(),

@@ -298,7 +298,7 @@ class Paste:
                     self.unseen += line.split() if part == "화면에서 보지 않음" else []
                 else:
                     key, part = his(line)
-            elif started and started.group(1) not in parts and part != "note":
+            elif started and started.group(1) not in parts:
                 raise Refused(f"unknown_item@{started.group(1)}: not in this round")
             elif key is None:
                 key, part = his(line)
