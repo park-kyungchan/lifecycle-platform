@@ -1,9 +1,9 @@
 {
  "about": "Written by ontology/contract/build.ts from ontology/contract/question.ts; change that file, never this one.",
  "sha256": {
-  "ontology/contract/question.ts": "b00b3ae7dbadd4fcb28a61f61103e888e3f52a9ed7fc15bb7981e82346182938",
-  "ontology/contract/build.ts": "0f2fe16e33f7805bbba3327b55c1131c5ac41d81dd465152d4bc5a5a7d94df83",
-  "content/skills/interview/assets/fields.json": "82cedd805bf5a413b66012409687e38db7a24927dc09c8c28c06ff298727e0da",
+  "ontology/contract/question.ts": "799bfadb8d2b5e5706a594d884d05c17c2cf78a07866da4a62a20e8515d6298f",
+  "ontology/contract/build.ts": "c75b6500b06fb4e2727363d750a4d6a8b930f3a959ca49fd6a9bc8974d5b3a54",
+  "content/skills/interview/assets/fields.json": "c831da9ba93037cac43c1434419bdde150f7e17e6143ce046017849e108ded33",
   "ontology/README.md#built": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "ontology/work.schema.json#/object_types/question": "a72db9dc42e1d406d3c8159cb68ee23ca532f0c162f2484c3aa0ca6fa5b587ff",
   "ontology/work.schema.json#/value_types/question_state": "dd8f0df45c037b61b1b177cf8db26e31eba7f0010dcb7e2e3dc97dd54727fabc",

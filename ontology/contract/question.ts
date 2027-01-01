@@ -1,7 +1,6 @@
 /**
  * The one definition of an item of an interview round: what the round file holds, what the page shows, what the store keeps.
  * This head is all that you need to add, change or take out a field.
- *
  * ADD A FIELD
  *   1. Write one row into FIELDS below; its place is its place on the page. `since` is the next free version of the work
  *      schema (one more than `version` in ontology/work.schema.json), unless that version is not merged yet.
@@ -30,6 +29,7 @@
  *   need        true: every round has it. "check": `interview check` alone asks for it. "design": the same, for design and plan.
  *   option      true: its value is the index of an option, or a list of them; `none` says the words for the value "none".
  *   empty       what he reads where the maker left it empty or wrote only nothing, none or 없음; leaving the member out is no value.
+ *   unshown     its value may be null in a round asked by message: it was not shown to him. The words by which `seen` names it then.
  *   leans       true: it leans him, so a question to answer first hides it until he has answered.
  *
  * WHAT A FIELD CANNOT DO HERE
@@ -41,7 +41,7 @@
 export type Kind = "question" | "proposal" | "criterion" | "whole";
 export type Row = {
   on: Kind[]; name: string | null; property: string | null; type?: unknown; max?: number; restricted?: true | string;
-  label: string | null; fill: "round" | "answer" | "reading" | "program"; need?: true | "check" | "design"; option?: true; none?: string; empty?: string; leans?: true; example?: unknown;
+  label: string | null; fill: "round" | "answer" | "reading" | "program"; need?: true | "check" | "design"; option?: true; none?: string; empty?: string; unshown?: string; leans?: true; example?: unknown;
   description: string; since: number;
 };
 
@@ -77,11 +77,11 @@ export const FIELDS: Row[] = [
     description: "What follows from each option, in the order of the options.", since: 66 },
   { on: ["question"], name: "default", property: "default_answer", type: "string", max: 1200, restricted: true, label: "추천", fill: "round", option: true, leans: true, example: 0,
     description: DEFAULT, since: 42 },
-  { on: ["question"], name: "because", property: "seen", label: "추천하는 까닭", fill: "round", leans: true, example: "why we recommend it",
+  { on: ["question"], name: "because", property: "seen", label: "추천하는 까닭", fill: "round", leans: true, unshown: "추천하는 까닭", example: "why we recommend it",
     description: "Our reason for the recommendation.", since: 66 },
-  { on: ["question"], name: "against", property: "seen", label: "추천에 반대되는 점", fill: "round", need: "check", leans: true, empty: "이 안에 반대되는 점을 아무도 찾지 못했습니다", example: "what speaks against it",
+  { on: ["question"], name: "against", property: "seen", label: "추천에 반대되는 점", fill: "round", need: "check", leans: true, empty: "이 안에 반대되는 점을 아무도 찾지 못했습니다", unshown: "반대되는 점", example: "what speaks against it",
     description: "What speaks against the option we recommend: its cost, or when the other one is better. Empty when nobody found anything.", since: 66 },
-  { on: ["question"], name: "now", property: "seen", label: "지금까지는", fill: "round", need: "check", option: true, none: "따로 정해 둔 것이 없었습니다", example: 1,
+  { on: ["question"], name: "now", property: "seen", label: "지금까지는", fill: "round", need: "check", option: true, none: "따로 정해 둔 것이 없었습니다", unshown: "지금까지의 방식", example: 1,
     description: "Which option is today's way, by its index, or \"none\"; of a question without options the value until now.", since: 66 },
   { on: ITEMS, name: "by", property: "seen", label: "제안한 이", fill: "round",
     description: "Who proposes: `interview check` and `page` write the model and the session that asks; a key of `people` names a person.", since: 66 },

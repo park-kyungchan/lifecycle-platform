@@ -30,7 +30,9 @@
                                           names the answers that an existing criterion rests on, beside those it names already
   interview expect QUESTION --counted TEXT --until-now TEXT --from DAY --until DAY --least N --right-if TEXT
                                           keeps what is expected of an answer: what is counted, its value until now (or "not known"), from when,
-                                          until when, below how many cases the answer is not known, and which result would show it right
+                                          until when, below how many cases it is not known, and which result would show it right; any other
+                                          result was wrong, so it is judged held, failed, or below N unclear.
+                                          N counts the cases looked at, not the faults found: "no fault in 100 lines" has N = 100
   interview thread QUESTION               prints what became of an answer: what he saw, options, choice, words, what is expected and what came, criteria
                                           and use (changes: once a review names criteria)
 
@@ -141,6 +143,19 @@ def signed(round_):
         elif item["by"] in people:
             item["by"], wrote = f"{one(people[item['by']])} ({item['by']})", True
     return wrote
+
+
+UNSHOWN = "보여 드리지 않은 것: "  # the one entry of `seen` that he did not see
+
+
+def unshown(kind, item):
+    """The fields that say null: they were not shown to him. Left out is not null, and empty is not either (spoken)."""
+    return [row for row in rows(kind, fill="round") if row.get("unshown") and row["name"] in item and item[row["name"]] is None]
+
+
+def unshown_faults(round_):
+    return [f"not_shown_on_a_page@{kind}/{item.get('id')}: {', '.join(row['name'] for row in missing)}: null says that it was not shown to him, and a page shows it"
+            for kind in KINDS for item in round_.get(kind) or [] for missing in [unshown(KIND[kind], item)] if missing]
 
 
 def spoken(round_):
@@ -257,6 +272,7 @@ def length_faults(round_, place):
 
 
 CHECK_MAX = 800  # criterion.check
+TYPED_MOST = 300  # bytes of his typed message in a thread
 
 
 def check_of(item):
@@ -284,12 +300,15 @@ def proof_faults(round_, folder):
             faults.append(f"counsel_missing@{family}: its answer file beside the round, or 'none: <reason>'")
     if not came and not any(fault.startswith("counsel_missing") for fault in faults):
         faults.append("counsel_missing@round: at least one family must have answered")
+    faults += unshown_faults(round_)
     persons = {f"{one(words)} ({key})" for key, words in (round_.get("people") or {}).items()}
     for kind in KINDS:
         for item in round_.get(kind) or []:
             place = f"{kind}/{item.get('id')}"
             for row in rows(KIND[kind], need="check"):
                 value = item.get(row["name"])
+                if row in unshown(KIND[kind], item):
+                    continue
                 if value is None or (isinstance(value, str) and not value.strip() and not row.get("empty")):
                     faults.append(f"{row['name']}_missing@{place}: every question of a new round says it (interview form)")
                 elif row.get("option") and not (row.get("none") and value == "none") and item.get("options") is not None and not option_of(item, value):
@@ -809,6 +828,8 @@ def rows_of(round_, paste, readings, request, who, read_by, given):
                     row.setdefault("seen", []).append(f"{field['label']}: {' / '.join(map(one, texts_of(field, item)))}")
                 else:
                     row[field["property"]] = [one(v) for v in value] if field["list"] else value
+            if unshown(KIND[kind], item):
+                row.setdefault("seen", []).append(UNSHOWN + ", ".join(field["unshown"] for field in unshown(KIND[kind], item)))
             # What we recommended has a property of its own, in the form of the answer, so that the two can be compared.
             row["default_answer"] = cut(" / ".join(choice_words(kind, item, item["default"] if kind == "questions" else default_of(kind, item))), BOUND["default_answer"])
             if item.get("first"):
@@ -869,7 +890,7 @@ def unlike(made, stored, want):
 def settle(round_, text, given, request, store, place, said_by=None, dry=False, read_by=None, page_path=None, beside=None):
     (paste, given), people = answer_of(round_, text, given, page_text(place, page_path)), round_.get("people") or {}
     lies, beside = given_of(round_, place, page_path, isinstance(paste, Typed)), beside_of(round_, beside or {})
-    faults = bound_faults(round_)
+    faults = bound_faults(round_) + (unshown_faults(round_) if len(lies) > 1 else [])  # a page lies beside it
     if faults:
         raise Refused("\n".join(faults))
     who = paste.who or (said_by if len(people) > 1 else None)
@@ -1017,8 +1038,8 @@ def expect(store, question, parts):
         raise Refused(f"question_not_decided@{question}: {fields['state']}, pressed: {fields.get('pressed') or NOT_KNOWN}; an open item, or one he never saw, is no answer")
     if fields["state"] == "assumed" and fields.get("again_of") and store.one("question", fields["again_of"])["fields"]["state"] in ("answered", "withdrawn"):
         raise Refused(f"question_not_decided@{question}: he left our default alone, and what he decided in {fields['again_of']} holds")
-    expected = (f"Counted: {parts['counted']}. Until now: {parts['until_now']}. From {parts['from']} until {parts['until']}. Right if: {parts['right_if']}. "
-                f"Fewer than {parts['least']} cases: not known.")
+    expected = (f"Counted: {parts['counted']}. Until now: {parts['until_now']}. From {parts['from']} until {parts['until']}. "
+                f"Fewer than {parts['least']} cases looked at: not known. Right if: {parts['right_if']}. Otherwise it was wrong.")
     if len(expected.encode()) > 600:
         raise Refused(f"too_long@expected: {len(expected.encode())} bytes, the store holds 600")
     his_ = fields["state"] == "answered"
@@ -1160,11 +1181,16 @@ def thread(store, question, stores):
         name = row["property"]
         if name and row.get("list") is not None and name not in ("text", "answer", "round", "item_kind", "asked", "said_by", "answered_by_request") and fields.get(name) not in (None, [], ""):
             value = fields.pop(name)
+            hidden = [line for line in value if line.startswith(UNSHOWN)] if name == "seen" else []
+            value = [line for line in value if line not in hidden] if hidden else value
             out.append(f"{name}: {' / '.join(map(str, value)) if isinstance(value, list) else value}")
+            out += [f"not shown to him: {line.removeprefix(UNSHOWN)}" for line in hidden]
     if not fields.get("round") and fields.get("answer"):
         out.append(f"answer: {fields['answer']}")
     elif own:
         out.append(f"none of the options was taken; his own words: {fields['answer']}")
+    if asked["fields"].get("pressed") == "typed" and not asked["fields"].get("reason"):
+        out.append(typed_words(store, plain(asked["fields"]["answered_by_request"])))
     if fields["state"] == "answered" and not asked["fields"].get("reason"):
         out.append("he gave no reason")
     expectations = store.linked("question", question, "question_decisions")
@@ -1185,6 +1211,15 @@ def thread(store, question, stores):
         out += ["  change: not recorded yet; changes and their installation are shown here once a review names the criteria that its change serves",
                 "  use: " + use_of(c.get("use_action"), c["added_at"], store, stores)]
     return "\n".join(out)
+
+
+def typed_words(store, request):
+    """His message as he typed it, read now: a short word that only chose stands in no property of the item."""
+    words = store.one("request", request)["fields"]["words"]
+    size = len(words.encode())
+    if size <= TYPED_MOST:
+        return f"he typed, whole, in {request}: {flat(words)}"
+    return f"he typed {size} bytes in {request}; which part answers this was not kept, here are the first {TYPED_MOST}: {flat(cut(words, TYPED_MOST))}"
 
 
 def use_of(act, added, store, stores):

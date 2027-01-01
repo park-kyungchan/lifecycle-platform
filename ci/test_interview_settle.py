@@ -431,7 +431,7 @@ class Settle(unittest.TestCase):
         row, = self.rows("r1-Q1")
         self.assertEqual(row["seen"], ["왜 묻나: why Q1", "고르면: a blue door / a red door", "추천하는 까닭: blue is seen from afar"])
         page, file = (f"{path} sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}" for path in (self.dir / "r.html", self.dir / "r.json"))
-        self.assertEqual(row["given"], [page, f"{file} wording:{MODULE.digest_of(round_)}"])
+        self.assertEqual(row["given"], [page, f"{file} wording:{MODULE.digest_of(round_)}", "shown: copied"])
         other = self.dir / "other.html"
         other.write_text("a page of another wording", encoding="utf-8")
         self.assertIn("page_of_another_wording", self.settle(round_, pasted(round_), None, None, "--page", other, fails=True))
@@ -661,7 +661,8 @@ class Settle(unittest.TestCase):
         (key, row), = self.store.search("decision", {"eq": ["kind", "owner_choice"]}).items()
         fields = {name: MODULE.plain(value) for name, value in row["fields"].items()}
         self.assertEqual((fields["question"], fields["due_at"], fields["intent"]), (q1, "2026-06-30T23:59:59Z", INTENT))
-        self.assertEqual(fields["expected"], "Counted: guests who ask for the hours. Until now: 9 of 20 guests. From 2026-06-02 until 2026-06-30. Right if: fewer than 3 of 20 ask. Fewer than 15 cases: not known.")
+        self.assertEqual(fields["expected"], "Counted: guests who ask for the hours. Until now: 9 of 20 guests. From 2026-06-02 until 2026-06-30. Fewer than 15 cases looked at: not known. Right if: fewer than 3 of 20 ask. Otherwise it was wrong.")
+        self.assertIn("N counts the cases looked at, not the faults found", " ".join(subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "expect"], capture_output=True, text=True, timeout=60).stderr.split()))
         self.assertFalse([name for name in fields if "secret" in str(fields[name]) or "opening hours" in str(fields[name])])  # these properties are not restricted
         self.assertNotIn("r1-Q1", self.settle(tea_round(), pasted(tea_round(), ("Q1", "(2) no", "a secret of mine")), {"Q1": "same: bare"}).partition("Nothing is expected")[2])
         self.assertIn(key, [r["subject"] for r in json.loads(subprocess.run([ONT, "--sql-store", str(self.place), "fn", "sql_decisions_due"], capture_output=True, text=True, env={**ENV, "ONT_ROLE": "lead"}, timeout=60).stdout)["answer"]])
@@ -675,6 +676,84 @@ class Settle(unittest.TestCase):
             with self.assertRaises(MODULE.Refused) as refused:
                 self.apply("record_decision", decision=self.ref("decision", "by-hand"), question=self.ref("question", question_), intent=self.ref("intent", INTENT), kind="owner_choice", statement="s", reason="r", basis="b", session="t")
             self.assertIn(code, str(refused.exception))
+
+    # spec: specs/ap/interview.md#R37
+    def test_what_a_message_did_not_show_him_stands_apart_from_what_he_saw(self):
+        round_ = tea_round()
+        for index, parts in ((0, {"because": None, "against": None, "now": None}), (1, {"because": "it is cheap", "against": "", "now": [0, 2]}), (3, {"against": None, "now": "none"})):
+            round_["questions"][index].update(parts)
+        message = "1 no, 2 as recommended, 4 as recommended"
+        word = self.request(message)
+        given = {"Q1": {"choice": "(2)", "words": "1 no", "reading": "picks: no"}, "Q2": {"choice": "추천", "words": "2 as recommended", "reading": "picks: green, barley"},
+                 "Q4": {"choice": "추천", "words": "4 as recommended", "reading": "picks: Tea Room"}}
+        self.assertIn("not_shown_on_a_page@questions/Q1: because, against, now", self.settle(round_, message, given, word, fails=True))
+        self.assertEqual(self.rows(), {})
+        self.settle(round_, message, given, word, page=False)
+        seen = {key: row["seen"] for key, row in self.rows().items()}
+        self.assertIn("보여 드리지 않은 것: 추천하는 까닭, 반대되는 점, 지금까지의 방식", seen["r1-Q1"])
+        self.assertFalse([line for line in seen["r1-Q1"] if line.startswith(("추천", "지금까지는"))])
+        self.assertIn("추천에 반대되는 점: 이 안에 반대되는 점을 아무도 찾지 못했습니다", seen["r1-Q2"])  # somebody looked: that is another thing
+        self.assertFalse([line for line in seen["r1-Q2"] if "보여 드리지 않은" in line])
+        self.assertIn("보여 드리지 않은 것: 반대되는 점", seen["r1-Q4"])
+        out = self.command("thread", f"{INTENT}-r1-Q1").splitlines()
+        self.assertIn("not shown to him: 추천하는 까닭, 반대되는 점, 지금까지의 방식", out)
+        self.assertFalse([line for line in out if line.startswith("seen:") and "보여 드리지 않은" in line])
+        self.assertNotIn("not shown to him", self.command("thread", f"{INTENT}-r1-Q2"))
+
+    # spec: specs/ap/interview.md#R39
+    def test_the_program_says_whether_what_he_was_shown_is_copied_or_retold(self):
+        retold, copied = "shown: retold by the one who wrote the round", "shown: copied"
+        round_ = {**tea_round(), "proposals": [], "criteria": [], "questions": [
+            {**question("Q1", "Hours on the door?", ["yes, one line", "no"], 0), "shows": ["a guest sees it", "the door stays bare"], "because": "it saves a call", "against": None, "now": 1, "by": "claude-x-1, session 1"},
+            question("Q2", "Who pours?", ["we", "the guest"], 1)]}
+        message = "**Hours on the door?** why Q1\n  a. yes, one line (it saves\n a call): a guest sees it\n  b. `no`: the door stays bare\n\nWho pours? why Q2\n a. we b. the guest"
+        shown, given, word = self.dir / "message.md", {"Q1": {"choice": "(2)", "words": "1-b", "reading": "picks: no"}}, self.request("1-b")
+        def row():
+            return self.rows("r1-Q1")[0]["given"]
+        out = self.settle(round_, "1-b", given, word, page=False)
+        self.assertEqual((retold in out.splitlines(), row()[-1]), (True, retold))
+        for gone, place in (("the door stays bare", "Q1 (shows)"), ("it saves\n a call", "Q1 (because)"), ("Who pours?", "Q2 (ask)"), ("the guest", "Q2 (options)")):
+            shown.write_text(message.replace(gone, "something else"), encoding="utf-8")
+            out = self.settle(round_, "1-b", given, word, "--shown", shown, page=False)
+            self.assertIn(f"{retold}; not in {shown.resolve()} word for word: {place}", out.splitlines())
+            self.assertEqual(row()[-1], retold)
+        shown.write_text(message, encoding="utf-8")
+        out = self.settle(round_, "1-b", given, word, "--shown", shown, page=False)
+        self.assertIn(copied, out.splitlines())
+        self.assertEqual((row()[-1], row()[0].split(" ")[0]), (copied, str(shown.resolve())))
+        self.assertIn("보여 드리지 않은 것: 반대되는 점", self.rows("r1-Q1")[0]["seen"])
+        thread = self.command("thread", f"{INTENT}-r1-Q1").splitlines()
+        self.assertEqual([line for line in thread if line.startswith(("shown:", "not shown"))], ["not shown to him: 반대되는 점", copied])
+        self.assertFalse([line for line in thread if line.startswith("given:") and copied in line])
+        self.assertIn("0 written", self.settle(round_, "1-b", given, word, page=False))  # said without the file, it stays as it was proved
+        self.assertEqual(row()[-1], copied)
+        self.assertIn("shown_beside_a_page@--shown", self.settle(round_, "1-b", given, word, "--shown", shown, fails=True))
+        paged = tea_round(2)
+        self.assertIn(copied, self.settle(paged, pasted(paged, ("Q1", "(2) no"))).splitlines())
+        self.assertEqual(self.rows("r2-Q1")[0]["given"][-1], copied)
+
+    # spec: specs/ap/interview.md#R24
+    def test_the_thread_shows_what_he_typed_from_his_own_message(self):
+        picks = {"Q1": {"choice": "(2)", "words": "1-b.", "reading": "picks: no"}}
+        short = self.request("1-b.\n2-a.")
+        self.settle(tea_round(), "1-b.\n2-a.", picks, short, page=False)
+        before = self.changes()
+        out = self.command("thread", f"{INTENT}-r1-Q1").splitlines()
+        self.assertIn(f"he typed, whole, in {short}: 1-b. ⏎ 2-a.", out)
+        self.assertIn("he gave no reason", out)
+        self.assertEqual(self.changes(), before)
+        message = "2-b. " + "가" * 200 + " the end"
+        long = self.request(message)
+        self.settle(tea_round(), message, {"Q2": {"choice": "(2)", "words": "2-b.", "reading": "picks: black"}}, long, page=False)
+        line, = [line for line in self.command("thread", f"{INTENT}-r1-Q2").splitlines() if line.startswith("he typed")]
+        head, _, words = line.partition(": ")
+        self.assertEqual(head, f"he typed {len(message.encode())} bytes in {long}; which part answers this was not kept, here are the first 300")
+        self.assertTrue(message.startswith(words.removesuffix("…")) and 290 <= len(words.encode()) <= 300, words)
+        # Where his words are the reason or stand on the page, they are shown already.
+        self.settle(tea_round(), "1-b. I like it bare", {"Q1": {**picks["Q1"], "words": "I like it bare", "reading": "same: bare"}}, self.request("1-b. I like it bare"), page=False)
+        self.assertNotIn("he typed", self.command("thread", f"{INTENT}-r1-Q1"))
+        self.settle(tea_round(), pasted(tea_round(), ("Q1", "(2) no")))
+        self.assertNotIn("he typed", self.command("thread", f"{INTENT}-r1-Q1"))
 
     # What is expected of an answer and what came of it stand on the criterion that rests on it (DESIGN-B-5).
     # spec: specs/ap/interview.md#R24

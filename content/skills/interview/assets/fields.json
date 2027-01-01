@@ -174,6 +174,7 @@
    "list": false,
    "label": "추천하는 까닭",
    "fill": "round",
+   "unshown": "추천하는 까닭",
    "leans": true,
    "example": "why we recommend it"
   },
@@ -188,6 +189,7 @@
    "fill": "round",
    "need": "check",
    "empty": "이 안에 반대되는 점을 아무도 찾지 못했습니다",
+   "unshown": "반대되는 점",
    "leans": true,
    "example": "what speaks against it"
   },
@@ -203,6 +205,7 @@
    "need": "check",
    "option": true,
    "none": "따로 정해 둔 것이 없었습니다",
+   "unshown": "지금까지의 방식",
    "example": 1
   },
   {

@@ -236,8 +236,8 @@ const schema = schemaOf(source, version, props);
 const built = sections(last, version, FIELDS);
 const table = { about: "Written by ontology/contract/build.ts from ontology/contract/question.ts; change that file, never this one.",
   kinds: { questions: "question", proposals: "proposal", criteria: "criterion" },
-  fields: FIELDS.map(({ on, name, property, type, max, label, fill, need, option, none, empty, leans, example, restricted }) =>
-    ({ on, name, property, list: !!(type as Json)?.array, max, label, fill, need, option, none, empty, leans, example, restricted: property && type !== undefined ? restricted === true : undefined })) };
+  fields: FIELDS.map(({ on, name, property, type, max, label, fill, need, option, none, empty, unshown, leans, example, restricted }) =>
+    ({ on, name, property, list: !!(type as Json)?.array, max, label, fill, need, option, none, empty, unshown, leans, example, restricted: property && type !== undefined ? restricted === true : undefined })) };
 const files: Record<string, string> = {
   [SCHEMA]: JSON.stringify(schema, null, 1) + "\n",
   [TABLE]: JSON.stringify(table, null, 1) + "\n",
