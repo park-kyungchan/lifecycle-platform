@@ -1,6 +1,6 @@
 # Recover the host on a bare machine
 
-Status: **followed by a stranger on 2027-01-01 on an empty machine with invented stores: steps 1, 3 to 10 and 13 as written in 10 minutes; the delivery of step 14 was refused; 2, 11, 12 and the real sizes still not shown**.
+Status: **followed by a stranger on 2027-01-01 on an empty machine with invented stores: steps 1, 3 to 10 and 13 as written in 10 minutes; the delivery of step 14 was refused; 2, 11, 12 and the real sizes still not shown; steps 1, 7, 9, 10 and 13 changed since**.
 - **OWNER (before step 1):** new Ubuntu 24.04 VM (2+ CPU, 8 GB RAM, 100 GB disk; in this Google project a VM gets no outside address: create it with `--no-address` and reach it by `gcloud compute ssh --tunnel-through-iap` with OS Login); remove the old node in Tailscale; revoke the old host's GitHub, Google, Anthropic, and Cloudflare tokens. **Prove that the old host is off** (its panel says stopped) before step 11: two hosts that both write make two "newest" backups. If the provider has an image of the old host, **nobody starts it**: it would wake every timer, and its old data would become the newest backup and the newest copies. No way to use one is written yet.
 
 ## Steps 1-5: fetch and verify the newest hot backup
@@ -42,9 +42,11 @@ W=$(umask 077 && mktemp -d /dev/shm/r.XXXXXX)
 )
 ```
 Reset after a partial failure in steps 6-8 (known-new machine only): `test ! -e /usr/local/bin/ont && python3 -I -B scripts/ap-pg undo --remove-data --confirm && rm -f /var/lib/ontology-platform/ont/v2/backend.json`.
+When step 7 says `DIFFERS`, or the dump holds no `corpus.counts.json`: stop and give the Lead the counts; the Lead chooses the dump, and the reset line comes before another try.
 
 ## Steps 9-14: build, read back, and reconnect services
 ```bash
+( set -euo pipefail; test -s /var/lib/ontology-platform/ont/v2/backend.json   # only after step 8
 # 9. Build and install ont, then ap:
 export PATH="$HOME/.cargo/bin:$PATH"; C=$(git rev-parse origin/main); bash engine/scripts/install-ont.sh install "$C"
 CARGO_TARGET_DIR=/var/tmp/ap bash scripts/install-ap.sh install "$C" && bash scripts/install-content.sh install "$C"   # without content/ every `ap deliver` ends pair_differs
@@ -52,6 +54,7 @@ CARGO_TARGET_DIR=/var/tmp/ap bash scripts/install-ap.sh install "$C" && bash scr
 printf '{}' | ont describe && ap status --brief
 GNUPGHOME="$W/g" gpg --batch --no-tty --armor --export > /etc/agent-platform/backup-recipient.asc && chmod 644 /etc/agent-platform/backup-recipient.asc
 GNUPGHOME="$W/g" gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf -- "$W"; ls /dev/shm   # no r.* and no lc-key.* left
+)
 ```
 - **11 (OWNER):** `tailscale up` under the old node's name (the LINE webhook and every page address hang on it); on the Windows PC run `tailscale lock sign <node-key>`; assign the previous address in the admin console (the host firewall, the SSH listener and `host/deployments/` name it). `deploy/ont-serve.service` stays disabled. Read back: `tailscale status --self`, `tailscale lock status`.
 - **12 (OWNER):** sign in to `gcloud` (also `gcloud auth application-default login`), `gh`, `claude` and each `agy` account of `accounts` in the policy; configure the rclone remote `gdrive-lifecycle` (type drive, scope `drive.file`, `root_folder_id` from `host-state/rclone.txt`, which the command under step 14 unpacks through the remote `d`: run it before this step) **with the OAuth client of the old host**: that scope shows a client only its own files. Read back: `rclone lsf gdrive-lifecycle:vps-store-backup-enc --include 'pg-hot-*.dump.gpg' | LC_ALL=C sort | tail -n 1` names the file of step 4; an error or an empty answer means the wrong client or folder, and step 13 must not run.

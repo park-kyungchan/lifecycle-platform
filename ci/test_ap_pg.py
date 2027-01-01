@@ -2173,7 +2173,7 @@ class RunbooksTest(unittest.TestCase):
         self.assertIn(
             "followed by a stranger on 2027-01-01 on an empty machine with invented stores: "
             "steps 1, 3 to 10 and 13 as written in 10 minutes; the delivery of step 14 was refused; "
-            "2, 11, 12 and the real sizes still not shown",
+            "2, 11, 12 and the real sizes still not shown; steps 1, 7, 9, 10 and 13 changed since",
             text,
         )
         self.assertNotIn("not yet proven as a whole", text.lower())
