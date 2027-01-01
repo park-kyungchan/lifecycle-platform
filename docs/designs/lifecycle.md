@@ -21,7 +21,8 @@ Each fact has one decider and one place. A copy elsewhere is made from that plac
 | Fact | Who alone decides it | Where | Who reads it | Not there yet |
 | --- | --- | --- | --- | --- |
 | What is wanted | the person, by speaking | `request.words` | the Lead of the program | who spoke (2) |
-| An answer in an interview | the one who was asked | `question.answer` | the design of that program | options, what was shown, reason and goal; where tick and words differ, nothing is decided (2) |
+| An answer in an interview | the one who was asked | `question.answer`, `question.choice`, `question.reason`, `question.options`, `question.seen`, `question.differs` | the design of that program | |
+| What is expected of an answer, and until when | the Lead of the program | `decision.question`, `decision.expected`, `decision.due_at` | the Lead, on the day it is due | |
 | A lasting wish | the owner | `principle.statement` | every session at its start | a correction rewrites the sentence it corrects, in the same act (3) |
 | When a work is done | the decider of the program | `criterion.state` | the Lead; the morning message | |
 | Who holds an order, and where | `ap run`, which admits a hand or refuses it | `run.host` | the Lead; the next hand | the program also chooses the hand, which today the caller names, and says why; a silent hand ends the run, and the first result that passes counts (4) |
