@@ -2655,6 +2655,8 @@ pub(super) fn apply<I: System>(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     // spec: specs/ap/run.md#R93
     #[test]
     fn r93_a_lost_link_is_told_with_its_last_word_and_its_patch() {
@@ -2672,7 +2674,6 @@ mod tests {
         );
         assert!(kept.contains("its last word came at 2026-12-31T12:07:46Z; its patch is kept at /o/a.md.patch, and is not applied"), "{kept}");
     }
-    use super::*;
 
     // spec: specs/ap/run.md#R88
     #[test]
