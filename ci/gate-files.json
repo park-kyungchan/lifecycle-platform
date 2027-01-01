@@ -12,6 +12,7 @@
     "ci/test_gate_files.py",
     "clippy.toml",
     "content/AGENTS.md",
+    "content/skills/lead/assets/hands.json",
     "content/skills/lead/assets/second-pass.md",
     "content/skills/lead/references/orders.md",
     "content/skills/lead/references/plan.md",
