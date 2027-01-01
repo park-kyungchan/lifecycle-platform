@@ -23,7 +23,8 @@ if cmd == "copyto":
     immutable = "--immutable" in sys.argv[2:]
     src, dst = args[0], args[1]
     if ":" in dst:
-        if os.environ.get("FAKE_RCLONE_FAIL_UPLOAD"):
+        fail_set = os.environ.get("FAKE_RCLONE_FAIL_SET")
+        if os.environ.get("FAKE_RCLONE_FAIL_UPLOAD") or (fail_set and os.path.basename(dst.split(":", 1)[1]).startswith(fail_set + "-")):
             sys.exit(1)
         out = path(dst)
         if immutable and os.path.exists(out):
@@ -461,10 +462,18 @@ class PrivateCopyTest(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True); path.write_text(rel, encoding="utf-8")
         stale = self.work / "host" / "evidence" / "a.txt"
         stale.parent.mkdir(); stale.write_text("old", encoding="utf-8"); os.utime(stale, (old, old))
-        res = self.run_copy()
-        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        # When open-refused did not run, refused items inside open homes remain gaps as before.
+        skipped = self.run_copy(extra_args=("--set", "edu-lessons"))
+        self.assertEqual(skipped.returncode, 1, skipped.stdout + skipped.stderr)
         self.assertIn(f"gap 2 uncovered: {self.work / 'host'} (2 refused by name inside: try/a/data; try/a/run.sqlite), "
-                      f"{self.work / 'studio'} (2 refused by name inside)\n", res.stderr)
+                      f"{self.work / 'studio'} (2 refused by name inside)\n", skipped.stderr)
+        shutil.rmtree(self.remote)
+        # On a full run, open-refused copies them (including old ones) and clears those gaps.
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertRegex(res.stdout, r"open-refused: sent .* 5 of 5 files equal; 0 credential-like files left out")
+        self.assertNotIn("lesson-video", res.stdout + res.stderr)
+        self.assertNotIn("exports", res.stdout + res.stderr)
         for d in (self.work / "host", self.work / "studio", self.remote): shutil.rmtree(d)  # the remote: two runs in one second share a name
         rows = json.loads(self.programs.read_text(encoding="utf-8")); rows[0]["also"] = [str(self.work / "further")]
         self.programs.write_text(json.dumps(rows), encoding="utf-8")
@@ -896,6 +905,227 @@ class PrivateCopyTest(unittest.TestCase):
         missing = subprocess.run(base_cmd, env={**env, "AP_BACKUP_CONFIG": str(self.root / "nope.json")}, capture_output=True, text=True, check=False)
         self.assertEqual(missing.returncode, 2)
         self.assertIn("backup_config_missing", missing.stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_open_refused_copied_and_run_is_green(self) -> None:
+        also_home = self.work / "lead"
+        also_home.mkdir()
+        self.programs.write_text(json.dumps([
+            {"name": "host", "directory": str(self.work / "host"), "also": [str(also_home)], "intent": "host", "repositories": [], "data": "none", "copy": "open"},
+        ]), encoding="utf-8")
+        ref1 = self.work / "host" / "try" / "a" / "data" / "rows.csv"
+        ref2 = self.work / "host" / "try" / "a" / "run.sqlite"
+        ref3 = also_home / "evidence" / "note.txt"
+        normal = self.work / "host" / "try" / "a" / "normal.md"
+        for p, body in ((ref1, "csv-body"), (ref2, "sqlite-body"), (ref3, "also-home-body"), (normal, "not-refused")):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stderr, "")
+        self.assertIn("edu-lessons: sent ", res.stdout)
+        self.assertIn("small: sent ", res.stdout)
+        self.assertIn("open-refused: sent ", res.stdout)
+        self.assertIn("3 of 3 files equal; 0 credential-like files left out", res.stdout)
+        folder = self.remote / "fake" / "vps-private-copy-enc"
+        enc = next(p for p in folder.iterdir() if p.name.startswith("open-refused-"))
+        members = self.decrypt_members(enc)
+        self.assertEqual(
+            {"/" + k: v for k, v in members.items()},
+            {str(ref1): b"csv-body", str(ref2): b"sqlite-body", str(ref3): b"also-home-body"},
+        )
+
+    # spec: specs/ap/archive.md#R66
+    def test_open_refused_includes_60_day_old_file(self) -> None:
+        old_file = self.work / "host" / "evidence" / "aged.txt"
+        old_file.parent.mkdir(parents=True)
+        old_file.write_text("sixty-days-old", encoding="utf-8")
+        old_ts = time.time() - 60 * 86400
+        os.utime(old_file, (old_ts, old_ts))
+
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("open-refused: sent ", res.stdout)
+        self.assertRegex(res.stdout, r"open-refused: sent .* 1 of 1 files equal; 0 credential-like files left out")
+        folder = self.remote / "fake" / "vps-private-copy-enc"
+        enc = next(p for p in folder.iterdir() if p.name.startswith("open-refused-"))
+        self.assertEqual({"/" + k: v for k, v in self.decrypt_members(enc).items()}, {str(old_file): b"sixty-days-old"})
+
+    # spec: specs/ap/archive.md#R66
+    def test_open_refused_leaves_out_credential_like_file_and_stays_red(self) -> None:
+        good = self.work / "host" / "data" / "rows.csv"
+        cred_inside = self.work / "host" / "data" / "secret.key"
+        cred_direct = self.work / "host" / "credentials.json"
+        good.parent.mkdir(parents=True)
+        good.write_text("rows", encoding="utf-8")
+        cred_inside.write_text("private-key", encoding="utf-8")
+        cred_direct.write_text('{"k":"v"}', encoding="utf-8")
+
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertRegex(res.stdout, r"open-refused: sent .* 1 of 1 files equal; 2 credential-like files left out")
+        folder = self.remote / "fake" / "vps-private-copy-enc"
+        enc = next(p for p in folder.iterdir() if p.name.startswith("open-refused-"))
+        self.assertEqual({"/" + k: v for k, v in self.decrypt_members(enc).items()}, {str(good): b"rows"})
+        self.assertIn(f"gap 1 uncovered: {self.work / 'host'} (2 refused by name inside: data; credentials.json)\n", res.stderr)
+
+        # Credential-like file alone: no open-refused set sent, run stays red and names it.
+        shutil.rmtree(self.work / "host" / "data")
+        shutil.rmtree(self.remote)
+        only_cred = self.run_copy()
+        self.assertEqual(only_cred.returncode, 1, only_cred.stdout + only_cred.stderr)
+        self.assertNotIn("open-refused", only_cred.stdout + only_cred.stderr)
+        self.assertIn(f"gap 1 uncovered: {self.work / 'host'} (1 refused by name inside: credentials.json)\n", only_cred.stderr)
+        self.assertFalse(any(p.name.startswith("open-refused-") for p in (self.remote / "fake" / "vps-private-copy-enc").iterdir()))
+
+    # spec: specs/ap/archive.md#R66
+    def test_open_refused_skips_real_wt_build_dirs_and_links(self) -> None:
+        host = self.work / "host"
+        keep = host / "data" / "keep.csv"
+        keep.parent.mkdir(parents=True)
+        keep.write_text("keep-me", encoding="utf-8")
+
+        outside_dir = self.root / "outside-dir"
+        outside_dir.mkdir()
+        (outside_dir / "linked.csv").write_text("do-not-follow", encoding="utf-8")
+        outside_file = self.root / "outside.sqlite"
+        outside_file.write_text("do-not-follow-file", encoding="utf-8")
+
+        for rel in (
+            "real/data/no1.csv", "data/real/no2.csv",
+            "wt/data/no3.csv", "data/wt/no4.csv",
+            ".git/data/no5.csv", "data/.git/HEAD",
+            "node_modules/data/no6.csv", "data/target/no7.bin",
+            "data/.venv/no8.txt", "data/__pycache__/no9.pyc",
+        ):
+            p = host / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(rel, encoding="utf-8")
+        (host / "link-data").symlink_to(outside_dir)
+        (host / "link-file.sqlite").symlink_to(outside_file)
+        (host / "data" / "sub-link").symlink_to(outside_dir)
+        (host / "data" / "file-link").symlink_to(outside_file)
+
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertRegex(res.stdout, r"open-refused: sent .* 1 of 1 files equal; 0 credential-like files left out")
+        folder = self.remote / "fake" / "vps-private-copy-enc"
+        enc = next(p for p in folder.iterdir() if p.name.startswith("open-refused-"))
+        self.assertEqual({"/" + k: v for k, v in self.decrypt_members(enc).items()}, {str(keep): b"keep-me"})
+
+    # spec: specs/ap/archive.md#R66
+    def test_open_refused_above_bound_refused_red_and_names_three_largest(self) -> None:
+        data_dir = self.work / "host" / "data"
+        data_dir.mkdir(parents=True)
+        mb = 1024 * 1024
+        files = [
+            (data_dir / "largest-1.bin", 220 * mb),
+            (data_dir / "largest-2.bin", 180 * mb),
+            (data_dir / "largest-3.bin", 120 * mb),
+            (data_dir / "smaller-4.bin", 10 * mb),
+        ]
+        for path, size in files:
+            with open(path, "wb") as fh:
+                fh.truncate(size)
+
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+        self.assertIn("edu-lessons: sent ", res.stdout)
+        self.assertIn("small: sent ", res.stdout)
+        self.assertNotIn("open-refused: sent ", res.stdout)
+        too_large = next((line for line in res.stderr.splitlines() if "open-refused: set_too_large" in line), "")
+        self.assertTrue(too_large, res.stderr)
+        for path, _ in files[:3]:
+            self.assertIn(str(path), too_large)
+        self.assertNotIn(str(files[3][0]), too_large)
+        folder = self.remote / "fake" / "vps-private-copy-enc"
+        self.assertFalse(any(p.name.startswith("open-refused-") for p in folder.iterdir()))
+
+    # spec: specs/ap/archive.md#R66
+    def test_open_refused_set_failure_stays_red(self) -> None:
+        ref = self.work / "host" / "data" / "rows.csv"
+        ref.parent.mkdir(parents=True)
+        ref.write_text("rows", encoding="utf-8")
+
+        res = self.run_copy(extra_env={"FAKE_RCLONE_FAIL_SET": "open-refused"})
+        self.assertEqual(res.returncode, 3, res.stdout + res.stderr)
+        self.assertIn("edu-lessons: sent ", res.stdout)
+        self.assertIn("small: sent ", res.stdout)
+        self.assertNotIn("open-refused: sent ", res.stdout)
+        self.assertIn("open-refused: upload_failed", res.stderr)
+        self.assertIn(f"gap 1 uncovered: {self.work / 'host'} (1 refused by name inside: data)\n", res.stderr)
+        folder = self.remote / "fake" / "vps-private-copy-enc"
+        self.assertFalse(any(p.name.startswith("open-refused-") for p in folder.iterdir()))
+
+    # spec: specs/ap/archive.md#R66
+    def test_open_refused_other_data_program_prints_no_path_in_any_output(self) -> None:
+        self.programs.write_text(json.dumps([
+            {"name": "studio", "directory": str(self.work / "studio"), "also": [], "intent": "studio", "repositories": [], "data": "pupils", "copy": "open"},
+            {"name": "ownerprog", "directory": str(self.work / "ownerprog"), "also": [], "intent": "ownerprog", "repositories": [], "data": "owner", "copy": "open"},
+        ]), encoding="utf-8")
+        p_pupil = self.work / "studio" / "lesson-video" / "pupil-clip-9811.bin"
+        p_owner = self.work / "ownerprog" / "evidence" / "owner-note-9822.txt"
+        for p, body in ((p_pupil, "pupil-data"), (p_owner, "owner-data")):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+        secret_tokens = ("lesson-video", "pupil-clip-9811.bin", "evidence", "owner-note-9822.txt", "pupil-secret-9833.key", "giant-pupil-9844.bin")
+
+        # 1. Normal copy: succeeds, no inner path in stdout or stderr.
+        ok = self.run_copy()
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertRegex(ok.stdout, r"open-refused: sent .* 2 of 2 files equal; 0 credential-like files left out")
+        for tok in secret_tokens:
+            self.assertNotIn(tok, ok.stdout + ok.stderr)
+
+        # 2. Credential-like file stays a gap: count alone, no inner path anywhere.
+        shutil.rmtree(self.remote)
+        cred = self.work / "studio" / "lesson-video" / "pupil-secret-9833.key"
+        cred.write_text("k", encoding="utf-8")
+        red = self.run_copy()
+        self.assertEqual(red.returncode, 1, red.stdout + red.stderr)
+        self.assertIn(f"{self.work / 'studio'} (1 refused by name inside)\n", red.stderr)
+        for tok in secret_tokens:
+            self.assertNotIn(tok, red.stdout + red.stderr)
+
+        # 3. Over the 500 MB bound: refused, no inner path in any output.
+        cred.unlink()
+        shutil.rmtree(self.remote)
+        giant = self.work / "studio" / "lesson-video" / "giant-pupil-9844.bin"
+        with open(giant, "wb") as fh:
+            fh.truncate(510 * 1024 * 1024)
+        big = self.run_copy()
+        self.assertEqual(big.returncode, 3, big.stdout + big.stderr)
+        self.assertIn("open-refused: set_too_large", big.stderr)
+        for tok in secret_tokens:
+            self.assertNotIn(tok, big.stdout + big.stderr)
+
+    # spec: specs/ap/archive.md#R66
+    def test_open_refused_absent_when_no_refused_file(self) -> None:
+        (self.work / "host" / "normal.md").write_text("plain", encoding="utf-8")
+        (self.work / "host" / "data").mkdir()  # empty refused directory
+
+        res1 = self.run_copy()
+        self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
+        self.assertNotIn("open-refused", res1.stdout + res1.stderr)
+        folder = self.remote / "fake" / "vps-private-copy-enc"
+        self.assertFalse(any(p.name.startswith("open-refused-") for p in folder.iterdir()))
+
+        # Adding a refused file creates the set; removing it leaves no set and no line again.
+        shutil.rmtree(self.remote)
+        item = self.work / "host" / "data" / "item.csv"
+        item.write_text("x", encoding="utf-8")
+        res2 = self.run_copy()
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        self.assertIn("open-refused: sent ", res2.stdout)
+        self.assertTrue(any(p.name.startswith("open-refused-") for p in folder.iterdir()))
+
+        shutil.rmtree(self.remote)
+        item.unlink()
+        res3 = self.run_copy()
+        self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
+        self.assertNotIn("open-refused", res3.stdout + res3.stderr)
+        self.assertFalse(any(p.name.startswith("open-refused-") for p in folder.iterdir()))
 
 
 if __name__ == "__main__":
