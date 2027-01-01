@@ -1713,7 +1713,7 @@ class ApShelfPutTest(unittest.TestCase):
         r = self._run_cli("put", str(plain), "--by-mtime", "--apply")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(plain.exists())
-        # Once it has lain here for 30 days it goes
+        # Once it has lain here for `protected_days` it goes
         p1, p2, p3, p4 = self._fake_clock_patches(datetime.datetime.fromtimestamp(time.time() + 31 * DAY_S, tz=datetime.timezone.utc))
         with p1, p2, p3, p4:
             rc, _, err = self._capture_call(self.shelf.main, ["put", str(word), "--by-mtime", "--apply"])
@@ -1743,6 +1743,11 @@ class ApShelfPutTest(unittest.TestCase):
     # spec: specs/ap/shelf.md#R25
     # spec: specs/ap/shelf.md#R20
     def test_old_unit_with_a_word_leaves_only_with_its_proved_copy_and_no_first_line(self):
+        # The table leaves no span between the idle days and `protected_days`; this test needs one
+        real = self.shelf.load_table
+        table = mock.patch.object(self.shelf, "load_table", side_effect=lambda *a: [dict(r, protected_days=30) if "protected_days" in r else r for r in real(*a)])
+        table.start()
+        self.addCleanup(table.stop)
         sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         proj = self.root / "root/.claude/projects/-root-workspace-work-academy"
         (proj / sid / "subagents").mkdir(parents=True)
