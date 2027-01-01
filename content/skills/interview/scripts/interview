@@ -1053,7 +1053,7 @@ def action(round_, key, row, like, old, closes, request):
         parameters["adds"] = [ref("request", name) for name in row["adds"] or []]
     if row.get("again_of"):
         parameters["again_of"] = ref("question", row["again_of"])
-    for name in ("wave", "unit", "to", "class"):
+    for name in ("wave", "unit", "to", "class", "answered_at"):  # the store writes these itself
         parameters.pop(name, None)
     content = hashlib.sha256(json.dumps([key, parameters, old and old["revision"]], sort_keys=True).encode()).hexdigest()[:8]
     item = re.sub(r"[^A-Za-z0-9._-]", "", key.split(f"-r{round_['round']}-", 1)[-1])[:24]

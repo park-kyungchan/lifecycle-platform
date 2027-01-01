@@ -318,6 +318,7 @@ class Settle(unittest.TestCase):
         self.assertEqual(set(self.criteria()), {"r1-C1-owner", "r1-C2-owner"})
         # The owner comes round to the other answer: both rows are decided, and only they change.
         out = self.settle(round_, pasted(round_, ("Q1", "(2) no"), ("C1", "맞음"), who="owner"))
+        self.assertEqual([self.rows("r1-Q1-second")[0][name] for name in ("answered_at", "answered_by_request")], [second[name] for name in ("answered_at", "answered_by_request")])
         self.assertEqual([row["state"] for row in self.rows("r1-Q1-owner", "r1-Q1-second")], ["answered", "answered"], out)
         self.assertEqual(self.rows("r1-Q1-second")[0]["reason"], "it looks poor")
 
@@ -572,7 +573,7 @@ class Settle(unittest.TestCase):
         self.assertEqual(set(self.criteria()), {"r1-C1"})
         self.assertIn("question_not_decided", self.command("criterion", f"{INTENT}-r2-Q1", "--statement", "The hours are on the door", "--check", "look", fails=True))
         self.assertIn("applied", self.command("criterion", f"{INTENT}-r1-Q1", "--statement", "The door is bare", "--check", "look"))
-        kept = {name: value for name, value in self.rows("r2-Q1")[0].items() if name not in ("intent", "to", "class", "again_of", "answered_by_request", "adds")}
+        kept = {name: value for name, value in self.rows("r2-Q1")[0].items() if name not in ("intent", "to", "class", "again_of", "answered_by_request", "answered_at", "adds")}
         with self.assertRaises(MODULE.Refused) as refused:
             self.apply("settle_question_again", **kept, question=self.ref("question", f"{INTENT}-r2-Q1"), intent=self.ref("intent", INTENT), again_of=self.ref("question", f"{INTENT}-r1-Q1"),
                        answered_by_request=self.ref("request", self.first))
