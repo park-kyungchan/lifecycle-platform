@@ -1168,7 +1168,7 @@ def thread(store, question, stores):
         out.append(f"asked again: {key}, {later['fields']['state']}")
     found = store.linked("question", question, "question_criteria")
     if not found:
-        out.append("no criterion rests on this answer, so nothing says what came of it; one that names it only in its words is linked with interview criterion QUESTION --add-to CRITERION")
+        out.append("no criterion rests on this answer; one that names it only in its words is linked with interview criterion QUESTION --add-to CRITERION")
     for key, one_ in found.items():
         c = {name: plain(value) for name, value in one_["fields"].items()}
         out += ["", f"criterion {key}: {c['state']}", f"  {c['statement']}", *[f"  {line}" for line in c["check"].splitlines()]]
