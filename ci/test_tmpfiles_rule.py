@@ -22,7 +22,7 @@ class TmpfilesRuleTest(unittest.TestCase):
                                  capture_output=True, text=True, check=True).stdout
         self.assertTrue(RULES)
         for words in RULES:
-            expected_age = "1d" if words[1] == "/tmp/ap-academy-rehearse-*" else "7d"
+            expected_age = "1d" if words[1] in ("/tmp/ap-academy-rehearse-*", "/tmp/ap-rehearsal.*") else "7d"
             self.assertEqual(words[2:], ["-", "-", "-", expected_age], words)
             self.assertTrue(words[1].startswith(("/tmp/ap-", "/tmp/check-skips.")), words)
             self.assertTrue(words[1].endswith("*") and words[1].count("*") == 1, words)
@@ -44,6 +44,8 @@ class TmpfilesRuleTest(unittest.TestCase):
                 ("two_day_check", "ap-check.1.0/c", two_days),
                 ("rehearse_gone", "ap-academy-rehearse-123/a", two_days),
                 ("rehearse_fresh", "ap-academy-rehearse-123/b", None),
+                ("rehearsal_gone", "ap-rehearsal.abc/a", two_days),
+                ("rehearsal_fresh", "ap-rehearsal.abc/b", None),
                 ("shared", "tmp.abcdef/a", old),
                 ("other", "ap-other/a", old),
             ):
@@ -63,11 +65,27 @@ class TmpfilesRuleTest(unittest.TestCase):
                     "two_day_check": True,
                     "rehearse_gone": False,
                     "rehearse_fresh": True,
+                    "rehearsal_gone": False,
+                    "rehearsal_fresh": True,
                     "shared": True,
                     "other": True,
                 },
                 done.stderr,
             )
+
+    # spec: specs/ap/hygiene.md#R1
+    def test_rehearsal_removes_its_directory_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, TMPDIR=tmp)
+            done = subprocess.run(
+                ["bash", str(REPO / "ontology" / "rehearsal.sh"), "/bin/false"],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(done.returncode, 1, done.stderr)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
 
 
 if __name__ == "__main__":
