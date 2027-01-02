@@ -503,6 +503,33 @@ fn said_text(said: &Value, allow_list: bool) -> Option<&str> {
     }
     text
 }
+/// Whether `req`'s last Claude Code user line within 10 s up to `said_at` is plain `words` (R7).
+pub(crate) fn plain_record_words(s: &impl System, req: &Value, words: &str) -> Option<()> {
+    let p = |v: &Value| crate::run::parse_rfc3339(v.as_str()?);
+    let (r, at) = (req["record"].as_str()?, p(&req["said_at"])?);
+    let bytes = (admitted(s, r) && agy_brain_target(s, r).is_none()).then(|| s.read(r).ok())??;
+    let (mut ok, m) = (false, ["isMeta", "isCompactSummary", "isSidechain"]);
+    let ls = bytes.split(|b| *b == b'\n');
+    for v in ls.flat_map(serde_json::from_slice::<Value>) {
+        let win = p(&v["timestamp"]).is_some_and(|t| t <= at && at - t <= 10);
+        let (h, a) = (v["origin"]["kind"] == "human", &v["attachment"]);
+        let c = &v["message"]["content"];
+        let row = !matches!(v["rowSource"].as_str(), Some("harness" | "local" | "hook"));
+        let qc = a["type"] == "queued_command" && a["origin"]["kind"] == "human";
+        let (val, by_user) = match v["type"].as_str() {
+            _ if !win || m.iter().any(|k| v[*k] == true) => continue,
+            Some("user") if row && (h || (v["origin"].is_null() && c.is_string())) => (c, true),
+            Some("attachment") if qc => (&a["prompt"], false),
+            _ => continue,
+        };
+        ok = match said_text(val, val.as_array().is_some_and(|a| a.len() == 1)) {
+            Some(t) if peer(t) || (!by_user && envelope(t)) => continue,
+            Some(t) => (!by_user || line_said(t).0.is_none()) && t == words,
+            None => false,
+        };
+    }
+    ok.then_some(())
+}
 /// Whether `w` has the form `/name words` matching a marked command `(name, words)`.
 fn matches_command(w: &str, commands: &[(String, String)]) -> bool {
     slash_command(w).is_some_and(|(n, args)| commands.iter().any(|(cn, cw)| cn == n && cw == args))
