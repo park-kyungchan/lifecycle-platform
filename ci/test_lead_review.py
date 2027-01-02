@@ -2211,4 +2211,58 @@ class LeadReviewTest(unittest.TestCase):
         ra = self._run(REVIEW, self._rargs(g, "--admit", str(rep), "--gate-word", "act-rq-gate1"))
         self.assertEqual(ra.returncode, 0, ra.stderr)
         self.assertEqual(self._calls("ap-adhoc-run"), [])
+
+    # spec: specs/ap/review.md#R27
+    def test_wholly_deleted_files_are_shown_by_name_size_and_hash(self):
+        repo, git, put = self._repo(); real = shutil.which("git")
+        plain = (b"OLD_PLAIN_BODY_MARKER_" + b"x" * 40 + b"\n") * 60
+        ren = b"RENAMED_FILE_BODY_MARKER\n" * 6
+        base = put({b"docs/old_notes.txt": plain, b"tests/test_deleted.py": b"DELETED_TEST_BODY_MARKER\n", b"scripts/test-it.sh": b"SH_TEST_DEL\n",
+                    b"crates/a_tests.rs": b"RS_TESTS_DEL\n", b"web/app.spec.ts": b"SPEC_TS_DEL\n", b"pkg/__tests__/u.js": b"DUNDER_TESTS_DEL\n", b"CLAUDE.md": b"CLAUDE_DEL_MARKER\n",
+                    b"ci/deleted_gate.py": b"DELETED_GATE_BODY_MARKER\n", b"ci/gate-files.json": b'{"paths":["ci/deleted_gate.py"]}\n',
+                    b"bin/run.sh": b"EXEC_DEL_MARKER\n", b"bad\xff.txt": b"NONUTF8_DEL\n", b"bad\n.txt": b"NL_DEL\n",
+                    b"src/changed.py": b"x = 1\n", b"src/before_rename.txt": ren})
+        git("update-index", "--chmod=+x", "bin/run.sh"); git("commit", "-qm", "x"); base = git("rev-parse", "HEAD")
+        git("update-ref", "refs/remotes/origin/main", base); plain_oid = git("rev-parse", f"{base}:docs/old_notes.txt")
+        for p in ("docs/old_notes.txt", "tests/test_deleted.py", "scripts/test-it.sh", "crates/a_tests.rs", "web/app.spec.ts", "pkg/__tests__/u.js", "CLAUDE.md", "ci/deleted_gate.py", "ci/gate-files.json", "bin/run.sh", "src/before_rename.txt"): (repo / p).unlink()
+        for p in (b"bad\xff.txt", b"bad\n.txt"): os.unlink(os.path.join(os.fsencode(repo), p))
+        head = put({b"src/changed.py": b"x = 2  # CHANGED_NEW_MARKER\n", b"src/after_rename.txt": ren})
+        git("update-ref", "refs/remotes/origin/b", head)
+        full_diff = subprocess.run([real, "-C", str(repo), "diff", "--no-renames", base, head], check=True, text=True, capture_output=True).stdout
+        g = self.task / "g.md"; g.write_text("Goal."); limit = 1600; seen = self.task / "seen.jsonl"
+        self.cfg.update({"head": head, "base": base, "gate_files": ["ci/deleted_gate.py"], "adhoc_out": f"Verdict: accept\n{head}\n\nGate: ci/deleted_gate.py: no\n"}); self._save(); self.log.unlink(missing_ok=True)
+        self._inspect_adhoc(
+            "import stat; a = sys.argv[1:]\n"
+            "if '--series-of' in a: print(json.dumps({'series': 'pr10', 'runs': 0, 'limit': 20, 'output_tokens': 0, 'cost_usd': None, 'costed': 0})); sys.exit(0)\n"
+            "d = a[a.index('--read-dir') + 1]; p = os.path.join(d, 'DELETED-FILES', 'docs/old_notes.txt'); st = os.lstat(p) if os.path.lexists(p) else None\n"
+            f"open({str(seen)!r}, 'a').write(json.dumps({{'d': d, 'prompt': open(a[a.index('--prompt-file') + 1]).read(), 'ok': bool(st and stat.S_ISREG(st.st_mode) and (st.st_mode & 0o777) == 0o600), 'text': open(p).read() if st else None, 'claude': os.path.lexists(os.path.join(d, 'DELETED-FILES', 'CLAUDE.md'))}}) + '\\n')\n"
+            f"open(a[a.index('--out') + 1], 'w').write('Verdict: accept\\n{head}\\n\\nGate: ci/deleted_gate.py: no\\n')\n"
+            "print(json.dumps({'exit_code': 0, 'model': 'opus', 'served_models': ['claude-opus-5-6'], 'model_downgraded': False}))\n"
+        )
+        r = self._run(REVIEW, self._rargs(g, "--clone", str(repo), "--part", str(limit)))
+        self.assertEqual(r.returncode, 0, r.stderr); rows = [json.loads(x) for x in seen.read_text().splitlines()]; prompts = [x["prompt"] for x in rows]; joined = "\n".join(prompts); hd = rows[0]["d"]
+        self.assertTrue(rows[0]["ok"] and rows[0]["text"] == plain.decode() and not rows[0]["claude"] and not os.path.exists(hd), rows[0])
+        for want in (f"## Deleted files (1 deleted; full text in {hd}/DELETED-FILES/<path>)", f"- docs/old_notes.txt ({len(plain)} bytes, 60 lines, blob {plain_oid})",
+                     f"wholly deleted plain files (whose full text lies under {hd}/DELETED-FILES)", "DELETED_TEST_BODY_MARKER", "SH_TEST_DEL", "RS_TESTS_DEL", "SPEC_TS_DEL",
+                     "DUNDER_TESTS_DEL", "CLAUDE_DEL_MARKER", "DELETED_GATE_BODY_MARKER", '-{"paths":["ci/deleted_gate.py"]}', "EXEC_DEL_MARKER", "NONUTF8_DEL", "NL_DEL",
+                     "CHANGED_NEW_MARKER", "RENAMED_FILE_BODY_MARKER"):
+            self.assertIn(want, joined)
+        for nope in ("OLD_PLAIN_BODY_MARKER", "- src/before_rename.txt (", "git show"): self.assertNotIn(nope, joined)
+        self.assertTrue(any("## Gate files" in p and "- ci/deleted_gate.py" in p for p in prompts), prompts)
+        self.assertGreater(len(full_diff), 3 * limit); self.assertEqual(len(prompts), 2, f"got {len(prompts)} parts")
+        (self.bin / "ap-adhoc-run").unlink(); (self.bin / "ap-adhoc-run").symlink_to(self.bin / "_fake.py")
+        self.cfg.update({"silent_part": 1, "silent_always": True, "part_outs": {".p2.": f"Verdict: repair\n{head}\n\nBug at src/changed.py:1.\n"}}); self._save(); self.log.unlink(missing_ok=True)
+        r2 = self._run(REVIEW, self._rargs(g, "--clone", str(repo), "--part", str(limit)))
+        self.assertEqual(r2.returncode, 1, r2.stderr)
+        p1_line = next(ln for ln in r2.stdout.splitlines() if ln.startswith("- Part 1 not read; files:"))
+        self.assertIn("docs/old_notes.txt", json.loads(p1_line.split("files: ", 1)[1]))
+        bad_head = put({b"DELETED-FILES/x.txt": b"clash\n"}); git("update-ref", "refs/remotes/origin/b", bad_head)
+        self.cfg.update({"head": bad_head, "silent_part": 0, "silent_always": False, "part_outs": {}}); self._save(); self.log.unlink(missing_ok=True)
+        rc = self._run(REVIEW, self._rargs(g, "--clone", str(repo)))
+        self.assertEqual((rc.returncode, self._calls("ap-adhoc-run")), (2, []), rc.stderr); self.assertTrue(rc.stderr.startswith("head_archive_failed:"), rc.stderr)
+        git("update-ref", "refs/remotes/origin/b", head); self.cfg["head"] = head; self._save()
+        for flag, out, code in (("--diff-filter=D", "printf bogus", "paths_unread:"), ("--batch", "echo bogus", "head_archive_failed:")):
+            (self.bin / "git").write_text(f'#!/bin/bash\nfor w; do [ "$w" = fetch ] && exit 0; [ "$w" = {flag} ] && {{ {out}; exit 0; }}; done\nexec {real} "$@"\n')
+            self.log.unlink(missing_ok=True); r3 = self._run(REVIEW, self._rargs(g, "--clone", str(repo)))
+            self.assertEqual(r3.returncode, 2, (flag, r3.stderr)); self.assertIn(code, r3.stderr); self.assertEqual(self._calls("ap-adhoc-run"), [])
 if __name__ == "__main__": unittest.main()
